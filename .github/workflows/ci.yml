@@ -2,7 +2,16 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# Build placement policy (noetl/ai-meta agents/rules/build-placement.md): GitHub
+# Actions runs lightweight checks; heavy builds/benchmarks run on our own machines
+# (AMD box for linux/amd64, Mac Studio for Apple Silicon).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -13,6 +22,9 @@ jobs:
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -25,6 +37,9 @@ jobs:
   bench:
     runs-on: ubuntu-latest
     continue-on-error: true
+    # Informational perf run: main and manual dispatch only (not every PR push).
+    # Local equivalent (AMD box): cargo bench -p ehgraph --bench perf -- --elements 50000 --check
+    if: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

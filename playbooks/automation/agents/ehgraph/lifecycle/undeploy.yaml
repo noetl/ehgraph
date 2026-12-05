@@ -1,43 +1,128 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Written for the
+# Rust runtime: a `start` step, one `command:` string per shell tool, values passed in
+# through `env:` instead of being templated into the script.
+#
+# Nothing dispatches this by verb any more. The Python-era
+# `POST /api/mcp/{path}/lifecycle/{verb}` route (noetl 2.26) is gone from the Rust
+# server, so the caller passes the catalog resource itself as `mcp_resource`:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/lifecycle/undeploy",
+#         execution_pool: ($r.spec.deployment.ops_pool // "ehgraph-ops"),
+#         workload: {mcp_resource: $r}}')"
+#
+# See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
+#
+# Pool: this playbook runs kubectl, which the stock worker image does not have. Run it
+# on the `ehgraph-ops` worker pool (a worker built from deploy/ops-worker/Containerfile).
+# The server has no per-step pool selector: set `execution_pool` on the /api/execute
+# request (the resource names it in spec.deployment.ops_pool), or route these paths with
+# NOETL_POOL_ROUTES on the server. User steps run on that pool; the server's own
+# orchestration still runs on the system pool.
+#
+# Failure reporting: the worker turns a non-zero exit into a FAILED execution only when
+# it runs with NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true (the ehgraph-ops pool must set
+# it). With it off a refusal still stops kubectl from running, because every kubectl step
+# repeats the guard below, but the execution ends COMPLETED.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_undeploy
   path: automation/agents/ehgraph/lifecycle/undeploy
+  description: |
+    Remove one standalone ehgraph instance. The volume is retained.
+    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses anything
+    that is not a standalone ehgraph instance: an embedded domain, noetl-cluster, a
+    missing resource, or a name or namespace that is not derived from the domain.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, kubernetes, "mcp:lifecycle:undeploy"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec:
       deployment: {}
   verb: undeploy
 workflow:
+  - step: start
+    desc: Refuse anything but a standalone ehgraph instance before any step that can reach kubectl.
+    tool:
+      kind: shell
+      env:
+        MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.metadata.path | default("-") | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.metadata.path | default("-") }}'
+        NAME: '{{ workload.mcp_resource.metadata.name | default("-") }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
+      command: |
+        set -eu
+        # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
+        # Deploying, deleting, or rolling a standalone pod for it would make a second
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
+        EMBEDDED_DOMAINS="noetl-cluster"
+        refuse() { echo "refusing undeploy: $1" >&2; exit 2; }
+        # NoETL renders an empty string as null, which fails the step before it runs, so
+        # a missing field renders as "-" instead.
+        case "$GUARD_DOMAIN" in ""|-) refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)" ;; esac
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
+        for embedded in $EMBEDDED_DOMAINS; do
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
+        done
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
+        echo "guard ok: ${GUARD_DOMAIN} is standalone"
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: undeploy
   - step: undeploy
     desc: Delete the instance StatefulSet and Service. The volume is retained unless the operator deletes the PVC.
     tool:
       kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
-          # Deploying, deleting, or rolling a standalone pod for it would make a second
-          # primary on another volume, or act on the wrong workload. Refuse.
-          EMBEDDED_DOMAINS="noetl-cluster"
-          MODE='{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
-          GUARD_DOMAIN='{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-          if [ "$MODE" = "embedded" ]; then
-            echo "refusing undeploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
-            exit 2
-          fi
-          for embedded in $EMBEDDED_DOMAINS; do
-            if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-              echo "refusing undeploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-              exit 2
-            fi
-          done
-          NAME='{{ workload.mcp_resource.metadata.name }}'
-          NAMESPACE='{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
-          kubectl delete statefulset,service "$NAME" -n "$NAMESPACE" --ignore-not-found
+      timeout_seconds: 300
+      env:
+        MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.metadata.path | default("-") | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.metadata.path | default("-") }}'
+        NAME: '{{ workload.mcp_resource.metadata.name | default("-") }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
+      command: |
+        set -eu
+        # Same guard again: this step must refuse on its own, whatever routes to it.
+        # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
+        # Deploying, deleting, or rolling a standalone pod for it would make a second
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
+        EMBEDDED_DOMAINS="noetl-cluster"
+        refuse() { echo "refusing undeploy: $1" >&2; exit 2; }
+        # NoETL renders an empty string as null, which fails the step before it runs, so
+        # a missing field renders as "-" instead.
+        case "$GUARD_DOMAIN" in ""|-) refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)" ;; esac
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
+        for embedded in $EMBEDDED_DOMAINS; do
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
+        done
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
+        kubectl delete statefulset,service "$NAME" -n "$NAMESPACE" --ignore-not-found
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

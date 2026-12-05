@@ -58,7 +58,8 @@ Verified in local checkouts:
 - **Ephemeral principle** (`docs/docs/architecture/ephemeral_blueprints.md`): "No
   persistent MCP server instances".
 - **`kind: Mcp` catalog resources** (`docs/docs/architecture/mcp_catalog_architecture.md`,
-  noetl ≥ 2.26): `spec.url`, `spec.protocol`,
+  noetl ≥ 2.26; on the Rust server ≥ 3.x the resources stay but the verb dispatcher is
+  gone, see C25): `spec.url`, `spec.protocol`,
   `spec.lifecycle.{deploy,undeploy,redeploy,restart,status,discover}` playbooks,
   `spec.discovery`, `spec.deployment`. This is the shipped pattern for a NoETL-managed
   MCP service.
@@ -321,7 +322,7 @@ not block anything.
 | C22 | Nested maps in properties (data model) | Allowed. Timestamps are `{"$timestamp": …}`. | low |
 | C23 | Idempotency-key window (data model) | **Implemented (noetl/ehgraph#5):** bounded per namespace by `idempotency_window_s` (default 24 h) on the log clock (max committed `ts_ms`, monotonic) and by `idempotency_max_keys` (default 100,000), oldest first. Eviction happens at the same log position live and on replay, so the window is rebuilt exactly. A retry after the window is a new write (documented in API-and-MCP). Metrics: keys, bytes, evicted. The hash covers namespace, elements and `source`. Compaction (C02) must keep the window's frames or carry the keys. | Window length per domain |
 | C24 | MCP layer: hand-rolled or a crate (plan) | A hand-rolled JSON-RPC subset (`2024-11-05`: initialize, ping, tools/list, tools/call). | low |
-| C25 | Does `kind: Mcp` lifecycle dispatch pass the resource? (contract) | Yes, as assumed by the shared playbooks: the dispatcher fills `workload.mcp_resource`, and the playbook derives `domain` from the last path segment. Not executed against a NoETL runtime (T016). | **yes**: verify on a real dispatcher |
+| C25 | Does `kind: Mcp` lifecycle dispatch pass the resource? (contract) | **Superseded (noetl/ehgraph#9, owner: port, do not restore the dispatcher).** The Rust noetl-server (v3.x) removed `POST /api/mcp/{path}/lifecycle/{verb}`. The caller runs the verb's playbook with `POST /api/execute` and passes `workload.mcp_resource` itself; the playbook still derives `domain` from the last path segment. Playbooks are ported to the server dialect (server >= 3.166.0, worker >= 6.19.2) and checked statically in `deploy_manifests.rs`. Not yet executed against a NoETL runtime (T016, docs/wiki/Lifecycle-E2E-Kind.md). | **yes**: one run on local kind |
 | C26 | Session lifecycle event sink (contract, FR-020) | `tracing` logs + the in-process registry event list + metrics. No NoETL callback. | medium |
 | C27 | Rollback safety of on-disk format (new, E9) | **Implemented 2026-11-06.** Every on-disk JSON file carries `format` (`STORE_FORMAT = 1`) and decodes with `deny_unknown_fields`; a newer format or an unknown field refuses the open (`UNAVAILABLE`, naming the file). Frames refuse unknown versions as before. | low: decided. Rule: any shape change bumps `STORE_FORMAT` |
 

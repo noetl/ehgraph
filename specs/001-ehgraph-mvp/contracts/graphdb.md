@@ -11,7 +11,9 @@ Every instance has the same tool surface. Covers FR-005–FR-025.
 ## Catalog resources: one per instance (FR-022, FR-023)
 
 Field names follow `docs/docs/architecture/mcp_catalog_architecture.md` (noetl ≥ 2.26),
-checked 2026-11-03.
+checked 2026-11-03. The Rust noetl-server (≥ 3.166.0 for these playbooks) keeps the
+resource fields but has no lifecycle dispatcher: a caller runs the verb's playbook with
+`POST /api/execute` and passes the resource as `workload.mcp_resource` (noetl/ehgraph#9).
 
 Each instance is registered as its own `kind: Mcp` resource. The naming convention, for
 `<domain>` = `noetl-cluster` | `network` | …:

@@ -1,25 +1,55 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Read-only verb, kept
+# for both standalone and embedded resources.
+#
+# The Python-era `POST /api/mcp/{path}/discover` and `.../lifecycle/discover` routes are
+# gone from the Rust server. Run this playbook directly and pass the catalog resource as
+# `mcp_resource`:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/lifecycle/discover", workload: {mcp_resource: $r}}')"
+#
+# Uses the built-in `http` tool against ehgraph's `GET /mcp/tools`. `kind: mcp`
+# (`method: tools/list`) would also work, but that kind is off unless the server sets
+# NOETL_TOOL_KIND_MCP=true, and discovery should not depend on it.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_discover
   path: automation/agents/ehgraph/lifecycle/discover
+  description: |
+    List the MCP tools published by one ehgraph instance (standalone or embedded). The
+    caller passes the kind: Mcp resource as workload.mcp_resource.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, "mcp:lifecycle:discover"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec: {}
   verb: discover
 workflow:
+  - step: start
+    desc: Entry point. Nothing to check; discover is read-only.
+    tool:
+      kind: noop
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: discover
   - step: discover
     desc: List the MCP tools published by this instance.
     tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          URL='{{ workload.mcp_resource.spec.discovery.tools_list_url }}'
-          curl -fsS "$URL"
+      kind: http
+      method: GET
+      url: '{{ workload.mcp_resource.spec.discovery.tools_list_url }}'
+      timeout_seconds: 10
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

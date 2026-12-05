@@ -5,7 +5,9 @@
 #
 # So this resource has no deploy, undeploy, redeploy, or restart verb. The lifecycle
 # playbooks also refuse spec.deployment.mode: embedded. Rolling this graph is rolling
-# noetl-server. status and discover are read-only and stay.
+# noetl-server. status and discover are read-only and stay. As for every resource on
+# the Rust server (>= 3.166.0), nothing dispatches by verb: run the named playbook with
+# `POST /api/execute` and pass this resource as workload.mcp_resource.
 # Calls carry a Bearer token granted in the embedded ehgraph config (the auth on
 # the mount is ehgraph's own, not noetl-server's).
 apiVersion: noetl.io/v2

@@ -17,7 +17,7 @@ That table is for a standalone domain. An embedded domain is served by its host:
 
 Initial resources: `ehgraph-network` (standalone) and `ehgraph-noetl-cluster` (embedded in noetl-server). Files are under `playbooks/automation/agents/ehgraph/resources/`.
 
-Lifecycle playbooks are shared and read `workload.mcp_resource`, which the NoETL lifecycle dispatcher supplies. Source: `playbooks/automation/agents/ehgraph/lifecycle/`. Backup and restore are separate playbooks under `ops/` because `kind: Mcp` has no backup verb.
+Lifecycle playbooks are shared and read `workload.mcp_resource`. The caller supplies it when it runs the playbook with `POST /api/execute`; the Python-era lifecycle dispatcher is gone from the Rust server (noetl/ehgraph#9). See [Operations](Operations#lifecycle-playbooks). Source: `playbooks/automation/agents/ehgraph/lifecycle/`. Backup and restore are separate playbooks under `ops/` because `kind: Mcp` has no backup verb.
 
 ## Tools
 

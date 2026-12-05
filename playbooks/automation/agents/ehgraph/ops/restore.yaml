@@ -31,7 +31,7 @@ metadata:
   name: ehgraph_ops_restore
   path: automation/agents/ehgraph/ops/restore
   description: |
-    NOT AUTOMATED YET. Fails closed: a real restore needs a one-shot restore Job on an empty volume. Do the manual procedure in docs/wiki/Operations.md#backup-and-restore.
+    Restore one standalone ehgraph instance from its backup prefix onto an EMPTY volume: scale the StatefulSet to 0, run a one-shot restore Job on the data volume, scale back to 1 and wait for the rollout. Needs workload.confirm = restore-<domain>. It never deletes data: a volume that already holds data makes the Job fail and the StatefulSet stays at 0 (the old data is untouched).
     The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses anything
     that is not a standalone ehgraph instance: an embedded domain, noetl-cluster, a
     missing resource, or a name or namespace that is not derived from the domain.
@@ -82,16 +82,17 @@ workflow:
       arcs:
         - step: restore
   - step: restore
-    desc: Refuse. Nothing is scaled, deleted or restored.
+    desc: Scale to 0, restore into the empty volume with a one-shot Job, scale to 1, wait for the rollout.
     tool:
       kind: shell
-      timeout_seconds: 120
+      timeout_seconds: 1800
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
         RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
         NAME: '{{ workload.mcp_resource.metadata.name }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
+        CONFIRM: '{{ workload.confirm | default("") }}'
       command: |
         set -eu
         # Same guard again: this step must refuse on its own, whatever routes to it.
@@ -113,8 +114,70 @@ workflow:
         [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
         [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
         [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
-        echo "restore is not automated yet; follow docs/wiki/Operations.md#backup-and-restore" >&2
-        exit 3
+        [ "$CONFIRM" = "restore-${GUARD_DOMAIN}" ] || refuse "set workload.confirm to restore-${GUARD_DOMAIN} to restore ${NAME} from its backup prefix"
+        [ "$(printf %s "$GUARD_DOMAIN" | wc -c)" -le 40 ] || refuse "domain ${GUARD_DOMAIN} is too long for a Job name"
+        JOB_TEMPLATE="${EHGRAPH_RESTORE_TEMPLATE:-/opt/ehgraph/restore-job.yaml}"
+        [ -f "$JOB_TEMPLATE" ] || refuse "restore template $JOB_TEMPLATE is not in this worker image (build deploy/ops-worker/Containerfile)"
+        JOB="ehgraph-restore-${GUARD_DOMAIN}"
+        PVC="data-${NAME}-0"
+        # What the pod runs as comes from the live StatefulSet, not from the caller.
+        kubectl get statefulset "$NAME" -n "$NAMESPACE" >/dev/null
+        kubectl get configmap "$NAME" -n "$NAMESPACE" >/dev/null
+        sts() { kubectl get statefulset "$NAME" -n "$NAMESPACE" -o "jsonpath=$1"; }
+        IMAGE="$(sts '{.spec.template.spec.containers[0].image}')"
+        SA="$(sts '{.spec.template.spec.serviceAccountName}')"
+        STORAGE="$(sts '{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}')"
+        SC="$(sts '{.spec.volumeClaimTemplates[0].spec.storageClassName}')"
+        [ -n "$SA" ] || SA=default
+        [ -n "$IMAGE" ] || refuse "StatefulSet ${NAME} has no container image"
+        [ -n "$STORAGE" ] || refuse "StatefulSet ${NAME} has no volume claim size"
+        case "$IMAGE$SA$STORAGE$SC" in
+          *[!A-Za-z0-9._:/@-]*) refuse "image, service account or storage value from ${NAME} has characters this playbook does not pass on" ;;
+        esac
+        MANIFEST="$(sed -e "s/__DOMAIN__/${GUARD_DOMAIN}/g" -e "s#__IMAGE__#${IMAGE}#g" -e "s#__SERVICE_ACCOUNT__#${SA}#g" "$JOB_TEMPLATE")"
+        manifest_has() { printf '%s\n' "$MANIFEST" | grep -q "$1"; }
+        manifest_has '^kind: Job$' || refuse "template has no Job"
+        manifest_has "^  name: ${JOB}$" || refuse "template has no Job named ${JOB}"
+        manifest_has "claimName: ${PVC}$" || refuse "template does not mount ${PVC}"
+        echo "restore ${NAME} namespace=${NAMESPACE} image=${IMAGE} volume=${PVC}"
+        # Stop the writer. A second process on the volume is refused by the data lock, and a
+        # restore must not run beside a live pod.
+        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=0
+        i=0
+        while kubectl get pod "${NAME}-0" -n "$NAMESPACE" >/dev/null 2>&1; do
+          i=$((i + 1))
+          [ "$i" -le 90 ] || { echo "pod ${NAME}-0 did not stop; ${NAME} is left at replicas 0" >&2; exit 1; }
+          sleep 2
+        done
+        # A new volume, if the operator deleted the old claim. An existing claim is never touched.
+        if ! kubectl get pvc "$PVC" -n "$NAMESPACE" >/dev/null 2>&1; then
+          {
+            printf 'apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: %s\n  namespace: %s\n' "$PVC" "$NAMESPACE"
+            printf '  labels:\n    app: ehgraph\n    ehgraph.io/instance: %s\n' "$NAME"
+            printf 'spec:\n  accessModes: ["ReadWriteOnce"]\n  resources:\n    requests:\n      storage: %s\n' "$STORAGE"
+            [ -z "$SC" ] || printf '  storageClassName: %s\n' "$SC"
+          } | kubectl create -n "$NAMESPACE" -f -
+        fi
+        kubectl delete job "$JOB" -n "$NAMESPACE" --ignore-not-found --wait=true
+        printf '%s\n' "$MANIFEST" | kubectl create -n "$NAMESPACE" -f -
+        i=0
+        while :; do
+          done_n="$(kubectl get job "$JOB" -n "$NAMESPACE" -o 'jsonpath={.status.succeeded}')"
+          failed_n="$(kubectl get job "$JOB" -n "$NAMESPACE" -o 'jsonpath={.status.failed}')"
+          [ "${done_n:-0}" != "1" ] || break
+          if [ "${failed_n:-0}" != "0" ]; then
+            kubectl logs "job/${JOB}" -n "$NAMESPACE" >&2 || true
+            echo "restore Job ${JOB} failed. ${NAME} is left at replicas 0 and the volume is as the Job found it. If the log says the target is not empty, scale to 0, delete the claim ${PVC} yourself (that destroys this instance's local data), and run restore again. If the volume is intact, scale back to 1." >&2
+            exit 1
+          fi
+          i=$((i + 1))
+          [ "$i" -le 450 ] || { echo "restore Job ${JOB} did not finish in 15 minutes; ${NAME} is left at replicas 0" >&2; exit 1; }
+          sleep 2
+        done
+        kubectl logs "job/${JOB}" -n "$NAMESPACE"
+        kubectl delete job "$JOB" -n "$NAMESPACE" --wait=true
+        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=1
+        kubectl rollout status statefulset "$NAME" -n "$NAMESPACE" --timeout=300s
     next:
       spec:
         mode: exclusive

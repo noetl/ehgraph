@@ -10,7 +10,7 @@ On the AMD box (`kadyapam-MS-A2`, linux/amd64, rootless Podman) you may build th
 - A local kind cluster with the NoETL stack. Follow noetl/docs `docs/operations/mcp/end-to-end-local-kind.md` steps 1 to 6 (its step 7 uses the removed dispatcher; skip it).
 - `jq` and mikefarah `yq` on the machine you run `curl` from.
 - `kubectl config current-context` is `kind-<your cluster>`. Stop if it is anything else.
-- The `ehgraph` namespace and a ConfigMap `ehgraph-network` built from `deploy/config.example.toml` (`deploy` does not create them).
+- A backup prefix with at least one shipped checkpoint for the instance (step 10), the `ehgraph` namespace and a ConfigMap `ehgraph-network` built from `deploy/config.example.toml` (`deploy` does not create them).
 
 ## 1. Server and worker settings
 
@@ -23,7 +23,7 @@ On the AMD box (`kadyapam-MS-A2`, linux/amd64, rootless Podman) you may build th
 deploy, undeploy, redeploy and restart run kubectl, so they run on the `ehgraph-ops` pool (the server picks a pool per execution, not per step; see Operations).
 
 1. Build the worker image from the repository root: `podman build -f deploy/ops-worker/Containerfile -t localhost/ehgraph-ops-worker:6.19.2-kubectl-v1.33.13 .`, then load it into the throwaway cluster.
-2. Run a worker Deployment from it: copy a worker pool manifest from noetl/ops (`ci/manifests/dev/`) and set `WORKER_POOL_NAME=ehgraph-ops`, `NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>` and `NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true`. Give its ServiceAccount the Role from Operations (namespace `ehgraph` only).
+2. Run a worker Deployment from it: copy a worker pool manifest from noetl/ops (`ci/manifests/dev/`) and set `WORKER_POOL_NAME=ehgraph-ops`, `NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>` and `NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true`. Give its ServiceAccount the Role from Operations (namespace `ehgraph` only; it includes the restore permissions).
 3. If the real pool definition is not in noetl/ops yet, keep these manifests out of the repo and note exactly what you used on #9.
 
 Confirm the pool is live before step 4: a `deploy` execution that sits in `PENDING` and never starts means no worker is consuming `noetl.commands.ehgraph-ops.>`.
@@ -67,7 +67,7 @@ Watch each execution until it is terminal (`noetl status <id> --json`, or the GU
 | 8 | `run` of `$L/{deploy,undeploy,redeploy,restart}` and `automation/agents/ehgraph/ops/restore` with `noetl-cluster` and no pool | FAILED at step `start` (COMPLETED if the flag is off, but stderr says `refusing ...`), no kubectl call, nothing changes in the `noetl` namespace |
 | 9 | the same five with a hand-edited network resource: `spec.deployment.domain: noetl-cluster`, or `mode: Embedded`, or `metadata.name: noetl`, or `namespace: noetl` | the same refusal |
 | 10 | `run automation/agents/ehgraph/ops/backup network` (credential `ehgraph_admin` registered as a bearer token with an operator grant) | COMPLETED, `graph.backup.status` lag 0 |
-| 11 | `run automation/agents/ehgraph/ops/restore network ehgraph-ops` | FAILED with exit 3 `restore is not automated yet`; the StatefulSet is not scaled |
+| 11 | with the claim of a throwaway instance deleted (scale to 0, `kubectl delete pvc data-ehgraph-network-0 -n ehgraph`): `run automation/agents/ehgraph/ops/restore network ehgraph-ops` with `workload.confirm: restore-network` added | COMPLETED. An empty claim is created, the restore Job completes, the pod comes back at the backed-up `graph_version`. Without `confirm`: FAILED exit 2, nothing scaled. With the claim still holding data: the Job FAILS with "not empty", the StatefulSet stays at 0 and the data is intact |
 | 12 | `run automation/agents/ehgraph/contract/graph_tools network` (credential `ehgraph_contract`, grant on `lab`) | COMPLETED, three `tools/call` results with `ok: true`; a wrong token must FAIL the step |
 | 13 | `run $L/undeploy network ehgraph-ops` | COMPLETED, StatefulSet and Service gone, PVC kept |
 

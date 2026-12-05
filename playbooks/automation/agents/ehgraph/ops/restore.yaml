@@ -39,7 +39,6 @@ metadata:
   capabilities: [ehgraph, "ehgraph:ops:restore"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec:
       deployment: {}
@@ -51,9 +50,9 @@ workflow:
       kind: shell
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
-        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
-        NAME: '{{ workload.mcp_resource.metadata.name }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.metadata.path | default("-") | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.metadata.path | default("-") }}'
+        NAME: '{{ workload.mcp_resource.metadata.name | default("-") }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
         set -eu
@@ -64,7 +63,9 @@ workflow:
         # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
         refuse() { echo "refusing restore: $1" >&2; exit 2; }
-        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        # NoETL renders an empty string as null, which fails the step before it runs, so
+        # a missing field renders as "-" instead.
+        case "$GUARD_DOMAIN" in ""|-) refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)" ;; esac
         case "$GUARD_DOMAIN" in
           *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
         esac
@@ -88,9 +89,9 @@ workflow:
       timeout_seconds: 120
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
-        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
-        NAME: '{{ workload.mcp_resource.metadata.name }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.metadata.path | default("-") | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.metadata.path | default("-") }}'
+        NAME: '{{ workload.mcp_resource.metadata.name | default("-") }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
         set -eu
@@ -102,7 +103,9 @@ workflow:
         # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
         refuse() { echo "refusing restore: $1" >&2; exit 2; }
-        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        # NoETL renders an empty string as null, which fails the step before it runs, so
+        # a missing field renders as "-" instead.
+        case "$GUARD_DOMAIN" in ""|-) refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)" ;; esac
         case "$GUARD_DOMAIN" in
           *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
         esac

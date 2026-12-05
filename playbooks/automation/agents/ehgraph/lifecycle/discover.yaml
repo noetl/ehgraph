@@ -24,7 +24,6 @@ metadata:
   capabilities: [ehgraph, "mcp:lifecycle:discover"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec: {}
   verb: discover

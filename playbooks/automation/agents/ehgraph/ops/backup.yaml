@@ -40,9 +40,8 @@ workflow:
       method: POST
       # spec.url is <base>/mcp; the admin route is <base>/v1/admin/backup.
       url: '{{ workload.mcp_resource.spec.url | default("") | replace("/mcp", "") }}/v1/admin/backup'
-      auth:
-        type: bearer
-        credential: '{{ workload.admin_credential }}'
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.admin_credential }}'
       timeout_seconds: 600
     next:
       spec:

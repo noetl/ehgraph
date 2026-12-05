@@ -93,7 +93,7 @@ workflow:
         RESOURCE_PATH: '{{ workload.mcp_resource.metadata.path | default("-") }}'
         NAME: '{{ workload.mcp_resource.metadata.name | default("-") }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
-        CONFIRM: '{{ workload.confirm | default("") }}'
+        CONFIRM: '{{ workload.confirm | default("-") }}'
       command: |
         set -eu
         # Same guard again: this step must refuse on its own, whatever routes to it.

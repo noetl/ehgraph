@@ -24,8 +24,14 @@ fi
 out="${2:-deploy/instances/ehgraph-${domain}}"
 mkdir -p "$out"
 sed "s/__DOMAIN__/${domain}/g" "$root/deploy/template/statefulset.yaml" > "$out/statefulset.yaml"
+sed "s/__DOMAIN__/${domain}/g" "$root/deploy/template/config.toml" > "$out/config.toml"
 if ! grep -q "replicas: 1" "$out/statefulset.yaml"; then
   echo "rendered manifest is missing replicas: 1" >&2
   exit 1
 fi
+if ! grep -q "gs://noetl-ehgraph/ehgraph/ehgraph-${domain}" "$out/config.toml"; then
+  echo "rendered config is missing the gs:// backup prefix" >&2
+  exit 1
+fi
 echo "wrote $out/statefulset.yaml"
+echo "wrote $out/config.toml"

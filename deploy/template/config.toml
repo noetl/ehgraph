@@ -1,0 +1,69 @@
+# Render with scripts/render-deploy.sh <domain>.
+# The bucket name `noetl-ehgraph` is the default; the owner creates it (or
+# changes backup_prefix). This repo does not create buckets or credentials.
+# See docs/wiki/Operations.md#backup-and-restore.
+instance_id = "ehgraph-__DOMAIN__"
+domain = "__DOMAIN__"
+data_dir = "/var/lib/ehgraph"
+# Durable GCS target. Objects live under gs://noetl-ehgraph/ehgraph/ehgraph-<domain>.
+backup_prefix = "gs://noetl-ehgraph/ehgraph/ehgraph-__DOMAIN__"
+# Local fallback if you are not using GCS: a directory on the data volume,
+# which the container user can write. `/var/backups/...` is not mounted and
+# is not writable in the image, and is no longer the default.
+# backup_prefix = "/var/lib/ehgraph/backups"
+listen = "0.0.0.0:8080"
+role = "primary"
+backup_interval_s = 30
+
+# How to reach a gs:// prefix. `adc` (the default) uses a service-account key
+# at $GOOGLE_APPLICATION_CREDENTIALS if that file exists, otherwise the GKE
+# metadata server (Workload Identity). Other values: "metadata", "env:VAR",
+# "file:PATH", "none" (emulator).
+[backup]
+# endpoint = "https://storage.googleapis.com"
+auth = "adc"
+# timeout_s = 60
+
+[budgets]
+global_bytes = 268435456
+per_session_bytes = 67108864
+# Materialized graphs of all namespaces together; 0 = unlimited (the standalone default).
+# Embedded instances derive all three from host_memory_bytes or the cgroup limit.
+# resident_graph_bytes = 536870912
+# host_memory_bytes = 4294967296
+
+[session]
+idle_timeout_s = 300
+max_lifetime_s = 86400
+grace_s = 2
+
+[store]
+seal_max_bytes = 8388608
+seal_max_records = 1024
+# Age seal is on. This bounds the unshipped tail (the backup RPO window).
+seal_max_age_s = 30
+snapshot_keep = 16
+# Idempotency keys: remembered this long on the log clock, and at most this many per namespace.
+idempotency_window_s = 86400
+idempotency_max_keys = 100000
+# Fold shipped sealed parts into a floor snapshot after each backup (C02). Off by default;
+# a compacted manifest is format 2, which builds before this one refuse (E9).
+compaction = false
+compact_min_parts = 8
+
+[auth]
+mode = "bearer"
+
+[[auth.grants]]
+token = "replace-me"
+principal = "qnetmon"
+namespace = "qnetmon"
+read = true
+write = true
+
+[[auth.grants]]
+token = "replace-me-ops"
+principal = "ops"
+namespace = "*"
+read = true
+write = true

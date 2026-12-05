@@ -186,12 +186,14 @@ Writes plan against the live graph by reference. Earlier builds cloned the whole
 
 ## Backup and restore
 
-`backup_prefix` picks the target:
+`backup_prefix` picks the target. The standalone template (`deploy/template/config.toml`, rendered into `deploy/instances/ehgraph-<domain>/config.toml`) defaults to a GCS prefix. The bucket name `noetl-ehgraph` is the conventional default; **the owner creates the bucket** (or changes the prefix). This repository does not create buckets, service accounts, or secrets.
 
 | `backup_prefix` | Target |
 |---|---|
-| `/var/backups/ehgraph/ehgraph-network` | a directory (a mounted volume) |
-| `gs://noetl-ehgraph/ehgraph-network` | a Google Cloud Storage prefix |
+| `gs://noetl-ehgraph/ehgraph/ehgraph-network` | a Google Cloud Storage prefix (the standalone default) |
+| `/var/lib/ehgraph/backups` | a directory on the data volume (local fallback; the container user can write it) |
+
+`/var/backups/ehgraph/...` is not mounted in the pod and is not writable by the container user; it is no longer the default.
 
 Both targets follow the same rules:
 
@@ -204,12 +206,19 @@ A GCS target is configured in `[backup]`:
 ```toml
 [backup]
 endpoint = "https://storage.googleapis.com"   # override only for an emulator
-auth = "metadata"                             # or "env:VAR", or "none"
+auth = "adc"                                  # or "metadata", "env:VAR", "file:PATH", "none"
 timeout_s = 60
 ```
 
-- **`auth = "metadata"`** (the default) uses the GKE metadata server, which is Workload Identity. The pod's Kubernetes service account needs `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket. `storage.objects.delete` is not needed: ehgraph never deletes from a backup prefix.
-- **Embedded:** inside noetl-server the graph uses the same pod identity that noetl-server's own `gcp_auth` uses, so there is no second credential. A host can also pass its own token source through `ehgraph::OpenOptions::backup_token`.
+- **`auth = "adc"`** (the default) is the mode that works on both kind and GKE. If the file at `GOOGLE_APPLICATION_CREDENTIALS` (or, if that env is unset, `/var/run/secrets/ehgraph-gcs/key.json`) exists, ehgraph mints a token from that Google service-account key. Otherwise it uses the GKE metadata server (Workload Identity).
+- **The Kubernetes secret is referenced, not created.** The StatefulSet and the restore Job mount an *optional* secret named `ehgraph-gcs` in namespace `ehgraph`, key `key.json`, at that path, and set `GOOGLE_APPLICATION_CREDENTIALS`. If the secret is absent the volume is empty and `adc` falls through to Workload Identity. This repository does not create the secret or the key.
+- **`auth = "metadata"`** uses only the GKE metadata server (Workload Identity). The pod's Kubernetes service account needs `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket. `storage.objects.delete` is not needed: ehgraph never deletes from a backup prefix.
+- **`auth = "file:PATH"`** uses only the key file, with no metadata fallback. A service-account private key is a long-lived credential; prefer Workload Identity on GKE and keep the key for kind or other clusters that have no metadata server.
+- **`auth = "env:VAR"`** reads a bearer token from an environment variable on every request. Access tokens expire in about an hour, so this is a poor fit for a long-running server. The restore Job does not copy an arbitrary `env:VAR` into its pod; use `adc` or `metadata` for restore.
+- **Owner-provisioned IAM, one of:**
+  1. **GKE Workload Identity** (preferred in GKE): bind the pod's Kubernetes service account (the StatefulSet uses `default` unless you set one) to a Google service account that has `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket, and do not create `ehgraph-gcs`.
+  2. **Service-account key** (kind, or GKE without Workload Identity): create a Google service account with those two roles, put its JSON key in a secret `kubectl -n ehgraph create secret generic ehgraph-gcs --from-file=key.json=...` (do not commit the key), and leave `auth = "adc"`.
+- **Embedded:** inside noetl-server the graph uses the same pod identity that noetl-server's own `gcp_auth` uses when no key file is present, so there is no second credential. A host can also pass its own token source through `ehgraph::OpenOptions::backup_token`.
 - **Retries:** transient errors (timeouts, 408, 429, 5xx) are retried 4 times with backoff. A 401 or 403 is reported as `UNAUTHORIZED` and names the missing permissions.
 
 **RPO and RTO.**
@@ -246,11 +255,11 @@ Then start the server. A restored instance comes up at the backed-up version.
 
 1. The operator decides the old volume is lost: `kubectl scale statefulset ehgraph-<domain> -n ehgraph --replicas=0`, then `kubectl delete pvc data-ehgraph-<domain>-0 -n ehgraph`. This is a manual step on purpose: it destroys the instance's local data, which is then recoverable only from the backup prefix. The playbook has no `delete pvc` permission.
 2. Run the playbook with `workload.confirm: restore-<domain>` next to `mcp_resource` (without it the step refuses with exit 2 before any kubectl call).
-3. It reads the StatefulSet's image, service account and claim size, scales the StatefulSet to 0 and waits for the pod to go, creates the empty claim `data-ehgraph-<domain>-0` if it is missing, and runs the Job from `deploy/template/restore-job.yaml` (carried in the `ehgraph-ops` worker image). The Job uses the pod's image, service account (so a Workload Identity backup target is reachable), config and volume, and runs `ehgraph restore --config /etc/ehgraph/config.toml`.
+3. It reads the StatefulSet's image, service account and claim size, scales the StatefulSet to 0 and waits for the pod to go, creates the empty claim `data-ehgraph-<domain>-0` if it is missing, and runs the Job from `deploy/template/restore-job.yaml` (carried in the `ehgraph-ops` worker image). The Job uses the pod's image, service account (so a Workload Identity backup target is reachable), config, the same optional `ehgraph-gcs` secret, and volume, and runs `ehgraph restore --config /etc/ehgraph/config.toml`. The prefix and `[backup]` auth come from the instance ConfigMap, not from the playbook.
 4. On success it prints the Job log, deletes the Job, scales to 1 and waits for the rollout. Later writes continue from the restored version.
 5. On failure it prints the Job log, deletes the Job (its pod would otherwise keep the claim mounted, and `kubectl delete pvc` would wait forever on `pvc-protection`), and exits 1, leaving the StatefulSet at 0. If the volume still held data, the Job failed with "not empty" and the data is untouched; go back to step 1 or scale to 1. If the Job is still running after 15 minutes the playbook gives up waiting and leaves it running.
 
-`ehgraph restore` treats a directory holding only the `lost+found` that a freshly formatted ext4 volume carries as empty; anything else, including a file named `lost+found`, is content and is refused. The Job only supports a backup target the pod can reach with its service account and config (`auth = "metadata"` or `"none"`); an `env:VAR` token is not copied into the Job. The restore RTO has not been measured.
+`ehgraph restore` treats a directory holding only the `lost+found` that a freshly formatted ext4 volume carries as empty; anything else, including a file named `lost+found`, is content and is refused. The Job reaches the same backup target as the StatefulSet: `auth = "adc"` (optional `ehgraph-gcs` secret or Workload Identity), `"metadata"`, `"file:PATH"` (if the path is in the image/volume), or `"none"`. An `env:VAR` token is still not copied into the Job. The restore RTO has not been measured.
 
 ## What the lag means
 

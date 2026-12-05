@@ -1316,6 +1316,16 @@ fn the_restore_job_template_matches_the_statefulset_template() {
         job.contains("mountPath: /var/lib/ehgraph") && sts.contains("mountPath: /var/lib/ehgraph")
     );
     assert!(job.contains("mountPath: /etc/ehgraph") && sts.contains("mountPath: /etc/ehgraph"));
+    // Same optional GCS key, so restore can reach a gs:// prefix off GKE.
+    for text in [&job, &sts] {
+        assert!(text.contains("secretName: ehgraph-gcs"), "{text}");
+        assert!(text.contains("optional: true"), "{text}");
+        assert!(
+            text.contains("GOOGLE_APPLICATION_CREDENTIALS")
+                && text.contains("/var/run/secrets/ehgraph-gcs/key.json"),
+            "{text}"
+        );
+    }
     // The Service selects `app: ehgraph`; a restore pod must never match it.
     assert!(
         !job.lines().any(|l| l.trim() == "app: ehgraph"),
@@ -1378,6 +1388,70 @@ fn deploy_images_are_pinned_by_digest() {
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
             "{rel}: {image}"
+        );
+    }
+}
+
+/// The instance StatefulSet and config are what `scripts/render-deploy.sh` writes
+/// for `network`, and backups go to a gs:// prefix (not the unwritable /var/backups).
+#[test]
+fn deploy_config_uses_a_gs_backup_prefix_and_matches_the_template() {
+    use std::process::Command;
+    let out = tempfile::tempdir().unwrap();
+    let script = root().join("scripts/render-deploy.sh");
+    let status = Command::new(&script)
+        .arg("network")
+        .arg(out.path())
+        .status()
+        .expect("render-deploy.sh");
+    assert!(status.success(), "render-deploy.sh failed");
+    for name in ["statefulset.yaml", "config.toml"] {
+        let rendered = fs::read_to_string(out.path().join(name)).unwrap();
+        let committed = read(&format!("deploy/instances/ehgraph-network/{name}"));
+        assert_eq!(rendered, committed, "{name} is not the rendered template");
+    }
+    let config = read("deploy/instances/ehgraph-network/config.toml");
+    let example = read("deploy/config.example.toml");
+    for text in [&config, &example] {
+        assert!(
+            text.contains("backup_prefix = \"gs://noetl-ehgraph/ehgraph/ehgraph-network\""),
+            "{text}"
+        );
+        assert!(
+            !text.lines().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("backup_prefix") && t.contains("/var/backups")
+            }),
+            "active backup_prefix must not be the unwritable /var/backups path:
+{text}"
+        );
+        assert!(text.contains("auth = \"adc\""), "{text}");
+        assert!(
+            text.contains("backup_prefix = \"/var/lib/ehgraph/backups\"")
+                || text.contains("# backup_prefix = \"/var/lib/ehgraph/backups\""),
+            "local fallback should stay documented:\n{text}"
+        );
+    }
+    // The example is the network instance with a different header line.
+    let example_body = example.lines().skip(1).collect::<Vec<_>>().join("\n");
+    let config_body = config.lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert_eq!(example_body, config_body);
+}
+
+#[test]
+fn gcs_credentials_secret_is_optional_and_named_only() {
+    for rel in [
+        "deploy/template/statefulset.yaml",
+        "deploy/instances/ehgraph-network/statefulset.yaml",
+        "deploy/template/restore-job.yaml",
+    ] {
+        let text = read(rel);
+        assert!(text.contains("secretName: ehgraph-gcs"), "{rel}");
+        assert!(text.contains("optional: true"), "{rel}");
+        assert!(text.contains("key: key.json"), "{rel}");
+        assert!(
+            !text.to_lowercase().contains("begin private key"),
+            "{rel} must not contain a key"
         );
     }
 }

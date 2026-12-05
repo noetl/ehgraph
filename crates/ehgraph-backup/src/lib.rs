@@ -30,7 +30,9 @@ use ehgraph_core::EhError;
 use ehgraph_store::{BackupPlan, Store};
 use serde::{Deserialize, Serialize};
 
-pub use gcs::{EnvToken, GcsLocation, GcsStore, MetadataToken, NoAuth, TokenProvider};
+pub use gcs::{
+    AdcToken, EnvToken, FileToken, GcsLocation, GcsStore, MetadataToken, NoAuth, TokenProvider,
+};
 pub use object::{key_for, FsStore, ObjectStore};
 
 pub const CHECKPOINT_KEY: &str = "checkpoint.json";
@@ -62,8 +64,10 @@ pub struct TargetConfig {
     /// GCS JSON API endpoint. Override only for an emulator.
     #[serde(default = "default_endpoint")]
     pub endpoint: String,
-    /// `metadata` (GKE Workload Identity, the default), `env:VAR` (a bearer token in
-    /// an environment variable), or `none` (an emulator).
+    /// `adc` (the default): a service-account key at `GOOGLE_APPLICATION_CREDENTIALS`
+    /// if that file exists, otherwise the GKE metadata server (Workload Identity).
+    /// Other values: `metadata`, `env:VAR` (a bearer token in an environment
+    /// variable), `file:PATH`, or `none` (an emulator).
     #[serde(default = "default_auth")]
     pub auth: String,
     /// Per-request timeout.
@@ -76,7 +80,7 @@ fn default_endpoint() -> String {
 }
 
 fn default_auth() -> String {
-    "metadata".to_string()
+    "adc".to_string()
 }
 
 fn default_timeout_s() -> u64 {
@@ -97,14 +101,24 @@ impl TargetConfig {
     /// The token provider `auth` names.
     pub fn token_provider(&self) -> Result<Arc<dyn TokenProvider>, EhError> {
         match self.auth.as_str() {
+            "adc" => Ok(Arc::new(AdcToken::from_env())),
             "metadata" => Ok(Arc::new(MetadataToken::default())),
             "none" => Ok(Arc::new(NoAuth)),
-            other => match other.strip_prefix("env:") {
-                Some(var) if !var.is_empty() => Ok(Arc::new(EnvToken(var.to_string()))),
-                _ => Err(EhError::invalid(format!(
-                    "[backup] auth = {other:?}: expected \"metadata\", \"env:VAR\", or \"none\""
-                ))),
-            },
+            other => {
+                if let Some(var) = other.strip_prefix("env:") {
+                    if !var.is_empty() {
+                        return Ok(Arc::new(EnvToken(var.to_string())));
+                    }
+                }
+                if let Some(path) = other.strip_prefix("file:") {
+                    if !path.is_empty() {
+                        return Ok(Arc::new(FileToken::new(path)));
+                    }
+                }
+                Err(EhError::invalid(format!(
+                    "[backup] auth = {other:?}: expected \"adc\", \"metadata\", \"env:VAR\", \"file:PATH\", or \"none\""
+                )))
+            }
         }
     }
 }

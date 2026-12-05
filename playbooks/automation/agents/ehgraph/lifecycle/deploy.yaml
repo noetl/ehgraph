@@ -8,16 +8,24 @@
 #
 #   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
 #     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
-#       '{path: "automation/agents/ehgraph/lifecycle/deploy", workload: {mcp_resource: $r}}')"
+#       '{path: "automation/agents/ehgraph/lifecycle/deploy",
+#         execution_pool: ($r.spec.deployment.ops_pool // "ehgraph-ops"),
+#         workload: {mcp_resource: $r}}')"
 #
 # See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
+#
+# Pool: this playbook runs kubectl, which the stock worker image does not have. Run the
+# whole execution on the `ehgraph-ops` worker pool (a worker built from
+# deploy/ops-worker/Containerfile). The server has no per-step pool selector: set
+# `execution_pool` on the /api/execute request (the resource names it in
+# spec.deployment.ops_pool), or route these paths with NOETL_POOL_ROUTES on the server.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_deploy
   path: automation/agents/ehgraph/lifecycle/deploy
   description: |
-    Deploy one standalone ehgraph instance from its kind: Mcp resource. replicas stays 1.
+    Deploy one standalone ehgraph instance from its kind: Mcp resource: kubectl apply the rendered manifest, then wait for the rollout. replicas stays 1.
     The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses an
     embedded domain (spec.deployment.mode: embedded, or a domain in EMBEDDED_DOMAINS).
   agent: true
@@ -29,6 +37,10 @@ workload:
     spec:
       deployment: {}
   verb: deploy
+  # The rendered deploy/instances/ehgraph-<domain>/statefulset.yaml (what
+  # scripts/render-deploy.sh writes and deploy_manifests.rs checks). The worker has no
+  # repo checkout, so the caller passes the file content.
+  manifest: ""
 workflow:
   - step: start
     desc: Refuse an embedded domain before any step that can reach kubectl.
@@ -64,14 +76,14 @@ workflow:
       arcs:
         - step: deploy
   - step: deploy
-    desc: Render the StatefulSet (replicas 1, RWO volume) and apply it.
+    desc: Apply the rendered StatefulSet and Service (replicas 1, RWO volume), then wait for the rollout.
     tool:
       kind: shell
-      timeout_seconds: 300
+      timeout_seconds: 420
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-        PATH_VALUE: '{{ workload.mcp_resource.path }}'
+        MANIFEST: '{{ workload.manifest }}'
         NAME: '{{ workload.mcp_resource.metadata.name | default("ehgraph-" ~ (workload.mcp_resource.path | split("/") | last)) }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
@@ -95,11 +107,22 @@ workflow:
             exit 2
           fi
         done
-        DOMAIN="${PATH_VALUE##*/}"
-        echo "deploy ${NAME} domain=${DOMAIN} namespace=${NAMESPACE} replicas=1"
-        # Render deploy/template/statefulset.yaml with DOMAIN and kubectl apply -n "$NAMESPACE" -f -
-        # in the cluster that owns this catalog. The chart/image is ghcr.io/noetl/ehgraph.
-        kubectl get statefulset "$NAME" -n "$NAMESPACE" >/dev/null 2>&1 || true
+        manifest_has() { printf '%s\n' "$MANIFEST" | grep -q "$1"; }
+        if [ -z "$MANIFEST" ]; then
+          echo "refusing deploy: workload.manifest is empty (pass deploy/instances/${NAME}/statefulset.yaml)" >&2
+          exit 2
+        fi
+        # The manifest must be this instance's single-replica StatefulSet.
+        if ! manifest_has '^kind: StatefulSet$' || ! manifest_has "^  name: ${NAME}$" || ! manifest_has '^  replicas: 1$'; then
+          echo "refusing deploy: workload.manifest is not the single-replica StatefulSet ${NAME}" >&2
+          exit 2
+        fi
+        echo "deploy ${NAME} namespace=${NAMESPACE} replicas=1"
+        # The manifest does not create the namespace or the config; the pod cannot start without them.
+        kubectl get namespace "$NAMESPACE" >/dev/null
+        kubectl get configmap "$NAME" -n "$NAMESPACE" >/dev/null
+        printf '%s\n' "$MANIFEST" | kubectl apply -n "$NAMESPACE" -f -
+        kubectl rollout status statefulset "$NAME" -n "$NAMESPACE" --timeout=300s
     next:
       spec:
         mode: exclusive

@@ -158,7 +158,13 @@ fn an_embedded_domain_points_at_its_host_mount_and_cannot_be_deployed() {
         for verb in READ_VERBS {
             assert!(has_key(&r.text, verb), "{} lost `{verb}`", r.file);
         }
-        for key in ["release_name", "storage", "service_port", "namespace"] {
+        for key in [
+            "release_name",
+            "storage",
+            "service_port",
+            "namespace",
+            "ops_pool",
+        ] {
             assert!(!has_key(&r.text, key), "{} has standalone `{key}`", r.file);
         }
     }
@@ -324,9 +330,28 @@ fn shell_blocks(text: &str) -> Vec<ShellBlock> {
     out
 }
 
+/// What one shell block did: exit code, stderr, every kubectl call, and what was piped
+/// to `kubectl apply`.
+struct Run {
+    code: Option<i32>,
+    stderr: String,
+    calls: String,
+    applied: String,
+}
+
+/// What the caller passes in for a run of a shell block.
+struct Input<'a> {
+    /// `metadata.path` of the resource; empty is "no resource passed".
+    path: &'a str,
+    mode: Option<&'a str>,
+    /// `workload.manifest`; only the deploy playbook reads it.
+    manifest: &'a str,
+}
+
 /// Fill one `env:` template expression from a resource, the way the NoETL template
 /// engine would for the resources in this repo.
-fn fill(expr: &str, path: &str, mode: Option<&str>, file: &str) -> String {
+fn fill(expr: &str, input: &Input, file: &str) -> String {
+    let path = input.path;
     let domain = path.rsplit('/').next().unwrap();
     let inner = expr
         .trim()
@@ -334,7 +359,7 @@ fn fill(expr: &str, path: &str, mode: Option<&str>, file: &str) -> String {
         .and_then(|e| e.strip_suffix("}}"))
         .unwrap_or_else(|| panic!("{file}: env value is not one template expression: {expr}"));
     if inner.contains("deployment.mode") {
-        mode.unwrap_or("standalone").to_string()
+        input.mode.unwrap_or("standalone").to_string()
     } else if inner.contains("deployment.domain") {
         domain.to_string()
     } else if inner.contains("deployment.namespace") {
@@ -347,25 +372,27 @@ fn fill(expr: &str, path: &str, mode: Option<&str>, file: &str) -> String {
         }
     } else if inner.trim() == "workload.mcp_resource.path" {
         path.to_string()
+    } else if inner.trim() == "workload.manifest" {
+        input.manifest.to_string()
     } else {
         panic!("{file}: template expression this test does not fill: {inner}");
     }
 }
 
-/// Run one shell block with its env filled from a resource, and a fake `kubectl` that
+/// Run one shell block with its env filled from `input`, and a fake `kubectl` that
 /// records every call. Uses `sh`, the worker shell tool's default.
-fn run_block(
-    block: &ShellBlock,
-    file: &str,
-    path: &str,
-    mode: Option<&str>,
-) -> (Option<i32>, String, String) {
+fn run_block(block: &ShellBlock, file: &str, input: &Input) -> Run {
     let bin = tempfile::tempdir().unwrap();
     let calls = bin.path().join("calls");
+    let applied = bin.path().join("applied");
     let kubectl = bin.path().join("kubectl");
     fs::write(
         &kubectl,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in apply) cat > '{}' ;; esac\n",
+            calls.display(),
+            applied.display()
+        ),
     )
     .unwrap();
     Command::new("chmod")
@@ -383,21 +410,38 @@ fn run_block(
         ),
     );
     for (k, v) in &block.env {
-        cmd.env(k, fill(v, path, mode, file));
+        cmd.env(k, fill(v, input, file));
     }
     let out = cmd.output().unwrap();
-    let recorded = fs::read_to_string(&calls).unwrap_or_default();
-    (
-        out.status.code(),
-        recorded,
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    Run {
+        code: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        calls: fs::read_to_string(&calls).unwrap_or_default(),
+        applied: fs::read_to_string(&applied).unwrap_or_default(),
+    }
+}
+
+/// The rendered manifest `deploy` is meant to be given for a standalone domain.
+fn manifest_for(domain: &str) -> String {
+    read(&format!(
+        "deploy/instances/ehgraph-{domain}/statefulset.yaml"
+    ))
+}
+
+/// The playbooks that run kubectl against a standalone domain's StatefulSet.
+fn kubectl_playbooks() -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = MUTATING_VERBS
+        .iter()
+        .map(|v| (format!("lifecycle/{v}.yaml"), *v))
+        .collect();
+    out.push(("ops/restore.yaml".to_string(), "restore"));
+    out
 }
 
 #[test]
-fn mutating_lifecycle_playbooks_refuse_embedded_domains_before_kubectl() {
-    for verb in MUTATING_VERBS {
-        let file = format!("lifecycle/{verb}.yaml");
+fn kubectl_playbooks_refuse_embedded_domains_before_kubectl() {
+    let network_manifest = manifest_for("network");
+    for (file, verb) in kubectl_playbooks() {
         let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
         let blocks = shell_blocks(&text);
         let steps: Vec<_> = blocks.iter().map(|b| b.step.as_str()).collect();
@@ -415,33 +459,118 @@ fn mutating_lifecycle_playbooks_refuse_embedded_domains_before_kubectl() {
                 embedded_domains(),
                 "{at}"
             );
+            let refused = |input: &Input, what: &str| {
+                let run = run_block(block, &at, input);
+                assert_eq!(run.code, Some(2), "{at} {what}: {}", run.stderr);
+                assert!(
+                    run.calls.is_empty(),
+                    "{at} {what} reached kubectl: {}",
+                    run.calls
+                );
+                assert!(
+                    run.stderr.contains("refusing"),
+                    "{at} {what}: {}",
+                    run.stderr
+                );
+            };
             for d in embedded_domains() {
                 let path = format!("mcp/ehgraph/{d}");
-                // Marked embedded, and a hand-written resource that forgot the mode.
+                // Marked embedded, and a hand-written resource that forgot the mode,
+                // even when a manifest is passed along.
                 for mode in [Some("embedded"), None] {
-                    let (code, calls, stderr) = run_block(block, &at, &path, mode);
-                    assert_eq!(code, Some(2), "{at} {d} mode={mode:?}: {stderr}");
-                    assert!(calls.is_empty(), "{at} {d} reached kubectl: {calls}");
-                    assert!(stderr.contains("refusing"), "{stderr}");
+                    let input = Input {
+                        path: &path,
+                        mode,
+                        manifest: &network_manifest,
+                    };
+                    refused(&input, &format!("{d} mode={mode:?}"));
                 }
             }
             // No resource at all (the workload default) is refused too.
-            let (code, calls, stderr) = run_block(block, &at, "", None);
-            assert_eq!(code, Some(2), "{at} with no resource: {stderr}");
-            assert!(calls.is_empty(), "{at} with no resource reached kubectl");
+            refused(
+                &Input {
+                    path: "",
+                    mode: None,
+                    manifest: &network_manifest,
+                },
+                "with no resource",
+            );
 
             // A standalone domain still goes through.
-            let (code, calls, stderr) = run_block(block, &at, "mcp/ehgraph/network", None);
-            assert_eq!(code, Some(0), "{at} network: {stderr}");
+            let ok = Input {
+                path: "mcp/ehgraph/network",
+                mode: None,
+                manifest: &network_manifest,
+            };
+            let run = run_block(block, &at, &ok);
+            assert_eq!(run.code, Some(0), "{at} network: {}", run.stderr);
             if block.step == "start" {
                 assert!(
-                    calls.is_empty(),
+                    run.calls.is_empty(),
                     "{at}: the guard step must not call kubectl"
                 );
             } else if verb != "deploy" {
-                assert!(calls.contains("ehgraph-network"), "{at}: {calls}");
+                assert!(run.calls.contains("ehgraph-network"), "{at}: {}", run.calls);
             }
         }
+    }
+}
+
+#[test]
+fn deploy_applies_the_rendered_manifest_then_waits_for_the_rollout() {
+    let text = read("playbooks/automation/agents/ehgraph/lifecycle/deploy.yaml");
+    let blocks = shell_blocks(&text);
+    let block = blocks.iter().find(|b| b.step == "deploy").unwrap();
+    let manifest = manifest_for("network");
+    let network = |manifest: &str| {
+        run_block(
+            block,
+            "deploy",
+            &Input {
+                path: "mcp/ehgraph/network",
+                mode: None,
+                manifest,
+            },
+        )
+    };
+
+    let run = network(&manifest);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    // The committed rendered manifest, byte for byte, is what reaches `kubectl apply`.
+    assert_eq!(run.applied.trim_end(), manifest.trim_end());
+    let calls: Vec<&str> = run.calls.lines().collect();
+    assert_eq!(
+        calls,
+        [
+            "get namespace ehgraph",
+            "get configmap ehgraph-network -n ehgraph",
+            "apply -n ehgraph -f -",
+            "rollout status statefulset ehgraph-network -n ehgraph --timeout=300s",
+        ],
+        "preflight, apply, then wait"
+    );
+
+    // Nothing is applied for a missing, foreign, or multi-replica manifest.
+    let foreign = manifest.replace("name: ehgraph-network", "name: ehgraph-other");
+    let scaled = manifest.replace("replicas: 1\n", "replicas: 2\n");
+    for (what, m) in [
+        ("empty", ""),
+        ("another instance", foreign.as_str()),
+        ("two replicas", scaled.as_str()),
+        ("not a statefulset", "kind: ConfigMap\n"),
+    ] {
+        let run = network(m);
+        assert_eq!(run.code, Some(2), "{what}: {}", run.stderr);
+        assert!(
+            run.calls.is_empty(),
+            "{what} reached kubectl: {}",
+            run.calls
+        );
+        assert!(
+            run.stderr.contains("refusing deploy"),
+            "{what}: {}",
+            run.stderr
+        );
     }
 }
 
@@ -552,4 +681,73 @@ fn resource_lifecycle_verbs_name_playbooks_that_exist() {
             }
         }
     }
+}
+
+/// The kubectl verbs run on a dedicated worker pool, because the stock worker image has
+/// no kubectl and the server picks a pool per execution (`execution_pool` on
+/// `/api/execute`), not per step. The standalone resource names the pool; the image is
+/// pinned in `deploy/ops-worker/Containerfile`.
+#[test]
+fn kubectl_verbs_name_their_worker_pool_and_image() {
+    for r in resources() {
+        if r.embedded() {
+            continue;
+        }
+        let pool = r.get("ops_pool");
+        assert!(
+            !pool.is_empty()
+                && pool.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'_'
+                    || b == b'-'),
+            "{}: ops_pool `{pool}` is not a valid pool segment",
+            r.file
+        );
+        assert_eq!(pool, "ehgraph-ops", "{}", r.file);
+    }
+    for (file, _) in kubectl_playbooks() {
+        let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
+        for needle in [
+            "execution_pool",
+            "ehgraph-ops",
+            "deploy/ops-worker/Containerfile",
+        ] {
+            assert!(text.contains(needle), "{file} does not explain `{needle}`");
+        }
+    }
+
+    let image = read("deploy/ops-worker/Containerfile");
+    assert!(image.contains("\nFROM ghcr.io/noetl/worker:${WORKER_VERSION}\n"));
+    assert!(image.contains("\nARG WORKER_VERSION=6.19.2\n"));
+    assert!(
+        image.contains("\nARG KUBECTL_VERSION=v1."),
+        "kubectl is pinned"
+    );
+    assert!(!image.contains(":latest"));
+    for arch in ["AMD64", "ARM64"] {
+        let prefix = format!("ARG KUBECTL_SHA256_{arch}=");
+        let sha = image
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .unwrap_or("");
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "kubectl {arch} checksum is pinned"
+        );
+    }
+    assert!(image.contains("sha256sum -c -"), "the download is verified");
+    // And it says what the pool needs from noetl/ops.
+    assert!(image.contains("WORKER_POOL_NAME=ehgraph-ops"));
+    assert!(image.contains("NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>"));
+}
+
+/// The credential names the playbooks expect an operator to register in NoETL.
+#[test]
+fn playbooks_use_the_documented_credential_names() {
+    let backup = read("playbooks/automation/agents/ehgraph/ops/backup.yaml");
+    assert!(backup.contains("\n  admin_credential: ehgraph_admin\n"));
+    let contract = read("playbooks/automation/agents/ehgraph/contract/graph_tools.yaml");
+    assert!(contract.contains("\n  credential: ehgraph_contract\n"));
+    let ops = read("docs/wiki/Operations.md");
+    assert!(ops.contains("`ehgraph_admin`") && ops.contains("`ehgraph_contract`"));
 }

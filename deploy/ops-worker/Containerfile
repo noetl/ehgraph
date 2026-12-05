@@ -1,0 +1,34 @@
+# Worker image for the `ehgraph-ops` pool: the stock noetl worker plus kubectl.
+#
+# The ehgraph deploy, undeploy, redeploy, restart and restore playbooks run kubectl in a
+# `shell` step. The stock worker image is Alpine with no kubectl, so those executions run
+# on a pool built from this image (see docs/wiki/Operations.md#lifecycle-playbooks).
+# Build it on the AMD box (linux/amd64) or the Mac Studio (arm64), not in GitHub Actions
+# or Cloud Build:
+#
+#   podman build -f deploy/ops-worker/Containerfile -t localhost/ehgraph-ops-worker:6.19.2 deploy/ops-worker
+#
+# The pool itself (Deployment, ServiceAccount, RBAC) is defined in noetl/ops. It needs:
+#   WORKER_POOL_NAME=ehgraph-ops
+#   NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>
+# plus the same NOETL_SERVER_URL and command-bus settings as the other worker pools.
+ARG WORKER_VERSION=6.19.2
+FROM ghcr.io/noetl/worker:${WORKER_VERSION}
+
+ARG TARGETARCH
+ARG KUBECTL_VERSION=v1.33.13
+# Official checksums from https://dl.k8s.io/release/v1.33.13/bin/linux/<arch>/kubectl.sha256
+ARG KUBECTL_SHA256_AMD64=316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073
+ARG KUBECTL_SHA256_ARM64=9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080
+
+# The stock image has no curl; busybox wget is enough for a pinned download.
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')}" in \
+      amd64) sha="$KUBECTL_SHA256_AMD64"; arch=amd64 ;; \
+      arm64) sha="$KUBECTL_SHA256_ARM64"; arch=arm64 ;; \
+      *) echo "unsupported arch" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl"; \
+    echo "${sha}  /usr/local/bin/kubectl" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    kubectl version --client

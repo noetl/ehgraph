@@ -27,6 +27,10 @@ spec:
     namespace: ehgraph
     release_name: ehgraph-network
     domain: network
+    # Worker pool for the kubectl verbs (deploy, undeploy, redeploy, restart, restore).
+    # Callers pass it as `execution_pool` on POST /api/execute; the pool's workers run
+    # the image from deploy/ops-worker/Containerfile.
+    ops_pool: ehgraph-ops
     service_port: 8080
     storage: 20Gi
     backup_prefix: gs://noetl-ehgraph/ehgraph-network

@@ -8,9 +8,17 @@
 #
 #   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
 #     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
-#       '{path: "automation/agents/ehgraph/lifecycle/restart", workload: {mcp_resource: $r}}')"
+#       '{path: "automation/agents/ehgraph/lifecycle/restart",
+#         execution_pool: ($r.spec.deployment.ops_pool // "ehgraph-ops"),
+#         workload: {mcp_resource: $r}}')"
 #
 # See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
+#
+# Pool: this playbook runs kubectl, which the stock worker image does not have. Run the
+# whole execution on the `ehgraph-ops` worker pool (a worker built from
+# deploy/ops-worker/Containerfile). The server has no per-step pool selector: set
+# `execution_pool` on the /api/execute request (the resource names it in
+# spec.deployment.ops_pool), or route these paths with NOETL_POOL_ROUTES on the server.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:

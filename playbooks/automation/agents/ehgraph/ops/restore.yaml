@@ -170,11 +170,14 @@ workflow:
           [ "${done_n:-0}" != "1" ] || break
           if [ "${failed_n:-0}" != "0" ]; then
             kubectl logs "job/${JOB}" -n "$NAMESPACE" >&2 || true
-            echo "restore Job ${JOB} failed. ${NAME} is left at replicas 0 and the volume is as the Job found it. If the log says the target is not empty, scale to 0, delete the claim ${PVC} yourself (that destroys this instance's local data), and run restore again. If the volume is intact, scale back to 1." >&2
+            # The failed pod still mounts the claim, and pvc-protection would hold a
+            # `kubectl delete pvc` forever. Remove the Job (and its pod) now.
+            kubectl delete job "$JOB" -n "$NAMESPACE" --wait=true || true
+            echo "restore Job ${JOB} failed (log above; the Job is deleted). ${NAME} is left at replicas 0 and the volume is as the Job found it. If the log says the target is not empty and you mean to replace this data, delete the claim ${PVC} yourself (that destroys this instance's local data) and run restore again. If the volume is intact, scale back to 1." >&2
             exit 1
           fi
           i=$((i + 1))
-          [ "$i" -le 450 ] || { echo "restore Job ${JOB} did not finish in 15 minutes; ${NAME} is left at replicas 0" >&2; exit 1; }
+          [ "$i" -le 450 ] || { echo "restore Job ${JOB} did not finish in 15 minutes and is still running; ${NAME} is left at replicas 0. Scale to 1 after the Job completes, or delete the Job." >&2; exit 1; }
           sleep 2
         done
         kubectl logs "job/${JOB}" -n "$NAMESPACE"

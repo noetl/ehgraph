@@ -1215,10 +1215,14 @@ fn a_failed_restore_job_leaves_the_instance_scaled_to_zero() {
     assert!(run.calls.contains("--replicas=0"), "{}", run.calls);
     assert!(!run.calls.contains("--replicas=1"), "{}", run.calls);
     assert!(!run.calls.contains("rollout"), "{}", run.calls);
-    assert!(
-        run.calls.contains("logs job/ehgraph-restore-network"),
-        "{}",
-        run.calls
+    // The log is printed, then the Job is deleted so its pod releases the claim
+    // (pvc-protection otherwise blocks the operator's `kubectl delete pvc`; found on kind).
+    assert_in_order(
+        &run.calls,
+        &[
+            "logs job/ehgraph-restore-network -n ehgraph",
+            "delete job ehgraph-restore-network -n ehgraph --wait=true",
+        ],
     );
     assert!(run.stderr.contains("left at replicas 0"), "{}", run.stderr);
     // The volume is never deleted, whatever happens.

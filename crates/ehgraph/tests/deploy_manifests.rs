@@ -1350,3 +1350,34 @@ fn shell_scripts_hold_no_template_syntax() {
         }
     }
 }
+
+/// The StatefulSet image is pinned by digest: no `:latest`, no mutable tag, and the
+/// template and the rendered instance agree.
+#[test]
+fn deploy_images_are_pinned_by_digest() {
+    for rel in [
+        "deploy/template/statefulset.yaml",
+        "deploy/instances/ehgraph-network/statefulset.yaml",
+    ] {
+        let text = read(rel);
+        let images: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("image:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(images.len(), 1, "{rel}: expected one image line");
+        let image = images[0];
+        let digest = image
+            .strip_prefix("ghcr.io/noetl/ehgraph@sha256:")
+            .unwrap_or_else(|| {
+                panic!("{rel}: image must be ghcr.io/noetl/ehgraph@sha256:<digest>, got {image}")
+            });
+        assert_eq!(digest.len(), 64, "{rel}: {image}");
+        assert!(
+            digest
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{rel}: {image}"
+        );
+    }
+}

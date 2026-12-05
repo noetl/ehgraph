@@ -96,11 +96,15 @@ Results (playbooks after this run's fixes):
 | backup (`ehgraph_admin`) | COMPLETED, `lab` backed up at version 1 |
 | restart | COMPLETED, new pod Ready, data intact |
 | redeploy | COMPLETED, new revision rolled out, data intact |
-| restore (this PR) | FAILED, exit 3 `not automated`; replicas stay 1 |
+| restore, fail-closed version (#25) | FAILED, exit 3 `not automated`; replicas stay 1 |
+| restore Job version (#26), no `confirm`, wrong `confirm`, or `noetl-cluster` with `confirm` | FAILED, exit 2 before any kubectl call; replicas stay 1 |
+| restore with `confirm`, claim still holding data | FAILED, exit 1: the Job logged `restore target /var/lib/ehgraph is not empty` and was deleted. The StatefulSet stayed at 0 and the volume was unchanged (same PV) |
+| manual `kubectl delete pvc data-ehgraph-network-0`, then restore with `confirm` | COMPLETED: a new empty claim, the Job restored 4 objects from `gs://ehgraph-e2e/ehgraph-network`, scale to 1, rollout. The node read back carries the original write's `execution_id` and `first_seen` |
+| restore with `confirm` after undeploy (no StatefulSet) | FAILED, exit 1, `statefulsets.apps "ehgraph-network" not found`; nothing created |
 | undeploy | COMPLETED, StatefulSet and Service deleted, claim kept |
 | status after undeploy | FAILED, HTTP connection error |
 
-Bugs this run found, now fixed: the resource path is `metadata.path`; an empty `env:` value renders null; the credential `auth:` form; and `execution_id` rendering as a number (Operations, "Template rules found on kind"). Not covered: an `ehgraph-ops` pool defined by noetl/ops, Workload Identity, a GKE volume that has `lost+found`, and RTO at size.
+Bugs this run found, now fixed: a failed restore Job kept the claim mounted, so the documented `kubectl delete pvc` hung (#26); the resource path is `metadata.path`; an empty `env:` value renders null; the credential `auth:` form; and `execution_id` rendering as a number (Operations, "Template rules found on kind"). Not covered: an `ehgraph-ops` pool defined by noetl/ops, Workload Identity, a GKE volume that has `lost+found`, and RTO at size.
 
 ## 5. Record
 

@@ -365,6 +365,18 @@ struct Input<'a> {
 /// Fill one `env:` template expression from a resource, the way the NoETL template
 /// engine would for the resources in this repo.
 fn fill(expr: &str, input: &Input, file: &str) -> String {
+    // NoETL renders an empty string as null and the worker then rejects the step, so
+    // the playbooks default a missing field to "-". A forged empty value fails the
+    // step on the platform; here it reaches the guard as "-", which refuses it too.
+    let out = fill_raw(expr, input, file);
+    if out.is_empty() {
+        "-".to_string()
+    } else {
+        out
+    }
+}
+
+fn fill_raw(expr: &str, input: &Input, file: &str) -> String {
     let path_domain = input.path.rsplit('/').next().unwrap();
     let inner = expr
         .trim()
@@ -390,7 +402,7 @@ fn fill(expr: &str, input: &Input, file: &str) -> String {
         )
     } else if inner.contains("workload.confirm") {
         input.confirm.unwrap_or("").to_string()
-    } else if inner.trim() == "workload.mcp_resource.path" {
+    } else if inner.contains("metadata.path") {
         input.path.to_string()
     } else {
         panic!("{file}: template expression this test does not fill: {inner}");
@@ -935,6 +947,132 @@ fn playbooks_use_the_documented_credential_names() {
     assert!(contract.contains("\n  credential: ehgraph_contract\n"));
     let ops = read("docs/wiki/Operations.md");
     assert!(ops.contains("`ehgraph_admin`") && ops.contains("`ehgraph_contract`"));
+    // Worker 6.19.2 resolves a keychain alias only from the string form of `auth:`. The
+    // struct form `{type: bearer, credential: X}` reads X from secrets already in the
+    // execution context and fails with "Credential 'X' not found in context" (found on
+    // kind, noetl/ehgraph#9).
+    assert!(backup.contains("\n      auth: '{{ workload.admin_credential }}'\n"));
+    assert_eq!(
+        contract
+            .matches("\n      auth: '{{ workload.credential }}'\n")
+            .count(),
+        contract.matches("      kind: mcp\n").count()
+    );
+    for (name, text) in [("backup", &backup), ("contract", &contract)] {
+        assert!(!text.contains("type: bearer"), "{name}: struct auth form");
+        assert!(
+            !text.contains("credential: '{{"),
+            "{name}: struct auth form"
+        );
+    }
+    // A bare `{{ execution_id }}` renders as a number; ehgraph's execution_id is a string.
+    assert!(!contract.contains("execution_id: '{{ execution_id }}'"));
+}
+
+/// Does the YAML text have the nested key `path` (for example `["metadata", "path"]`)?
+/// Walks keys by indentation; enough for the resource files in this repo.
+fn yaml_has(text: &str, path: &[&str]) -> bool {
+    let mut indent = 0usize;
+    let mut lines = text.lines().peekable();
+    'segments: for (depth, key) in path.iter().enumerate() {
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let here = line.len() - trimmed.len();
+            if depth > 0 && here < indent {
+                return false;
+            }
+            let level_ok = if depth == 0 {
+                here == 0
+            } else {
+                here >= indent
+            };
+            if level_ok && trimmed.starts_with(&format!("{key}:")) {
+                indent = here + 1;
+                continue 'segments;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Split a template expression on its top-level `|` (not inside parentheses).
+fn top_level_filters(inner: &str) -> Vec<String> {
+    let (mut depth, mut cur, mut out) = (0i32, String::new(), Vec::new());
+    for c in inner.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '|' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// The caller passes the catalog resource file as JSON (`yq -o=json`), so its path is
+/// `metadata.path`, not a top-level `path` (that was the Python dispatcher's row). A
+/// field the resource does not have, or an expression that renders to an empty string,
+/// becomes null in a shell `env:` and the worker rejects the whole step ("invalid type:
+/// null, expected a string"), found on kind with server 3.166.0 and worker 6.19.2
+/// (noetl/ehgraph#9). So every resource field a playbook reads must exist in the
+/// standalone resource, and every shell `env:` value ends in a non-empty `default(...)`.
+#[test]
+fn templates_read_fields_the_resource_has_and_env_values_never_render_null() {
+    let resource = read("playbooks/automation/agents/ehgraph/resources/ehgraph-network.yaml");
+    for file in playbook_files() {
+        let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("workload.mcp_resource.") {
+            let tail = &rest[at + "workload.mcp_resource.".len()..];
+            let field: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            let field = field.trim_end_matches('.');
+            if field.is_empty() {
+                // Prose: "... as workload.mcp_resource."
+                rest = tail;
+                continue;
+            }
+            let segments: Vec<&str> = field.split('.').collect();
+            assert!(
+                yaml_has(&resource, &segments),
+                "{file}: reads workload.mcp_resource.{field}, which a resource file does not have"
+            );
+            rest = tail;
+        }
+        for block in shell_blocks(&text) {
+            for (key, value) in &block.env {
+                let inner = value
+                    .trim()
+                    .strip_prefix("{{")
+                    .and_then(|e| e.strip_suffix("}}"))
+                    .unwrap_or_else(|| panic!("{file}: {key} is not one template expression"));
+                let filters = top_level_filters(inner);
+                let last = filters.last().unwrap();
+                assert!(
+                    filters.len() > 1 && last.starts_with("default(") && last != "default(\"\")",
+                    "{file} step {}: env {key} can render null; end it with | default(<non-empty>) \
+                     (NoETL renders a missing field, and an empty string, as null)",
+                    block.step
+                );
+            }
+        }
+    }
+    // The helper itself: a missing key is caught.
+    assert!(yaml_has(&resource, &["metadata", "path"]));
+    assert!(!yaml_has(&resource, &["path"]));
+    assert!(!yaml_has(&resource, &["metadata", "nope"]));
 }
 
 /// A fake kubectl for `restore`: answers the StatefulSet reads, loses the pod once the

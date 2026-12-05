@@ -23,7 +23,6 @@ metadata:
   capabilities: [ehgraph, "mcp:lifecycle:status"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec: {}
   verb: status

@@ -47,13 +47,13 @@ workflow:
       # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
       on_provider_error: fail
       tool: graph.upsert
-      auth:
-        type: bearer
-        credential: '{{ workload.credential }}'
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
       arguments:
         namespace: '{{ workload.namespace }}'
         source: contract
-        execution_id: '{{ execution_id }}'
+        # A bare '{{ execution_id }}' renders as a number; ehgraph wants a string.
+        execution_id: 'contract-{{ execution_id }}'
         nodes:
           - id: device:sw1
             type: Device
@@ -71,9 +71,8 @@ workflow:
       # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
       on_provider_error: fail
       tool: graph.node
-      auth:
-        type: bearer
-        credential: '{{ workload.credential }}'
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
       arguments:
         namespace: '{{ workload.namespace }}'
         id: device:sw1
@@ -90,9 +89,8 @@ workflow:
       # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
       on_provider_error: fail
       tool: graph.session.open
-      auth:
-        type: bearer
-        credential: '{{ workload.credential }}'
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
       arguments:
         namespace: '{{ workload.namespace }}'
         owner: contract

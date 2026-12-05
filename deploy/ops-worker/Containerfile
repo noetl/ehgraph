@@ -40,5 +40,7 @@ RUN set -eu; \
     chmod 0755 /usr/local/bin/kubectl; \
     kubectl version --client
 
-# The template `deploy` renders (EHGRAPH_TEMPLATE overrides the path for tests).
+# The templates `deploy` and `restore` render (EHGRAPH_TEMPLATE and
+# EHGRAPH_RESTORE_TEMPLATE override the paths for tests).
 COPY deploy/template/statefulset.yaml /opt/ehgraph/statefulset.yaml
+COPY deploy/template/restore-job.yaml /opt/ehgraph/restore-job.yaml

@@ -337,6 +337,8 @@ struct Run {
     stderr: String,
     calls: String,
     applied: String,
+    /// Everything piped to `kubectl create`, in order.
+    created: String,
 }
 
 /// What the caller passes in for a run of a shell block: the resource fields the
@@ -352,6 +354,12 @@ struct Input<'a> {
     namespace: Option<&'a str>,
     /// Template file `deploy` renders (its worker image carries one); default is the repo's.
     template: Option<PathBuf>,
+    /// Template file `restore` renders; default is the repo's.
+    restore_template: Option<PathBuf>,
+    /// `workload.confirm`.
+    confirm: Option<&'a str>,
+    /// Shell run by the fake `kubectl` after it records a call; it sees the call as `$*`.
+    kubectl_hook: Option<String>,
 }
 
 /// Fill one `env:` template expression from a resource, the way the NoETL template
@@ -392,6 +400,8 @@ fn fill_raw(expr: &str, input: &Input, file: &str) -> String {
                 format!("ehgraph-{path_domain}")
             },
         )
+    } else if inner.contains("workload.confirm") {
+        input.confirm.unwrap_or("").to_string()
     } else if inner.contains("metadata.path") {
         input.path.to_string()
     } else {
@@ -405,13 +415,22 @@ fn run_block(block: &ShellBlock, file: &str, input: &Input) -> Run {
     let bin = tempfile::tempdir().unwrap();
     let calls = bin.path().join("calls");
     let applied = bin.path().join("applied");
+    let created = bin.path().join("created");
     let kubectl = bin.path().join("kubectl");
+    fs::write(
+        bin.path().join("hook"),
+        input.kubectl_hook.clone().unwrap_or_default(),
+    )
+    .unwrap();
     fs::write(
         &kubectl,
         format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in apply) cat > '{}' ;; esac\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$1\" in apply) cat > '{}' ;; create) cat >> '{}' ;; esac\nHOOK_DIR='{}'\n. '{}'\nexit 0\n",
             calls.display(),
-            applied.display()
+            applied.display(),
+            created.display(),
+            bin.path().display(),
+            bin.path().join("hook").display()
         ),
     )
     .unwrap();
@@ -424,10 +443,15 @@ fn run_block(block: &ShellBlock, file: &str, input: &Input) -> Run {
         .template
         .clone()
         .unwrap_or_else(|| root().join("deploy/template/statefulset.yaml"));
+    let restore_template = input
+        .restore_template
+        .clone()
+        .unwrap_or_else(|| root().join("deploy/template/restore-job.yaml"));
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&block.script)
         .env("EHGRAPH_TEMPLATE", template)
+        .env("EHGRAPH_RESTORE_TEMPLATE", restore_template)
         .env(
             "PATH",
             format!(
@@ -445,11 +469,12 @@ fn run_block(block: &ShellBlock, file: &str, input: &Input) -> Run {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         calls: fs::read_to_string(&calls).unwrap_or_default(),
         applied: fs::read_to_string(&applied).unwrap_or_default(),
+        created: fs::read_to_string(&created).unwrap_or_default(),
     }
 }
 
 /// The playbooks that run kubectl against a standalone domain's StatefulSet, plus
-/// `restore`, which is guarded the same way but fails closed.
+/// `restore`, which is guarded the same way and also needs `workload.confirm`.
 fn kubectl_playbooks() -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = MUTATING_VERBS
         .iter()
@@ -600,10 +625,10 @@ fn kubectl_playbooks_refuse_anything_but_a_standalone_instance_before_kubectl() 
                     "{at}: the guard step must not call kubectl"
                 );
             } else if verb == "restore" {
-                // Fails closed: not automated, and nothing is scaled or deleted.
-                assert_eq!(run.code, Some(3), "{at}: {}", run.stderr);
+                // A valid instance still needs the explicit confirmation, before any kubectl.
+                assert_eq!(run.code, Some(2), "{at}: {}", run.stderr);
                 assert!(run.calls.is_empty(), "{at}: {}", run.calls);
-                assert!(run.stderr.contains("not automated"), "{}", run.stderr);
+                assert!(run.stderr.contains("workload.confirm"), "{}", run.stderr);
             } else {
                 assert_eq!(run.code, Some(0), "{at}: {}", run.stderr);
                 assert!(run.calls.contains("ehgraph-network"), "{at}: {}", run.calls);
@@ -1048,4 +1073,280 @@ fn templates_read_fields_the_resource_has_and_env_values_never_render_null() {
     assert!(yaml_has(&resource, &["metadata", "path"]));
     assert!(!yaml_has(&resource, &["path"]));
     assert!(!yaml_has(&resource, &["metadata", "nope"]));
+}
+
+/// A fake kubectl for `restore`: answers the StatefulSet reads, loses the pod once the
+/// StatefulSet is scaled to 0, and reports the restore Job as succeeded or failed.
+fn restore_hook(job_ok: bool, pvc_exists: bool, image: &str) -> String {
+    format!(
+        r#"
+case "$*" in
+  "scale "*"--replicas=0") touch "$HOOK_DIR/scaled0" ;;
+  "get pod "*) [ ! -f "$HOOK_DIR/scaled0" ] || exit 1 ;;
+  "get pvc "*) {pvc} ;;
+  *containers*image*) echo '{image}' ;;
+  *serviceAccountName*) echo ehgraph-sa ;;
+  *requests.storage*) echo 20Gi ;;
+  *storageClassName*) : ;;
+  *status.succeeded*) {ok} ;;
+  *status.failed*) {failed} ;;
+esac
+"#,
+        pvc = if pvc_exists { "exit 0" } else { "exit 1" },
+        ok = if job_ok { "echo 1" } else { ":" },
+        failed = if job_ok { ":" } else { "echo 1" },
+    )
+}
+
+fn restore_block() -> ShellBlock {
+    let text = read("playbooks/automation/agents/ehgraph/ops/restore.yaml");
+    shell_blocks(&text)
+        .into_iter()
+        .find(|b| b.step == "restore")
+        .unwrap()
+}
+
+fn restore_input(hook: String) -> Input<'static> {
+    Input {
+        confirm: Some("restore-network"),
+        kubectl_hook: Some(hook),
+        ..network()
+    }
+}
+
+/// Positions of `needles` in `calls`, which must appear in this order.
+fn assert_in_order(calls: &str, needles: &[&str]) {
+    let mut from = 0;
+    for needle in needles {
+        match calls[from..].find(needle) {
+            Some(at) => from += at + needle.len(),
+            None => panic!("`{needle}` is missing or out of order in:\n{calls}"),
+        }
+    }
+}
+
+#[test]
+fn restore_runs_a_job_on_the_volume_between_scale_down_and_scale_up() {
+    let block = restore_block();
+    let image = "ghcr.io/noetl/ehgraph:test";
+    // The claim is gone (the operator deleted it): the playbook makes an empty one.
+    let run = run_block(
+        &block,
+        "restore",
+        &restore_input(restore_hook(true, false, image)),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_in_order(
+        &run.calls,
+        &[
+            "get statefulset ehgraph-network -n ehgraph",
+            "scale statefulset ehgraph-network -n ehgraph --replicas=0",
+            "get pod ehgraph-network-0 -n ehgraph",
+            "get pvc data-ehgraph-network-0 -n ehgraph",
+            "create -n ehgraph -f -",
+            "delete job ehgraph-restore-network -n ehgraph --ignore-not-found --wait=true",
+            "create -n ehgraph -f -",
+            "get job ehgraph-restore-network",
+            "logs job/ehgraph-restore-network -n ehgraph",
+            "delete job ehgraph-restore-network -n ehgraph --wait=true",
+            "scale statefulset ehgraph-network -n ehgraph --replicas=1",
+            "rollout status statefulset ehgraph-network -n ehgraph --timeout=300s",
+        ],
+    );
+    // Nothing but the Job is ever deleted, and nothing is applied over live objects.
+    for line in run.calls.lines() {
+        if line.starts_with("delete ") {
+            assert!(
+                line.starts_with("delete job ehgraph-restore-network "),
+                "{line}"
+            );
+        }
+        assert!(!line.starts_with("apply"), "{line}");
+        assert!(
+            !line.contains("pvc") || line.starts_with("get pvc"),
+            "{line}"
+        );
+        assert!(
+            line.contains("-n ehgraph") || line.contains("job/"),
+            "{line}"
+        );
+    }
+    // The created objects: an empty claim of the StatefulSet's size, then the Job.
+    let (pvc, job) = run.created.split_once("apiVersion: batch/v1").unwrap();
+    assert!(pvc.contains("name: data-ehgraph-network-0"), "{pvc}");
+    assert!(pvc.contains("storage: 20Gi"), "{pvc}");
+    assert!(!pvc.contains("storageClassName"), "{pvc}");
+    assert!(job.contains(&format!("image: {image}")), "{job}");
+    assert!(job.contains("serviceAccountName: ehgraph-sa"), "{job}");
+    assert!(job.contains("claimName: data-ehgraph-network-0"), "{job}");
+    assert!(
+        job.contains(r#"args: ["restore", "--config", "/etc/ehgraph/config.toml"]"#),
+        "{job}"
+    );
+    assert!(job.contains("name: ehgraph-network\n"), "config map");
+    assert!(
+        !run.created.contains("__"),
+        "unfilled placeholder:\n{}",
+        run.created
+    );
+
+    // The claim is still there: it is left alone, not recreated.
+    let run = run_block(
+        &block,
+        "restore",
+        &restore_input(restore_hook(true, true, image)),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        !run.created.contains("PersistentVolumeClaim"),
+        "{}",
+        run.created
+    );
+}
+
+#[test]
+fn a_failed_restore_job_leaves_the_instance_scaled_to_zero() {
+    let run = run_block(
+        &restore_block(),
+        "restore",
+        &restore_input(restore_hook(false, true, "ghcr.io/noetl/ehgraph:test")),
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.calls.contains("--replicas=0"), "{}", run.calls);
+    assert!(!run.calls.contains("--replicas=1"), "{}", run.calls);
+    assert!(!run.calls.contains("rollout"), "{}", run.calls);
+    // The log is printed, then the Job is deleted so its pod releases the claim
+    // (pvc-protection otherwise blocks the operator's `kubectl delete pvc`; found on kind).
+    assert_in_order(
+        &run.calls,
+        &[
+            "logs job/ehgraph-restore-network -n ehgraph",
+            "delete job ehgraph-restore-network -n ehgraph --wait=true",
+        ],
+    );
+    assert!(run.stderr.contains("left at replicas 0"), "{}", run.stderr);
+    // The volume is never deleted, whatever happens.
+    assert!(!run.calls.contains("delete pvc"), "{}", run.calls);
+}
+
+#[test]
+fn restore_needs_the_exact_confirmation_and_a_good_template_before_touching_anything() {
+    let block = restore_block();
+    for confirm in [
+        None,
+        Some(""),
+        Some("yes"),
+        Some("restore-other"),
+        Some("restore-network "),
+    ] {
+        let run = run_block(
+            &block,
+            "restore",
+            &Input {
+                confirm,
+                ..restore_input(restore_hook(true, true, "img"))
+            },
+        );
+        assert_eq!(run.code, Some(2), "{confirm:?}: {}", run.stderr);
+        assert!(run.calls.is_empty(), "{confirm:?}: {}", run.calls);
+    }
+    let run = run_block(
+        &block,
+        "restore",
+        &Input {
+            restore_template: Some(PathBuf::from("/nonexistent/restore-job.yaml")),
+            ..restore_input(restore_hook(true, true, "img"))
+        },
+    );
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.calls.is_empty(), "{}", run.calls);
+
+    // A template for another claim or kind is refused before the scale-down.
+    let dir = tempfile::tempdir().unwrap();
+    let template = read("deploy/template/restore-job.yaml");
+    for (what, text) in [
+        (
+            "other claim",
+            template.replace("claimName: data-ehgraph-", "claimName: other-"),
+        ),
+        ("not a job", template.replace("kind: Job", "kind: Pod")),
+    ] {
+        let path = dir.path().join("t.yaml");
+        fs::write(&path, text).unwrap();
+        let run = run_block(
+            &block,
+            "restore",
+            &Input {
+                restore_template: Some(path),
+                ..restore_input(restore_hook(true, true, "img"))
+            },
+        );
+        assert_eq!(run.code, Some(2), "{what}: {}", run.stderr);
+        assert!(!run.calls.contains("scale"), "{what}: {}", run.calls);
+    }
+
+    // A value read from the cluster is not passed into the manifest if it has shell or
+    // sed metacharacters.
+    let run = run_block(
+        &block,
+        "restore",
+        &restore_input(restore_hook(true, true, "x;touch /tmp/pwn")),
+    );
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(!run.calls.contains("scale"), "{}", run.calls);
+}
+
+/// The Job template matches the StatefulSet it restores for: same data claim name, same
+/// namespace, and labels that the Service does not select.
+#[test]
+fn the_restore_job_template_matches_the_statefulset_template() {
+    let job = read("deploy/template/restore-job.yaml");
+    let sts = manifest_template();
+    assert!(sts.contains("  volumeClaimTemplates:\n    - metadata:\n        name: data\n"));
+    assert!(sts.contains("name: ehgraph-__DOMAIN__\n  namespace: ehgraph\n"));
+    assert!(job.contains("kind: Job\n"));
+    assert!(job.contains("name: ehgraph-restore-__DOMAIN__\n  namespace: ehgraph\n"));
+    // `<claim template>-<statefulset>-<ordinal>` is the claim the pod would get.
+    assert!(job.contains("claimName: data-ehgraph-__DOMAIN__-0\n"));
+    assert!(
+        job.contains("name: ehgraph-__DOMAIN__\n"),
+        "config map name"
+    );
+    assert!(
+        job.contains("mountPath: /var/lib/ehgraph") && sts.contains("mountPath: /var/lib/ehgraph")
+    );
+    assert!(job.contains("mountPath: /etc/ehgraph") && sts.contains("mountPath: /etc/ehgraph"));
+    // The Service selects `app: ehgraph`; a restore pod must never match it.
+    assert!(
+        !job.lines().any(|l| l.trim() == "app: ehgraph"),
+        "restore pod would receive traffic"
+    );
+    assert!(job.contains("backoffLimit: 0"));
+    assert!(job.contains("restartPolicy: Never"));
+    for placeholder in ["__IMAGE__", "__SERVICE_ACCOUNT__"] {
+        assert!(job.contains(placeholder), "{placeholder}");
+    }
+    // The image carries it where the playbook looks for it.
+    let image = read("deploy/ops-worker/Containerfile");
+    assert!(
+        image.contains("\nCOPY deploy/template/restore-job.yaml /opt/ehgraph/restore-job.yaml\n")
+    );
+}
+
+/// The NoETL template engine renders every string in a tool config, so a script must not
+/// contain template syntax of its own: `${#var}` starts a minijinja comment.
+#[test]
+fn shell_scripts_hold_no_template_syntax() {
+    for file in playbook_files() {
+        let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
+        for block in shell_blocks(&text) {
+            for syntax in ["{{", "{%", "{#"] {
+                assert!(
+                    !block.script.contains(syntax),
+                    "{file} step {}: `{syntax}` in a script would be rendered by the template engine",
+                    block.step
+                );
+            }
+        }
+    }
 }

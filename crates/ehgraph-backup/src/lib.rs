@@ -315,6 +315,21 @@ fn checkpoint_label(target: &dyn ObjectStore) -> String {
     )
 }
 
+/// Is the data directory empty, as a freshly provisioned volume is? A filesystem
+/// formatted by the platform (ext4) leaves a `lost+found` directory at the root of the
+/// mount. It is not instance data, so a restore into a new volume must not refuse because
+/// of it. Anything else, including a file called `lost+found`, is content.
+fn is_empty_volume(data_dir: &Path) -> Result<bool, EhError> {
+    for entry in fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let is_lost_and_found = entry.file_name() == "lost+found" && entry.file_type()?.is_dir();
+        if !is_lost_and_found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn restore_from(target: &dyn ObjectStore, data_dir: &Path) -> Result<Checkpoint, EhError> {
     // Read (and format-check, E9) the checkpoint BEFORE writing anything, so an older
     // build refuses a newer backup without leaving a half-restored directory.
@@ -324,7 +339,7 @@ fn restore_from(target: &dyn ObjectStore, data_dir: &Path) -> Result<Checkpoint,
             target.describe()
         )));
     };
-    if data_dir.exists() && fs::read_dir(data_dir)?.next().is_some() {
+    if data_dir.exists() && !is_empty_volume(data_dir)? {
         return Err(EhError::conflict(format!(
             "restore target {} is not empty",
             data_dir.display()

@@ -1,0 +1,52 @@
+# One-shot restore of a standalone instance from its backup prefix. Used only by
+# playbooks/automation/agents/ehgraph/ops/restore (the ehgraph-ops worker image carries
+# this file at /opt/ehgraph/restore-job.yaml). The playbook fills the placeholders:
+#   __DOMAIN__           the instance's topology domain
+#   __IMAGE__            the image of the live StatefulSet's container
+#   __SERVICE_ACCOUNT__  the live StatefulSet's service account, or `default`
+# The Job mounts the same config and the same data volume as the pod, runs as the same
+# service account (so a Workload Identity backup target is reachable), and runs
+# `ehgraph restore`, which refuses a data directory that holds anything but a fresh
+# volume's `lost+found`. It never deletes or overwrites data.
+# The labels differ from the StatefulSet pod's on purpose: the Service selects
+# app=ehgraph, and a restore pod must not receive traffic.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ehgraph-restore-__DOMAIN__
+  namespace: ehgraph
+  labels:
+    app: ehgraph-restore
+    ehgraph.io/domain: __DOMAIN__
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+        app: ehgraph-restore
+        ehgraph.io/domain: __DOMAIN__
+    spec:
+      restartPolicy: Never
+      serviceAccountName: __SERVICE_ACCOUNT__
+      containers:
+        - name: restore
+          image: __IMAGE__
+          args: ["restore", "--config", "/etc/ehgraph/config.toml"]
+          env:
+            - name: EHGRAPH_INSTANCE_ID
+              value: ehgraph-__DOMAIN__
+            - name: EHGRAPH_DOMAIN
+              value: __DOMAIN__
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/ehgraph
+            - name: config
+              mountPath: /etc/ehgraph
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-ehgraph-__DOMAIN__-0
+        - name: config
+          configMap:
+            name: ehgraph-__DOMAIN__

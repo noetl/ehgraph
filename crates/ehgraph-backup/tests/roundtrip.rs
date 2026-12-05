@@ -179,3 +179,35 @@ fn restore_after_compaction_equals_the_live_graph() {
         "pre-compaction parts were cleared, not adopted"
     );
 }
+
+/// A new ext4 volume holds a `lost+found` directory. Restore treats that as empty, and
+/// still refuses a directory holding anything else (or a file named `lost+found`).
+#[test]
+fn restore_accepts_a_fresh_volume_with_lost_and_found_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    let store = Store::open(StoreConfig::for_tests(dir.path().to_path_buf())).unwrap();
+    let version = write(&store, "lab", "device:sw1");
+    ship(&store, backup.path(), 1_000).unwrap();
+    drop(store);
+
+    let fresh = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fresh.path().join("lost+found")).unwrap();
+    restore(backup.path(), fresh.path()).unwrap();
+    let reopened = Store::open(StoreConfig::for_tests(fresh.path().to_path_buf())).unwrap();
+    assert_eq!(reopened.head("lab").unwrap(), version);
+    drop(reopened);
+
+    // Other content is still refused, and nothing is written.
+    for entry in ["manifest.json", "data"] {
+        let used = tempfile::tempdir().unwrap();
+        std::fs::create_dir(used.path().join("lost+found")).unwrap();
+        std::fs::create_dir(used.path().join(entry)).unwrap();
+        let err = restore(backup.path(), used.path()).unwrap_err();
+        assert!(err.message.contains("is not empty"), "{}", err.message);
+    }
+    let file = tempfile::tempdir().unwrap();
+    std::fs::write(file.path().join("lost+found"), b"x").unwrap();
+    let err = restore(backup.path(), file.path()).unwrap_err();
+    assert!(err.message.contains("is not empty"), "{}", err.message);
+}

@@ -1,3 +1,13 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Not a kind: Mcp
+# lifecycle verb. Standalone instances only: an embedded domain restores with its host.
+# Run it directly:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/ops/restore", workload: {mcp_resource: $r}}')"
+#
+# Needs a worker with kubectl and RBAC on the ehgraph namespace (see
+# docs/wiki/Operations.md#lifecycle-playbooks).
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
@@ -7,9 +17,7 @@ metadata:
     Offline restore. Scale the StatefulSet to 0, empty the volume, run
     `ehgraph restore --config ...`, then scale back to 1. Restore refuses a non-empty data dir.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, kubernetes, "ehgraph:ops:restore"]
 workload:
   instance: ""
   mcp_resource:
@@ -17,18 +25,37 @@ workload:
     spec:
       deployment: {}
 workflow:
+  - step: start
+    desc: Entry point.
+    tool:
+      kind: noop
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: restore
   - step: restore
     desc: Restore the object-store prefix into an empty volume, then start the primary.
     tool:
       kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          NAME='{{ workload.mcp_resource.metadata.name | default(workload.instance) }}'
-          NAMESPACE='{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
-          echo "scale ${NAME} to 0, ehgraph restore --config /etc/ehgraph/config.toml, scale back to 1"
-          kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=0
-          kubectl wait --for=delete pod -l "ehgraph.io/instance=${NAME}" -n "$NAMESPACE" --timeout=180s || true
-          # The restore command runs inside a one-shot pod with the same volume and backup prefix.
-          echo "ehgraph restore --config /etc/ehgraph/config.toml"
-          kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=1
+      timeout_seconds: 900
+      env:
+        NAME: '{{ workload.mcp_resource.metadata.name | default(workload.instance) }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
+      command: |
+        set -eu
+        echo "scale ${NAME} to 0, ehgraph restore --config /etc/ehgraph/config.toml, scale back to 1"
+        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=0
+        kubectl wait --for=delete pod -l "ehgraph.io/instance=${NAME}" -n "$NAMESPACE" --timeout=180s || true
+        # The restore command runs inside a one-shot pod with the same volume and backup prefix.
+        echo "ehgraph restore --config /etc/ehgraph/config.toml"
+        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=1
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

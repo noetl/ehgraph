@@ -1,6 +1,9 @@
-# Register this catalog resource as-is. Lifecycle dispatch (noetl >= 2.26)
-# passes the resource as workload.mcp_resource, so one shared playbook
-# serves every instance. domain is the last path segment; instance_id is metadata.name.
+# Register this catalog resource as-is. spec.lifecycle names the shared playbook for
+# each verb. The Rust noetl-server (>= 3.166.0) does not dispatch by verb (the Python
+# 2.26 `POST /api/mcp/{path}/lifecycle/{verb}` route is gone), so a caller runs the
+# named playbook with `POST /api/execute` and passes this resource as
+# workload.mcp_resource. One shared playbook serves every instance. domain is the last
+# path segment; instance_id is metadata.name. See docs/wiki/Operations.md.
 apiVersion: noetl.io/v2
 kind: Mcp
 metadata:

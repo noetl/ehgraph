@@ -1,28 +1,55 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Not a kind: Mcp
+# lifecycle verb (kind: Mcp has no backup verb). Run it directly:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/ops/backup", workload: {mcp_resource: $r}}')"
+#
+# The operator token (an ehgraph grant with namespace = "*") comes from a NoETL bearer
+# credential named by workload.admin_credential, not from the workload or the worker env.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_ops_backup
   path: automation/agents/ehgraph/ops/backup
   description: |
-    Not a kind: Mcp lifecycle verb. Call with workload.instance set to the
-    catalog resource name, or pass workload.mcp_resource the same way lifecycle does.
+    Ask the running primary to seal and ship to its object-store prefix. Head is written
+    last. Works for standalone and embedded instances. The caller passes the kind: Mcp
+    resource as workload.mcp_resource.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, "ehgraph:ops:backup"]
 workload:
-  instance: ""
   mcp_resource:
     metadata: {}
     spec: {}
+  admin_credential: ehgraph_admin
 workflow:
+  - step: start
+    desc: Entry point.
+    tool:
+      kind: noop
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: backup
   - step: backup
     desc: Ask the running primary to seal and ship. Head is written last.
     tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          BASE='{{ workload.mcp_resource.spec.url | default("") }}'
-          BASE="${BASE%/mcp}"
-          curl -fsS -X POST -H "Authorization: Bearer ${EHGRAPH_TOKEN}" "$BASE/v1/admin/backup"
+      kind: http
+      method: POST
+      # spec.url is <base>/mcp; the admin route is <base>/v1/admin/backup.
+      url: '{{ workload.mcp_resource.spec.url | default("") | replace("/mcp", "") }}/v1/admin/backup'
+      auth:
+        type: bearer
+        credential: '{{ workload.admin_credential }}'
+      timeout_seconds: 600
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

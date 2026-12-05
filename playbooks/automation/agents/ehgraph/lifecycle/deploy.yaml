@@ -1,15 +1,27 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Written for the
+# Rust runtime: a `start` step, one `command:` string per shell tool, values passed in
+# through `env:` instead of being templated into the script.
+#
+# Nothing dispatches this by verb any more. The Python-era
+# `POST /api/mcp/{path}/lifecycle/{verb}` route (noetl 2.26) is gone from the Rust
+# server, so the caller passes the catalog resource itself as `mcp_resource`:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/lifecycle/deploy", workload: {mcp_resource: $r}}')"
+#
+# See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_deploy
   path: automation/agents/ehgraph/lifecycle/deploy
   description: |
-    Deploy one ehgraph instance from its kind: Mcp resource.
-    The server dispatcher fills workload.mcp_resource. replicas stays 1.
+    Deploy one standalone ehgraph instance from its kind: Mcp resource. replicas stays 1.
+    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses an
+    embedded domain (spec.deployment.mode: embedded, or a domain in EMBEDDED_DOMAINS).
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, kubernetes, "mcp:lifecycle:deploy"]
 workload:
   mcp_resource:
     path: ""
@@ -18,34 +30,82 @@ workload:
       deployment: {}
   verb: deploy
 workflow:
+  - step: start
+    desc: Refuse an embedded domain before any step that can reach kubectl.
+    tool:
+      kind: shell
+      env:
+        MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
+      command: |
+        set -eu
+        # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
+        # Deploying, deleting, or rolling a standalone pod for it would make a second
+        # primary on another volume, or act on the wrong workload. Refuse.
+        EMBEDDED_DOMAINS="noetl-cluster"
+        if [ -z "$GUARD_DOMAIN" ]; then
+          echo "refusing deploy: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
+          exit 2
+        fi
+        if [ "$MODE" = "embedded" ]; then
+          echo "refusing deploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
+          exit 2
+        fi
+        for embedded in $EMBEDDED_DOMAINS; do
+          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
+            echo "refusing deploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
+            exit 2
+          fi
+        done
+        echo "guard ok: ${GUARD_DOMAIN} is standalone"
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: deploy
   - step: deploy
     desc: Render the StatefulSet (replicas 1, RWO volume) and apply it.
     tool:
       kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
-          # Deploying, deleting, or rolling a standalone pod for it would make a second
-          # primary on another volume, or act on the wrong workload. Refuse.
-          EMBEDDED_DOMAINS="noetl-cluster"
-          MODE='{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
-          GUARD_DOMAIN='{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-          if [ "$MODE" = "embedded" ]; then
-            echo "refusing deploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
+      timeout_seconds: 300
+      env:
+        MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
+        GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
+        PATH_VALUE: '{{ workload.mcp_resource.path }}'
+        NAME: '{{ workload.mcp_resource.metadata.name | default("ehgraph-" ~ (workload.mcp_resource.path | split("/") | last)) }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
+      command: |
+        set -eu
+        # Same guard again: this step must refuse on its own, whatever routes to it.
+        # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
+        # Deploying, deleting, or rolling a standalone pod for it would make a second
+        # primary on another volume, or act on the wrong workload. Refuse.
+        EMBEDDED_DOMAINS="noetl-cluster"
+        if [ -z "$GUARD_DOMAIN" ]; then
+          echo "refusing deploy: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
+          exit 2
+        fi
+        if [ "$MODE" = "embedded" ]; then
+          echo "refusing deploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
+          exit 2
+        fi
+        for embedded in $EMBEDDED_DOMAINS; do
+          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
+            echo "refusing deploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
             exit 2
           fi
-          for embedded in $EMBEDDED_DOMAINS; do
-            if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-              echo "refusing deploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-              exit 2
-            fi
-          done
-          PATH_VALUE='{{ workload.mcp_resource.path }}'
-          DOMAIN="${PATH_VALUE##*/}"
-          NAME='{{ workload.mcp_resource.metadata.name | default("ehgraph-" ~ (workload.mcp_resource.path | split("/") | last)) }}'
-          NAMESPACE='{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
-          echo "deploy ${NAME} domain=${DOMAIN} namespace=${NAMESPACE} replicas=1"
-          # Render deploy/template/statefulset.yaml with DOMAIN and kubectl apply -n "$NAMESPACE" -f -
-          # in the cluster that owns this catalog. The chart/image is ghcr.io/noetl/ehgraph.
-          kubectl get statefulset "$NAME" -n "$NAMESPACE" >/dev/null 2>&1 || true
+        done
+        DOMAIN="${PATH_VALUE##*/}"
+        echo "deploy ${NAME} domain=${DOMAIN} namespace=${NAMESPACE} replicas=1"
+        # Render deploy/template/statefulset.yaml with DOMAIN and kubectl apply -n "$NAMESPACE" -f -
+        # in the cluster that owns this catalog. The chart/image is ghcr.io/noetl/ehgraph.
+        kubectl get statefulset "$NAME" -n "$NAMESPACE" >/dev/null 2>&1 || true
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

@@ -264,43 +264,102 @@ fn the_render_script_refuses_an_embedded_domain_and_writes_nothing() {
     }
 }
 
-/// Run a lifecycle playbook's shell with its template expressions filled from a
-/// resource, and a fake `kubectl` that records every call.
-fn run_lifecycle(verb: &str, path: &str, mode: Option<&str>) -> (Option<i32>, String, String) {
-    let text = read(&format!(
-        "playbooks/automation/agents/ehgraph/lifecycle/{verb}.yaml"
-    ));
-    let start = text.find("        - |\n").expect("one shell block") + "        - |\n".len();
-    let script: String = text[start..]
-        .lines()
-        .map(|l| l.strip_prefix("          ").unwrap_or(l.trim_start()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let domain = path.rsplit('/').next().unwrap();
-    let mut filled = String::new();
-    let mut rest = script.as_str();
-    while let Some(open) = rest.find("{{") {
-        filled.push_str(&rest[..open]);
-        let close = rest[open..].find("}}").unwrap() + open;
-        let expr = &rest[open + 2..close];
-        let value = if expr.contains("deployment.mode") {
-            mode.unwrap_or("standalone").to_string()
-        } else if expr.contains("deployment.domain") {
-            domain.to_string()
-        } else if expr.contains("deployment.namespace") {
-            "ehgraph".to_string()
-        } else if expr.contains("metadata.name") {
-            format!("ehgraph-{domain}")
-        } else if expr.trim() == "workload.mcp_resource.path" {
-            path.to_string()
-        } else {
-            panic!("{verb}: template expression this test does not fill: {expr}");
-        };
-        filled.push_str(&value);
-        rest = &rest[close + 2..];
-    }
-    filled.push_str(rest);
+/// One `kind: shell` tool from a playbook in the server dialect: its `env:` map (values
+/// are template expressions) and its `command: |` script.
+struct ShellBlock {
+    step: String,
+    env: Vec<(String, String)>,
+    script: String,
+}
 
+/// Every `kind: shell` tool in a playbook, in step order. The playbooks are hand-written
+/// with a fixed layout (steps at two spaces, tool fields at six, env and script lines at
+/// eight), which `playbooks_use_the_server_dialect` also pins.
+fn shell_blocks(text: &str) -> Vec<ShellBlock> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut step = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(name) = line.strip_prefix("  - step: ") {
+            step = name.trim().to_string();
+        }
+        if line == "      kind: shell" {
+            let mut env = Vec::new();
+            let mut script = Vec::new();
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("      ") {
+                let l = lines[i];
+                if l == "      env:" {
+                    i += 1;
+                    while i < lines.len() && lines[i].starts_with("        ") {
+                        let (k, v) = lines[i].trim().split_once(": ").unwrap();
+                        env.push((k.to_string(), v.trim_matches('\'').to_string()));
+                        i += 1;
+                    }
+                    continue;
+                }
+                if l == "      command: |" {
+                    i += 1;
+                    while i < lines.len()
+                        && (lines[i].starts_with("        ") || lines[i].is_empty())
+                    {
+                        script.push(lines[i].strip_prefix("        ").unwrap_or(""));
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            out.push(ShellBlock {
+                step: step.clone(),
+                env,
+                script: script.join("\n"),
+            });
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Fill one `env:` template expression from a resource, the way the NoETL template
+/// engine would for the resources in this repo.
+fn fill(expr: &str, path: &str, mode: Option<&str>, file: &str) -> String {
+    let domain = path.rsplit('/').next().unwrap();
+    let inner = expr
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|e| e.strip_suffix("}}"))
+        .unwrap_or_else(|| panic!("{file}: env value is not one template expression: {expr}"));
+    if inner.contains("deployment.mode") {
+        mode.unwrap_or("standalone").to_string()
+    } else if inner.contains("deployment.domain") {
+        domain.to_string()
+    } else if inner.contains("deployment.namespace") {
+        "ehgraph".to_string()
+    } else if inner.contains("metadata.name") {
+        if domain.is_empty() {
+            String::new()
+        } else {
+            format!("ehgraph-{domain}")
+        }
+    } else if inner.trim() == "workload.mcp_resource.path" {
+        path.to_string()
+    } else {
+        panic!("{file}: template expression this test does not fill: {inner}");
+    }
+}
+
+/// Run one shell block with its env filled from a resource, and a fake `kubectl` that
+/// records every call. Uses `sh`, the worker shell tool's default.
+fn run_block(
+    block: &ShellBlock,
+    file: &str,
+    path: &str,
+    mode: Option<&str>,
+) -> (Option<i32>, String, String) {
     let bin = tempfile::tempdir().unwrap();
     let calls = bin.path().join("calls");
     let kubectl = bin.path().join("kubectl");
@@ -314,19 +373,19 @@ fn run_lifecycle(verb: &str, path: &str, mode: Option<&str>) -> (Option<i32>, St
         .arg(&kubectl)
         .status()
         .unwrap();
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg(&filled)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.path().display(),
-                std::env::var("PATH").unwrap()
-            ),
-        )
-        .output()
-        .unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(&block.script).env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
+    for (k, v) in &block.env {
+        cmd.env(k, fill(v, path, mode, file));
+    }
+    let out = cmd.output().unwrap();
     let recorded = fs::read_to_string(&calls).unwrap_or_default();
     (
         out.status.code(),
@@ -340,28 +399,157 @@ fn mutating_lifecycle_playbooks_refuse_embedded_domains_before_kubectl() {
     for verb in MUTATING_VERBS {
         let file = format!("lifecycle/{verb}.yaml");
         let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
+        let blocks = shell_blocks(&text);
+        let steps: Vec<_> = blocks.iter().map(|b| b.step.as_str()).collect();
         assert_eq!(
-            declared_embedded(&text, &file),
-            embedded_domains(),
-            "{file}"
+            steps,
+            ["start", verb],
+            "{file}: a guard at start, then the verb step"
         );
 
-        for d in embedded_domains() {
-            let path = format!("mcp/ehgraph/{d}");
-            // Marked embedded, and a hand-written resource that forgot the mode.
-            for mode in [Some("embedded"), None] {
-                let (code, calls, stderr) = run_lifecycle(verb, &path, mode);
-                assert_eq!(code, Some(2), "{verb} {d} mode={mode:?}: {stderr}");
-                assert!(calls.is_empty(), "{verb} {d} reached kubectl: {calls}");
-                assert!(stderr.contains("refusing"), "{stderr}");
+        // Every shell block, the start guard and the verb step itself, refuses alone.
+        for block in &blocks {
+            let at = format!("{file} step {}", block.step);
+            assert_eq!(
+                declared_embedded(&block.script, &at),
+                embedded_domains(),
+                "{at}"
+            );
+            for d in embedded_domains() {
+                let path = format!("mcp/ehgraph/{d}");
+                // Marked embedded, and a hand-written resource that forgot the mode.
+                for mode in [Some("embedded"), None] {
+                    let (code, calls, stderr) = run_block(block, &at, &path, mode);
+                    assert_eq!(code, Some(2), "{at} {d} mode={mode:?}: {stderr}");
+                    assert!(calls.is_empty(), "{at} {d} reached kubectl: {calls}");
+                    assert!(stderr.contains("refusing"), "{stderr}");
+                }
+            }
+            // No resource at all (the workload default) is refused too.
+            let (code, calls, stderr) = run_block(block, &at, "", None);
+            assert_eq!(code, Some(2), "{at} with no resource: {stderr}");
+            assert!(calls.is_empty(), "{at} with no resource reached kubectl");
+
+            // A standalone domain still goes through.
+            let (code, calls, stderr) = run_block(block, &at, "mcp/ehgraph/network", None);
+            assert_eq!(code, Some(0), "{at} network: {stderr}");
+            if block.step == "start" {
+                assert!(
+                    calls.is_empty(),
+                    "{at}: the guard step must not call kubectl"
+                );
+            } else if verb != "deploy" {
+                assert!(calls.contains("ehgraph-network"), "{at}: {calls}");
             }
         }
+    }
+}
 
-        // A standalone domain still goes through to kubectl.
-        let (code, calls, stderr) = run_lifecycle(verb, "mcp/ehgraph/network", None);
-        assert_eq!(code, Some(0), "{verb} network: {stderr}");
-        if verb != "deploy" {
-            assert!(calls.contains("ehgraph-network"), "{verb}: {calls}");
+/// Every playbook under `playbooks/` that the server will register.
+fn playbook_files() -> Vec<String> {
+    let base = root().join("playbooks/automation/agents/ehgraph");
+    let mut out = Vec::new();
+    for dir in ["lifecycle", "ops", "contract"] {
+        for e in fs::read_dir(base.join(dir)).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "yaml") {
+                out.push(format!(
+                    "{dir}/{}",
+                    p.file_name().unwrap().to_string_lossy()
+                ));
+            }
+        }
+    }
+    out.sort();
+    assert!(out.len() >= 9, "{out:?}");
+    out
+}
+
+/// Static check of the rules the Rust noetl-server and worker enforce at run time, so a
+/// playbook that slides back into the local-CLI dialect fails here and not on a cluster
+/// (noetl/ehgraph#9). Semantic rules: a `start` step, unique step names, `next` targets
+/// that exist. Shell rules: one `command:` string (no `cmds:` list).
+#[test]
+fn playbooks_use_the_server_dialect() {
+    for file in playbook_files() {
+        let text = read(&format!("playbooks/automation/agents/ehgraph/{file}"));
+        assert!(text.contains("\nkind: Playbook\n"), "{file}");
+        assert!(text.contains("\nworkflow:\n"), "{file}");
+        for stale in ["cmds:", "noetl-runtime/1", "profile: local", "resource: \""] {
+            assert!(
+                !text.contains(stale),
+                "{file}: `{stale}` is local-CLI dialect"
+            );
+        }
+
+        let steps: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("  - step: "))
+            .collect();
+        assert_eq!(
+            steps.first(),
+            Some(&"start"),
+            "{file}: first step must be start"
+        );
+        let unique: BTreeSet<_> = steps.iter().collect();
+        assert_eq!(unique.len(), steps.len(), "{file}: duplicate step names");
+        let targets: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("        - step: "))
+            .collect();
+        assert!(!targets.is_empty(), "{file}: no next arcs");
+        for t in &targets {
+            assert!(steps.contains(t), "{file}: next targets unknown step `{t}`");
+        }
+        // Every step but the last routes somewhere, so nothing is unreachable by accident.
+        for s in &steps[1..] {
+            assert!(targets.contains(s), "{file}: step `{s}` is unreachable");
+        }
+
+        let shells = text.matches("      kind: shell\n").count();
+        assert_eq!(
+            shell_blocks(&text).len(),
+            shells,
+            "{file}: shell layout drifted"
+        );
+        for b in shell_blocks(&text) {
+            assert!(
+                !b.script.trim().is_empty(),
+                "{file} step {}: shell tool needs a `command: |` script",
+                b.step
+            );
+            assert!(
+                !b.script.contains("{{"),
+                "{file} step {}: pass values through `env:`, not templated into the script",
+                b.step
+            );
+            assert!(
+                !b.script.contains("pipefail"),
+                "{file} step {}: the worker runs `sh`, which may lack pipefail",
+                b.step
+            );
+        }
+    }
+}
+
+/// Each verb a resource names resolves to a playbook file in this repo.
+#[test]
+fn resource_lifecycle_verbs_name_playbooks_that_exist() {
+    for r in resources() {
+        for verb in MUTATING_VERBS.iter().chain(&READ_VERBS) {
+            if let Some(target) = field(&r.text, verb) {
+                let rel = target
+                    .strip_prefix("automation/agents/ehgraph/")
+                    .unwrap_or_else(|| panic!("{}: {verb} -> {target}", r.file));
+                let file = root().join(format!("playbooks/automation/agents/ehgraph/{rel}.yaml"));
+                assert!(file.exists(), "{}: {verb} -> {target} is missing", r.file);
+                let text = fs::read_to_string(&file).unwrap();
+                assert!(
+                    text.contains(&format!("\n  path: {target}\n")),
+                    "{}: {target} has another metadata.path",
+                    r.file
+                );
+            }
         }
     }
 }

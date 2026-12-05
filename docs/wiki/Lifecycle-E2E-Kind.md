@@ -1,6 +1,6 @@
 # Lifecycle end to end on kind
 
-Runbook for the first real run of the ported lifecycle playbooks (noetl/ehgraph#9, C25, T016). It has not been run yet. Run it on a throwaway local kind cluster, never on GKE or any shared or production cluster.
+Runbook for running the ported lifecycle playbooks end to end (noetl/ehgraph#9, C25, T016). It was run once on 2026-12-05; the results are under [Verified run](#verified-run-2026-12-05). Run it on a throwaway local kind cluster, never on GKE or any shared or production cluster.
 
 On the AMD box (`kadyapam-MS-A2`, linux/amd64, rootless Podman) you may build the image in your own checkout. Do not create, recreate, load into or delete the box's existing kind cluster without the owner's OK. Create a separate cluster with its own name for this run, and delete only that one when you are done.
 
@@ -70,6 +70,37 @@ Watch each execution until it is terminal (`noetl status <id> --json`, or the GU
 | 11 | with the claim of a throwaway instance deleted (scale to 0, `kubectl delete pvc data-ehgraph-network-0 -n ehgraph`): `run automation/agents/ehgraph/ops/restore network ehgraph-ops` with `workload.confirm: restore-network` added | COMPLETED. An empty claim is created, the restore Job completes, the pod comes back at the backed-up `graph_version`. Without `confirm`: FAILED exit 2, nothing scaled. With the claim still holding data: the Job FAILS with "not empty", the StatefulSet stays at 0 and the data is intact |
 | 12 | `run automation/agents/ehgraph/contract/graph_tools network` (credential `ehgraph_contract`, grant on `lab`) | COMPLETED, three `tools/call` results with `ok: true`; a wrong token must FAIL the step |
 | 13 | `run $L/undeploy network ehgraph-ops` | COMPLETED, StatefulSet and Service gone, PVC kept |
+
+## Verified run (2026-12-05)
+
+On the AMD box, kind cluster `ehgraph-e2e-20261205` (kind v0.33.0, node v1.37.0), deleted after the run. The stack was the noetl/ops kind overlay (`ci/manifests/kind/noetl`, ops `af6546a`), Postgres with the DDL from server `v3.166.0`, and the EHDB command-bus writer. All images were built or pulled on the box and only `kind load`ed: server `ghcr.io/noetl/server:3.166.0`, worker `6.19.2`, the ops worker built from `deploy/ops-worker/Containerfile`, and `ehgraph` from the `Dockerfile`. The server ran with `NOETL_TOOL_KIND_MCP=true` and an embedded `noetl-cluster`. The `ehgraph-ops` pool used the Role from Operations (namespace `ehgraph`) and `NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true`.
+
+These differ from production:
+
+- **Image.** `deploy/template/statefulset.yaml` names `ghcr.io/noetl/ehgraph:latest`, which is not published, and `:latest` is always pulled. The pool's `EHGRAPH_TEMPLATE` pointed at a copy of the template with only the image line changed to the locally built one. Before a real deploy, publish the image and pin the template to it (an owner decision; the manifests are unchanged here).
+- **Backup target.** A GCS emulator (`fsouza/fake-gcs-server`, `[backup] endpoint` + `auth = "none"`). Workload Identity was not exercised.
+
+Results (playbooks after this run's fixes):
+
+| Run | Result |
+|---|---|
+| status, discover `noetl-cluster` (embedded) | COMPLETED, `state: serving`, tool list |
+| deploy, undeploy, redeploy, restart, restore with `noetl-cluster`, on `ehgraph-ops` | FAILED at `start`, exit 2 `refusing ...`; the verb step never ran |
+| the same with no pool (the default pool has the failure flag off) | COMPLETED; `start` exit 2, and the verb step refused again on its own (exit 2) |
+| the same five with no resource | FAILED at `start`, exit 2 `no domain` |
+| deploy with a forged network resource (`mode: Embedded`, `domain: noetl-cluster`, `name: noetl`, `namespace: noetl`) | FAILED at `start`, exit 2 |
+| deploy network | COMPLETED: server dry run, apply, rollout; pod Ready in about 10 s |
+| status, discover network | COMPLETED |
+| contract (`ehgraph_contract`, `lab`) | COMPLETED, upsert, read and session `ok: true`; the token is not in the execution's events |
+| contract with a token that has no grant | FAILED, `UNAUTHORIZED unknown credential` |
+| backup (`ehgraph_admin`) | COMPLETED, `lab` backed up at version 1 |
+| restart | COMPLETED, new pod Ready, data intact |
+| redeploy | COMPLETED, new revision rolled out, data intact |
+| restore (this PR) | FAILED, exit 3 `not automated`; replicas stay 1 |
+| undeploy | COMPLETED, StatefulSet and Service deleted, claim kept |
+| status after undeploy | FAILED, HTTP connection error |
+
+Bugs this run found, now fixed: the resource path is `metadata.path`; an empty `env:` value renders null; the credential `auth:` form; and `execution_id` rendering as a number (Operations, "Template rules found on kind"). Not covered: an `ehgraph-ops` pool defined by noetl/ops, Workload Identity, a GKE volume that has `lost+found`, and RTO at size.
 
 ## 5. Record
 

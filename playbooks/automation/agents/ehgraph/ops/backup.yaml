@@ -13,8 +13,9 @@ metadata:
   name: ehgraph_ops_backup
   path: automation/agents/ehgraph/ops/backup
   description: |
-    Ask the running primary to seal and ship to its object-store prefix. Head is written
-    last. Works for standalone and embedded instances. The caller passes the kind: Mcp
+    Ask the running primary to seal and ship to its object-store prefix (the instance
+    ConfigMap's backup_prefix, by default gs://noetl-ehgraph/ehgraph/ehgraph-<domain>).
+    Head is written last. Works for standalone and embedded instances. The caller passes the kind: Mcp
     resource as workload.mcp_resource.
   agent: true
   capabilities: [ehgraph, "ehgraph:ops:backup"]

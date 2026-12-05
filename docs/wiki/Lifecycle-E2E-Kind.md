@@ -78,7 +78,7 @@ On the AMD box, kind cluster `ehgraph-e2e-20261205` (kind v0.33.0, node v1.37.0)
 These differ from production:
 
 - **Image.** When this run was made, `deploy/template/statefulset.yaml` named `ghcr.io/noetl/ehgraph:latest`, which was not published. The pool's `EHGRAPH_TEMPLATE` pointed at a copy of the template with only the image line changed to the locally built one. The template and `deploy/instances/ehgraph-network/statefulset.yaml` now pin the published multi-arch image by digest (`ghcr.io/noetl/ehgraph@sha256:ca6e4a78…`, built from main e709836), so no override is needed.
-- **Backup target.** A GCS emulator (`fsouza/fake-gcs-server`, `[backup] endpoint` + `auth = "none"`). Workload Identity was not exercised.
+- **Backup target.** A GCS emulator (`fsouza/fake-gcs-server`, `[backup] endpoint` + `auth = "none"`). Workload Identity and the `ehgraph-gcs` service-account key were not exercised. The manifests now default to `gs://noetl-ehgraph/ehgraph/ehgraph-network` with `auth = "adc"` (see Operations); this kind run predated that default and used the emulator. The later deploy onto the shared `noetl` kind cluster was not updated by the durable-target change.
 
 Results (playbooks after this run's fixes):
 

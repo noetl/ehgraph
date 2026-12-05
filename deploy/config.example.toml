@@ -1,17 +1,27 @@
-# One file per instance. The instance_id convention is ehgraph-<domain>.
+# Example for the `network` instance (rendered from deploy/template/config.toml).
+# The bucket name `noetl-ehgraph` is the default; the owner creates it (or
+# changes backup_prefix). This repo does not create buckets or credentials.
+# See docs/wiki/Operations.md#backup-and-restore.
 instance_id = "ehgraph-network"
 domain = "network"
 data_dir = "/var/lib/ehgraph"
-# A directory, or a GCS prefix: backup_prefix = "gs://noetl-ehgraph/ehgraph-network"
-backup_prefix = "/var/backups/ehgraph/ehgraph-network"
+# Durable GCS target. Objects live under gs://noetl-ehgraph/ehgraph/ehgraph-<domain>.
+backup_prefix = "gs://noetl-ehgraph/ehgraph/ehgraph-network"
+# Local fallback if you are not using GCS: a directory on the data volume,
+# which the container user can write. `/var/backups/...` is not mounted and
+# is not writable in the image, and is no longer the default.
+# backup_prefix = "/var/lib/ehgraph/backups"
 listen = "0.0.0.0:8080"
 role = "primary"
 backup_interval_s = 30
 
-# Only for a gs:// backup_prefix. These are the defaults.
-# [backup]
+# How to reach a gs:// prefix. `adc` (the default) uses a service-account key
+# at $GOOGLE_APPLICATION_CREDENTIALS if that file exists, otherwise the GKE
+# metadata server (Workload Identity). Other values: "metadata", "env:VAR",
+# "file:PATH", "none" (emulator).
+[backup]
 # endpoint = "https://storage.googleapis.com"
-# auth = "metadata"        # GKE Workload Identity; or "env:VAR" (bearer token), or "none" (emulator)
+auth = "adc"
 # timeout_s = 60
 
 [budgets]

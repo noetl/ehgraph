@@ -35,6 +35,9 @@ metadata:
     The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses anything
     that is not a standalone ehgraph instance: an embedded domain, noetl-cluster, a
     missing resource, or a name or namespace that is not derived from the domain.
+    The backup prefix and auth come from the instance ConfigMap (default
+    gs://noetl-ehgraph/ehgraph/ehgraph-<domain>, auth = adc). The Job mounts the same
+    optional ehgraph-gcs secret as the StatefulSet so a key file works on restore.
   agent: true
   capabilities: [ehgraph, "ehgraph:ops:restore"]
 workload:

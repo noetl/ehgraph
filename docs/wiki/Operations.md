@@ -70,7 +70,7 @@ run $L/deploy network ehgraph-ops      # the pool is spec.deployment.ops_pool of
 | `redeploy` | `lifecycle/redeploy` | `shell` + kubectl | yes | refused (exit 2) |
 | `restart` | `lifecycle/restart` | `shell` + kubectl | yes | refused (exit 2) |
 | backup | `ops/backup` | `http` POST `<base>/v1/admin/backup`, bearer credential `ehgraph_admin` | yes | yes |
-| restore | `ops/restore` | **not automated**: refuses with exit 3 and changes nothing. Use the manual procedure under [Backup and restore](#backup-and-restore) | n/a | n/a |
+| restore | `ops/restore` | `shell` + kubectl: scale to 0, one-shot restore Job on the data volume, scale to 1, wait. Needs `workload.confirm: restore-<domain>`. See [Backup and restore](#backup-and-restore) | yes | refused (exit 2) |
 | contract | `contract/graph_tools` | `kind: mcp` (`NOETL_TOOL_KIND_MCP=true`), bearer credential `ehgraph_contract` | yes | yes |
 
 ### deploy
@@ -102,7 +102,7 @@ The stock noetl-worker image is Alpine with busybox `sh` and no kubectl, and the
 
 - The caller sets `execution_pool` on `POST /api/execute` (the `run` helper above takes it as its third argument; the resource names it in `spec.deployment.ops_pool`). Alternatively the server routes these paths itself with `NOETL_POOL_ROUTES`, one `prefix=pool` pair per kubectl playbook.
 - The pool's workers run an image built from `deploy/ops-worker/Containerfile`: the stock worker (`ghcr.io/noetl/worker:6.19.2`), a checksum-pinned `kubectl` (v1.33.13) and the StatefulSet template. Build it from the repository root on the AMD box or the Mac Studio, not in GitHub Actions or Cloud Build, and publish it by digest.
-- The pool itself is defined in noetl/ops, not here. It needs a Deployment with `WORKER_POOL_NAME=ehgraph-ops`, `NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>`, `NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true` and the usual server and command-bus settings, and a ServiceAccount whose Role in the `ehgraph` namespace allows what the playbooks do and nothing else: `get`/`list`/`watch` on StatefulSets, Services, Pods; `get` on ConfigMaps; `create`/`patch`/`update` on StatefulSets and Services (apply, rollout restart); `delete` on StatefulSets, Services and Pods. No ClusterRole, no Secrets, no PVC or Deployment access.
+- The pool itself is defined in noetl/ops, not here. It needs a Deployment with `WORKER_POOL_NAME=ehgraph-ops`, `NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>`, `NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true` and the usual server and command-bus settings, and a ServiceAccount whose Role in the `ehgraph` namespace allows what the playbooks do and nothing else: `get`/`list`/`watch` on StatefulSets, Services, Pods; `get` on ConfigMaps; `create`/`patch`/`update` on StatefulSets and Services (apply, rollout restart); `delete` on StatefulSets, Services and Pods. For `restore` also: `get` on `statefulsets/scale` and `update`/`patch` on `statefulsets/scale` (kubectl scale), `get`/`create` on PersistentVolumeClaims (never `delete`), `get`/`list`/`watch`/`create`/`delete` on `batch` Jobs, and `get` on `pods/log`. No ClusterRole, no Secrets, no Deployment access.
 
 ### Credentials
 
@@ -240,7 +240,17 @@ ehgraph restore --config /etc/ehgraph/config.toml
 
 Then start the server. A restored instance comes up at the backed-up version.
 
-Restore is not automated. The playbook `automation/agents/ehgraph/ops/restore` refuses with exit 3 and changes nothing: an earlier version scaled the StatefulSet to 0 and back to 1 without ever running the restore, which looked like success. Do it by hand for a standalone domain: `kubectl scale statefulset ehgraph-<domain> -n ehgraph --replicas=0`, wait for the pod to go, run `ehgraph restore --config /etc/ehgraph/config.toml` in a one-shot pod with the same volume and config (the data directory must be empty; a freshly formatted volume also holds a `lost+found` directory that the check counts as content), then scale back to 1. An embedded domain restores with its host. Later writes continue from there. Restoring one instance does not touch another instance's directory or prefix.
+### Restore playbook
+
+`automation/agents/ehgraph/ops/restore` restores a standalone instance onto an **empty** volume. It never deletes data. Embedded domains and `noetl-cluster` are refused like any other mutating verb; an embedded graph restores with its host.
+
+1. The operator decides the old volume is lost: `kubectl scale statefulset ehgraph-<domain> -n ehgraph --replicas=0`, then `kubectl delete pvc data-ehgraph-<domain>-0 -n ehgraph`. This is a manual step on purpose: it destroys the instance's local data, which is then recoverable only from the backup prefix. The playbook has no `delete pvc` permission.
+2. Run the playbook with `workload.confirm: restore-<domain>` next to `mcp_resource` (without it the step refuses with exit 2 before any kubectl call).
+3. It reads the StatefulSet's image, service account and claim size, scales the StatefulSet to 0 and waits for the pod to go, creates the empty claim `data-ehgraph-<domain>-0` if it is missing, and runs the Job from `deploy/template/restore-job.yaml` (carried in the `ehgraph-ops` worker image). The Job uses the pod's image, service account (so a Workload Identity backup target is reachable), config and volume, and runs `ehgraph restore --config /etc/ehgraph/config.toml`.
+4. On success it prints the Job log, deletes the Job, scales to 1 and waits for the rollout. Later writes continue from the restored version.
+5. On failure it prints the Job log, deletes the Job (its pod would otherwise keep the claim mounted, and `kubectl delete pvc` would wait forever on `pvc-protection`), and exits 1, leaving the StatefulSet at 0. If the volume still held data, the Job failed with "not empty" and the data is untouched; go back to step 1 or scale to 1. If the Job is still running after 15 minutes the playbook gives up waiting and leaves it running.
+
+`ehgraph restore` treats a directory holding only the `lost+found` that a freshly formatted ext4 volume carries as empty; anything else, including a file named `lost+found`, is content and is refused. The Job only supports a backup target the pod can reach with its service account and config (`auth = "metadata"` or `"none"`); an `env:VAR` token is not copied into the Job. The restore RTO has not been measured.
 
 ## What the lag means
 

@@ -948,9 +948,9 @@ fn playbooks_use_the_documented_credential_names() {
 /// Walks keys by indentation; enough for the resource files in this repo.
 fn yaml_has(text: &str, path: &[&str]) -> bool {
     let mut indent = 0usize;
-    let mut lines = text.lines().peekable();
+    let mut lines = text.lines();
     'segments: for (depth, key) in path.iter().enumerate() {
-        while let Some(line) = lines.next() {
+        for line in lines.by_ref() {
             let trimmed = line.trim_start();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;

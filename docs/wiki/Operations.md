@@ -43,35 +43,73 @@ The Service DNS used by a standalone domain's catalog resource is `ehgraph-<doma
 
 Each instance is a `kind: Mcp` catalog resource (`playbooks/automation/agents/ehgraph/resources/`). Its `spec.lifecycle` names one shared playbook per verb. The playbooks are written for the Rust runtime: noetl/server >= 3.166.0 and noetl/worker >= 6.19.2 (noetl-tools shell tool with one `command:` string).
 
-Nothing dispatches by verb. The Python server's `POST /api/mcp/{path}/lifecycle/{verb}` (noetl 2.26) is gone from the Rust server, so you run the playbook yourself and pass the resource as `workload.mcp_resource`. Register the resources and playbooks once (`noetl register` or `POST /api/catalog/register`), then:
+Nothing dispatches by verb. The Python server's `POST /api/mcp/{path}/lifecycle/{verb}` (noetl 2.26) is gone from the Rust server, so you run the playbook yourself and pass the resource as `workload.mcp_resource`. Register the resources and playbooks once (`POST /api/catalog/register`), then:
 
 ```bash
 NOETL=http://localhost:8082
+R=playbooks/automation/agents/ehgraph/resources
+L=automation/agents/ehgraph/lifecycle
+
+# status, discover, backup, contract: http / mcp steps, any worker.
 run() {  # run <playbook path> <resource file>
   jq -n --arg p "$1" --argjson r "$(yq -o=json "$2")" \
     '{path: $p, workload: {mcp_resource: $r}}' |
   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d @-
 }
-R=playbooks/automation/agents/ehgraph/resources
-run automation/agents/ehgraph/lifecycle/status   $R/ehgraph-network.yaml
-run automation/agents/ehgraph/lifecycle/discover $R/ehgraph-noetl-cluster.yaml
+run $L/status   $R/ehgraph-network.yaml
+run $L/discover $R/ehgraph-noetl-cluster.yaml
+
+# deploy, undeploy, redeploy, restart, restore: kubectl, on the ehgraph-ops pool.
+run_ops() {  # run_ops <playbook path> <domain>
+  jq -n --arg p "$1" --argjson r "$(yq -o=json "$R/ehgraph-$2.yaml")" \
+       --rawfile m "deploy/instances/ehgraph-$2/statefulset.yaml" \
+    '{path: $p, execution_pool: ($r.spec.deployment.ops_pool // "ehgraph-ops"),
+      workload: {mcp_resource: $r, manifest: $m}}' |
+  curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d @-
+}
+run_ops $L/deploy network
 ```
+
+`manifest` is read by `deploy` only; the other kubectl verbs ignore it. For an embedded domain there is no `deploy/instances/` manifest, so use `run` (and expect the refusal).
 
 | Verb | Playbook | Tool | Standalone | Embedded |
 |---|---|---|---|---|
 | `status` | `lifecycle/status` | `http` GET `spec.discovery.initialize_url` | yes | yes |
 | `discover` | `lifecycle/discover` | `http` GET `spec.discovery.tools_list_url` | yes | yes |
-| `deploy` | `lifecycle/deploy` | `shell` + kubectl | yes | refused (exit 2) |
+| `deploy` | `lifecycle/deploy` | `shell` + kubectl: apply `workload.manifest`, wait for the rollout | yes | refused (exit 2) |
 | `undeploy` | `lifecycle/undeploy` | `shell` + kubectl | yes | refused (exit 2) |
 | `redeploy` | `lifecycle/redeploy` | `shell` + kubectl | yes | refused (exit 2) |
 | `restart` | `lifecycle/restart` | `shell` + kubectl | yes | refused (exit 2) |
-| backup | `ops/backup` | `http` POST `<base>/v1/admin/backup`, bearer credential `workload.admin_credential` (default `ehgraph_admin`) | yes | yes |
-| restore | `ops/restore` | `shell` + kubectl | yes | no (restore with the host) |
-| contract | `contract/graph_tools` | `kind: mcp` (`NOETL_TOOL_KIND_MCP=true`), credential `workload.credential` | yes | yes |
+| backup | `ops/backup` | `http` POST `<base>/v1/admin/backup`, bearer credential `ehgraph_admin` | yes | yes |
+| restore | `ops/restore` | `shell` + kubectl | yes | refused (exit 2); restore with the host |
+| contract | `contract/graph_tools` | `kind: mcp` (`NOETL_TOOL_KIND_MCP=true`), bearer credential `ehgraph_contract` | yes | yes |
 
-The mutating verbs refuse an embedded domain twice: in their `start` step, before any step that can reach kubectl, and again inside the kubectl step. A resource with `spec.deployment.mode: embedded`, a domain listed in `EMBEDDED_DOMAINS`, or no resource at all exits 2 and the execution fails. `crates/ehgraph/tests/deploy_manifests.rs` runs every shell block under `sh` with a fake kubectl to pin that, and checks that every playbook keeps the server dialect (`start` step, unique steps, known `next` targets, no `cmds:`).
+### deploy
 
-The shell verbs need a worker that has `kubectl` and RBAC on the `ehgraph` namespace. The stock noetl-worker image is Alpine with busybox `sh` and no kubectl, so route these executions to a worker pool built for it. The `http` and `mcp` verbs run on any worker.
+`deploy` applies the rendered StatefulSet and Service, then waits for the rollout. The manifest is the file `scripts/render-deploy.sh <domain>` writes and CI checks against the template (`deploy/instances/ehgraph-<domain>/statefulset.yaml`). The worker has no repo checkout, so the caller passes its content as `workload.manifest`. The playbook refuses (exit 2, before any kubectl call) when the manifest is empty, is not a `StatefulSet` named after the resource, or is not `replicas: 1`. It then checks that the namespace and a ConfigMap named after the instance (see `deploy/config.example.toml`) exist, runs `kubectl apply -n <namespace> -f -`, and runs `kubectl rollout status --timeout=300s`. It does not create the namespace or the ConfigMap, and it does not change the manifests.
+
+### Embedded domains
+
+`deploy`, `undeploy`, `redeploy`, `restart` and `restore` refuse an embedded domain twice: in their `start` step, before any step that can reach kubectl, and again inside the kubectl step. A resource with `spec.deployment.mode: embedded`, a domain listed in `EMBEDDED_DOMAINS` (`noetl-cluster`), or no resource at all exits 2 and the execution fails. `crates/ehgraph/tests/deploy_manifests.rs` runs every shell block under `sh` with a fake kubectl to pin that, and checks that every playbook keeps the server dialect (`start` step, unique steps, known `next` targets, no `cmds:`).
+
+### The `ehgraph-ops` worker pool
+
+The stock noetl-worker image is Alpine with busybox `sh` and no kubectl, and the server chooses a pool per execution, not per step. So the five kubectl playbooks run, as whole executions, on a pool named `ehgraph-ops`:
+
+- The caller sets `execution_pool` on `POST /api/execute` (the `run_ops` helper above reads it from `spec.deployment.ops_pool` on the resource, default `ehgraph-ops`). Alternatively the server can route these paths itself with `NOETL_POOL_ROUTES`, for example `automation/agents/ehgraph/lifecycle/deploy=ehgraph-ops,...` (one `prefix=pool` pair per kubectl playbook).
+- The pool's workers run an image built from `deploy/ops-worker/Containerfile`: the stock worker (`ghcr.io/noetl/worker:6.19.2`) plus a checksum-pinned `kubectl` (v1.33.13). Build it on the AMD box or the Mac Studio, not in GitHub Actions or Cloud Build.
+- The pool itself is defined in noetl/ops, not here. It needs a Deployment with `WORKER_POOL_NAME=ehgraph-ops` and `NOETL_FEED_FILTER_SUBJECT=noetl.commands.ehgraph-ops.>` plus the usual server and command-bus settings, and a ServiceAccount whose Role in the `ehgraph` namespace allows what the playbooks do: `get`/`list`/`watch` on StatefulSets, Services, Pods and ConfigMaps; `create`/`patch`/`update` on StatefulSets and Services (apply, rollout restart, scale); `delete` on StatefulSets, Services and Pods; and `get` on the `ehgraph` Namespace object (cluster-scoped, so a ClusterRole limited with `resourceNames: [ehgraph]`).
+
+### Credentials
+
+Two NoETL bearer credentials are expected by name. Register them in the NoETL credential store; the playbooks never see the token value.
+
+| Name | Used by | What it is |
+|---|---|---|
+| `ehgraph_admin` | `ops/backup` (`workload.admin_credential`) | An ehgraph token with an operator grant (`namespace = "*"`) on the target instance |
+| `ehgraph_contract` | `contract/graph_tools` (`workload.credential`) | An ehgraph token with a read/write grant on `workload.namespace` (default `lab`) |
+
+Override the name per run with the workload field if you keep several.
 
 [Lifecycle end to end on kind](Lifecycle-E2E-Kind) is the runbook for validating all of this on a local cluster.
 

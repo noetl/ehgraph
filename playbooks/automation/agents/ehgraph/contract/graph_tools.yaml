@@ -1,50 +1,107 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). T016 (C25 follow-up):
+# a contract walk through `kind: mcp` steps. The executable copy of this walk is
+# crates/ehgraph-server/tests/contract.rs; this playbook is not run in ehgraph CI.
+#
+# `kind: mcp` is gated: the server must run with NOETL_TOOL_KIND_MCP=true or it refuses
+# to register this playbook. The Rust mcp tool takes an `endpoint` (no catalog
+# `resource:` lookup), so pass the kind: Mcp resource as `mcp_resource` and the steps
+# read spec.url from it:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-network.yaml)" \
+#       '{path: "automation/agents/ehgraph/contract/graph_tools", workload: {mcp_resource: $r}}')"
+#
+# The bearer token comes from the NoETL credential named by workload.credential, which
+# needs a read/write grant on workload.namespace in the instance config.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_contract_graph_tools
   path: automation/agents/ehgraph/contract/graph_tools
   description: |
-    Contract walk of every tool in specs/001-ehgraph-mvp/contracts/graphdb.md
-    against a local ehgraph. The executable copy of this walk is
-    crates/ehgraph-server/tests/contract.rs. This playbook is the shape a
-    NoETL runtime would run once `kind: mcp` steps are pointed at ehgraph-network
-    or ehgraph-noetl-cluster. It is not executed in ehgraph CI.
+    Contract walk of tools in specs/001-ehgraph-mvp/contracts/graphdb.md against one
+    ehgraph instance over MCP JSON-RPC: upsert, read back, open a session.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, mcp]
 workload:
-  resource: ehgraph-network
+  mcp_resource:
+    metadata: {}
+    spec: {}
   namespace: lab
+  credential: ehgraph_contract
 workflow:
+  - step: start
+    desc: Entry point.
+    tool:
+      kind: noop
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: upsert
   - step: upsert
     tool:
       kind: mcp
-      resource: "{{ workload.resource }}"
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.upsert
-      with:
-        namespace: "{{ workload.namespace }}"
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
         source: contract
-        execution_id: contract-1
+        # A bare '{{ execution_id }}' renders as a number; ehgraph wants a string.
+        execution_id: 'contract-{{ execution_id }}'
         nodes:
           - id: device:sw1
             type: Device
         edges: []
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: read
   - step: read
     tool:
       kind: mcp
-      resource: "{{ workload.resource }}"
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.node
-      with:
-        namespace: "{{ workload.namespace }}"
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
         id: device:sw1
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session
   - step: session
     tool:
       kind: mcp
-      resource: "{{ workload.resource }}"
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.session.open
-      with:
-        namespace: "{{ workload.namespace }}"
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
         owner: contract
         scope:
           kind: full
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

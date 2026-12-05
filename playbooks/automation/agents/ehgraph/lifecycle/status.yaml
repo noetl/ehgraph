@@ -1,25 +1,54 @@
+# Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). Read-only verb, kept
+# for both standalone and embedded resources.
+#
+# Nothing dispatches this by verb any more (the Python-era
+# `POST /api/mcp/{path}/lifecycle/{verb}` route is gone from the Rust server). Pass the
+# catalog resource as `mcp_resource`:
+#
+#   curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d "$(
+#     jq -n --argjson r "$(yq -o=json resources/ehgraph-noetl-cluster.yaml)" \
+#       '{path: "automation/agents/ehgraph/lifecycle/status", workload: {mcp_resource: $r}}')"
+#
+# Uses the built-in `http` tool, so it needs no curl in the worker image.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_status
   path: automation/agents/ehgraph/lifecycle/status
+  description: |
+    Read /healthz of one ehgraph instance (standalone or embedded). The body carries
+    instance_id, domain, role, and state. The caller passes the kind: Mcp resource as
+    workload.mcp_resource.
   agent: true
-executor:
-  profile: local
-  version: noetl-runtime/1
+  capabilities: [ehgraph, "mcp:lifecycle:status"]
 workload:
   mcp_resource:
-    path: ""
     metadata: {}
     spec: {}
   verb: status
 workflow:
+  - step: start
+    desc: Entry point. Nothing to check; status is read-only.
+    tool:
+      kind: noop
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: status
   - step: status
     desc: Read /healthz. The body carries instance_id, domain, role, and state.
     tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          URL='{{ workload.mcp_resource.spec.discovery.initialize_url | default(workload.mcp_resource.spec.url) }}'
-          curl -fsS "$URL"
+      kind: http
+      method: GET
+      url: '{{ workload.mcp_resource.spec.discovery.initialize_url | default(workload.mcp_resource.spec.url) }}'
+      timeout_seconds: 10
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: end
+  - step: end
+    desc: Done.
+    tool:
+      kind: noop

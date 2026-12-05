@@ -75,6 +75,9 @@ Format: `[ID] [P?] [Story] Description`. `[P]` marks tasks that can run in paral
   (FR-008).
 - [ ] T016 [US2] Contract test: a NoETL playbook (`kind: mcp`) on the local runtime
   upserts, then calls every tool in contracts/graphdb.md (SC-007).
+  - noetl/ehgraph#9: `contract/graph_tools.yaml` is ported to the Rust server dialect
+    (`kind: mcp` with `endpoint`, needs `NOETL_TOOL_KIND_MCP=true`). Still to do: run it on
+    local kind (docs/wiki/Lifecycle-E2E-Kind.md) and extend it to every tool.
 
 ## Phase 5: User Story 3 — session-scoped shared-memory graph (P1)
 

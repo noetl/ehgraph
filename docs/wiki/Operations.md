@@ -2,7 +2,7 @@
 
 ## Health and metrics
 
-`GET /healthz` returns `instance_id`, `domain`, `role`, and `state` (`serving` once the process holds the lock). The lifecycle `status` playbook curls this URL.
+`GET /healthz` returns `instance_id`, `domain`, `role`, and `state` (`serving` once the process holds the lock). The lifecycle `status` playbook reads this URL with the NoETL `http` tool.
 
 `GET /metrics` is Prometheus text. Every series has `instance_id` and `domain`.
 
@@ -38,6 +38,42 @@ This is for standalone domains only. `noetl-cluster` is embedded in noetl-server
 The rendered copy for `network` is under `deploy/instances/`. CI checks that it matches the template. The container image is built from the repository `Dockerfile` (`ehgraph serve --config /etc/ehgraph/config.toml`).
 
 The Service DNS used by a standalone domain's catalog resource is `ehgraph-<domain>.ehgraph.svc.cluster.local:8080`.
+
+## Lifecycle playbooks
+
+Each instance is a `kind: Mcp` catalog resource (`playbooks/automation/agents/ehgraph/resources/`). Its `spec.lifecycle` names one shared playbook per verb. The playbooks are written for the Rust runtime: noetl/server >= 3.166.0 and noetl/worker >= 6.19.2 (noetl-tools shell tool with one `command:` string).
+
+Nothing dispatches by verb. The Python server's `POST /api/mcp/{path}/lifecycle/{verb}` (noetl 2.26) is gone from the Rust server, so you run the playbook yourself and pass the resource as `workload.mcp_resource`. Register the resources and playbooks once (`noetl register` or `POST /api/catalog/register`), then:
+
+```bash
+NOETL=http://localhost:8082
+run() {  # run <playbook path> <resource file>
+  jq -n --arg p "$1" --argjson r "$(yq -o=json "$2")" \
+    '{path: $p, workload: {mcp_resource: $r}}' |
+  curl -sS -X POST "$NOETL/api/execute" -H 'content-type: application/json' -d @-
+}
+R=playbooks/automation/agents/ehgraph/resources
+run automation/agents/ehgraph/lifecycle/status   $R/ehgraph-network.yaml
+run automation/agents/ehgraph/lifecycle/discover $R/ehgraph-noetl-cluster.yaml
+```
+
+| Verb | Playbook | Tool | Standalone | Embedded |
+|---|---|---|---|---|
+| `status` | `lifecycle/status` | `http` GET `spec.discovery.initialize_url` | yes | yes |
+| `discover` | `lifecycle/discover` | `http` GET `spec.discovery.tools_list_url` | yes | yes |
+| `deploy` | `lifecycle/deploy` | `shell` + kubectl | yes | refused (exit 2) |
+| `undeploy` | `lifecycle/undeploy` | `shell` + kubectl | yes | refused (exit 2) |
+| `redeploy` | `lifecycle/redeploy` | `shell` + kubectl | yes | refused (exit 2) |
+| `restart` | `lifecycle/restart` | `shell` + kubectl | yes | refused (exit 2) |
+| backup | `ops/backup` | `http` POST `<base>/v1/admin/backup`, bearer credential `workload.admin_credential` (default `ehgraph_admin`) | yes | yes |
+| restore | `ops/restore` | `shell` + kubectl | yes | no (restore with the host) |
+| contract | `contract/graph_tools` | `kind: mcp` (`NOETL_TOOL_KIND_MCP=true`), credential `workload.credential` | yes | yes |
+
+The mutating verbs refuse an embedded domain twice: in their `start` step, before any step that can reach kubectl, and again inside the kubectl step. A resource with `spec.deployment.mode: embedded`, a domain listed in `EMBEDDED_DOMAINS`, or no resource at all exits 2 and the execution fails. `crates/ehgraph/tests/deploy_manifests.rs` runs every shell block under `sh` with a fake kubectl to pin that, and checks that every playbook keeps the server dialect (`start` step, unique steps, known `next` targets, no `cmds:`).
+
+The shell verbs need a worker that has `kubectl` and RBAC on the `ehgraph` namespace. The stock noetl-worker image is Alpine with busybox `sh` and no kubectl, so route these executions to a worker pool built for it. The `http` and `mcp` verbs run on any worker.
+
+[Lifecycle end to end on kind](Lifecycle-E2E-Kind) is the runbook for validating all of this on a local cluster.
 
 ## Change-log compaction
 

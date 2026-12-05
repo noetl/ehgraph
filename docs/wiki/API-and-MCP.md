@@ -94,4 +94,4 @@ An edge whose `src` or `dst` is missing or inactive is rejected. The whole batch
 
 ## Catalog resource
 
-Each instance is one `kind: Mcp` resource. See `playbooks/automation/agents/ehgraph/resources/`. The name is `ehgraph-<domain>` and the path is `mcp/ehgraph/<domain>`. Lifecycle playbooks are shared. The NoETL dispatcher passes the resource as `workload.mcp_resource`, which was confirmed against the kubernetes MCP lifecycle agent in `noetl/ops`.
+Each instance is one `kind: Mcp` resource. See `playbooks/automation/agents/ehgraph/resources/`. The name is `ehgraph-<domain>` and the path is `mcp/ehgraph/<domain>`. Lifecycle playbooks are shared and read the resource from `workload.mcp_resource`. The Rust noetl-server has no lifecycle dispatcher, so the caller runs the playbook with `POST /api/execute` and passes the resource itself. See [Operations](Operations#lifecycle-playbooks).

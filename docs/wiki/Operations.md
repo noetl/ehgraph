@@ -113,7 +113,15 @@ Two NoETL bearer credentials are expected by name. Register them in the NoETL cr
 | `ehgraph_admin` | `ops/backup` (`workload.admin_credential`) | An ehgraph token with an operator grant (`namespace = "*"`) on the target instance |
 | `ehgraph_contract` | `contract/graph_tools` (`workload.credential`) | An ehgraph token with a read/write grant on `workload.namespace` (default `lab`) |
 
-Override the name per run with the workload field if you keep several.
+Override the name per run with the workload field if you keep several. Register each as a `bearer` credential, for example `POST /api/credentials` with `{"name": "ehgraph_admin", "type": "bearer", "data": {"token": "<token>"}}`. The playbooks reference it as a keychain alias, `auth: '{{ workload.admin_credential }}'`: worker 6.19.2 resolves only that string form. The struct form `auth: {type: bearer, credential: ...}` reads secrets already in the execution context and fails with "Credential '...' not found in context".
+
+### Template rules found on kind
+
+Checked with server 3.166.0 and worker 6.19.2 (see the runbook):
+
+- The caller passes the resource file as JSON, so its path is `metadata.path`. There is no top-level `path`.
+- A shell `env:` value that renders to nothing, a missing field or an empty string, becomes null, and the worker rejects the whole step ("invalid type: null, expected a string") before the script runs. Every `env:` value ends in a non-empty `default(...)`. A missing field arrives as `-`, and the guard treats `-` as missing.
+- A bare `'{{ execution_id }}'` renders as a number. Prefix it when the target wants a string.
 
 [Lifecycle end to end on kind](Lifecycle-E2E-Kind) is the runbook for validating all of this on a local cluster.
 

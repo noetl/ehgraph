@@ -24,10 +24,11 @@ spec:
     tools_list_url: http://ehgraph-network.ehgraph.svc.cluster.local:8080/mcp/tools
     refresh_via: automation/agents/ehgraph/lifecycle/discover
   deployment:
+    mode: standalone
     namespace: ehgraph
     release_name: ehgraph-network
     domain: network
-    # Worker pool for the kubectl verbs (deploy, undeploy, redeploy, restart, restore).
+    # Worker pool for the kubectl verbs (deploy, undeploy, redeploy, restart).
     # Callers pass it as `execution_pool` on POST /api/execute; the pool's workers run
     # the image from deploy/ops-worker/Containerfile.
     ops_pool: ehgraph-ops

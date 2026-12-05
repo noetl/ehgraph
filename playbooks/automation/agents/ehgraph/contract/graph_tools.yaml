@@ -44,6 +44,8 @@ workflow:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
       method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.upsert
       auth:
         type: bearer
@@ -66,6 +68,8 @@ workflow:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
       method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.node
       auth:
         type: bearer
@@ -83,6 +87,8 @@ workflow:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
       method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
       tool: graph.session.open
       auth:
         type: bearer

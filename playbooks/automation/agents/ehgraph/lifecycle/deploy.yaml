@@ -14,20 +14,27 @@
 #
 # See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
 #
-# Pool: this playbook runs kubectl, which the stock worker image does not have. Run the
-# whole execution on the `ehgraph-ops` worker pool (a worker built from
-# deploy/ops-worker/Containerfile). The server has no per-step pool selector: set
-# `execution_pool` on the /api/execute request (the resource names it in
-# spec.deployment.ops_pool), or route these paths with NOETL_POOL_ROUTES on the server.
+# Pool: this playbook runs kubectl, which the stock worker image does not have. Run it
+# on the `ehgraph-ops` worker pool (a worker built from deploy/ops-worker/Containerfile).
+# The server has no per-step pool selector: set `execution_pool` on the /api/execute
+# request (the resource names it in spec.deployment.ops_pool), or route these paths with
+# NOETL_POOL_ROUTES on the server. User steps run on that pool; the server's own
+# orchestration still runs on the system pool.
+#
+# Failure reporting: the worker turns a non-zero exit into a FAILED execution only when
+# it runs with NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true (the ehgraph-ops pool must set
+# it). With it off a refusal still stops kubectl from running, because every kubectl step
+# repeats the guard below, but the execution ends COMPLETED.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_lifecycle_deploy
   path: automation/agents/ehgraph/lifecycle/deploy
   description: |
-    Deploy one standalone ehgraph instance from its kind: Mcp resource: kubectl apply the rendered manifest, then wait for the rollout. replicas stays 1.
-    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses an
-    embedded domain (spec.deployment.mode: embedded, or a domain in EMBEDDED_DOMAINS).
+    Deploy one standalone ehgraph instance: render the committed StatefulSet and Service template for its domain, kubectl apply it, then wait for the rollout. replicas stays 1.
+    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses anything
+    that is not a standalone ehgraph instance: an embedded domain, noetl-cluster, a
+    missing resource, or a name or namespace that is not derived from the domain.
   agent: true
   capabilities: [ehgraph, kubernetes, "mcp:lifecycle:deploy"]
 workload:
@@ -37,38 +44,37 @@ workload:
     spec:
       deployment: {}
   verb: deploy
-  # The rendered deploy/instances/ehgraph-<domain>/statefulset.yaml (what
-  # scripts/render-deploy.sh writes and deploy_manifests.rs checks). The worker has no
-  # repo checkout, so the caller passes the file content.
-  manifest: ""
 workflow:
   - step: start
-    desc: Refuse an embedded domain before any step that can reach kubectl.
+    desc: Refuse anything but a standalone ehgraph instance before any step that can reach kubectl.
     tool:
       kind: shell
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
+        NAME: '{{ workload.mcp_resource.metadata.name }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
         set -eu
         # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
         # Deploying, deleting, or rolling a standalone pod for it would make a second
-        # primary on another volume, or act on the wrong workload. Refuse.
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
-        if [ -z "$GUARD_DOMAIN" ]; then
-          echo "refusing deploy: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
-          exit 2
-        fi
-        if [ "$MODE" = "embedded" ]; then
-          echo "refusing deploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
-          exit 2
-        fi
+        refuse() { echo "refusing deploy: $1" >&2; exit 2; }
+        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
         for embedded in $EMBEDDED_DOMAINS; do
-          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-            echo "refusing deploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-            exit 2
-          fi
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
         done
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
         echo "guard ok: ${GUARD_DOMAIN} is standalone"
     next:
       spec:
@@ -76,51 +82,51 @@ workflow:
       arcs:
         - step: deploy
   - step: deploy
-    desc: Apply the rendered StatefulSet and Service (replicas 1, RWO volume), then wait for the rollout.
+    desc: Render the template baked into the worker image (replicas 1, RWO volume), apply it, then wait for the rollout.
     tool:
       kind: shell
-      timeout_seconds: 420
+      timeout_seconds: 600
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
-        MANIFEST: '{{ workload.manifest }}'
-        NAME: '{{ workload.mcp_resource.metadata.name | default("ehgraph-" ~ (workload.mcp_resource.path | split("/") | last)) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
+        NAME: '{{ workload.mcp_resource.metadata.name }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
         set -eu
         # Same guard again: this step must refuse on its own, whatever routes to it.
         # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
         # Deploying, deleting, or rolling a standalone pod for it would make a second
-        # primary on another volume, or act on the wrong workload. Refuse.
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
-        if [ -z "$GUARD_DOMAIN" ]; then
-          echo "refusing deploy: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
-          exit 2
-        fi
-        if [ "$MODE" = "embedded" ]; then
-          echo "refusing deploy: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
-          exit 2
-        fi
+        refuse() { echo "refusing deploy: $1" >&2; exit 2; }
+        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
         for embedded in $EMBEDDED_DOMAINS; do
-          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-            echo "refusing deploy: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-            exit 2
-          fi
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
         done
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
+        TEMPLATE="${EHGRAPH_TEMPLATE:-/opt/ehgraph/statefulset.yaml}"
+        [ -f "$TEMPLATE" ] || refuse "manifest template $TEMPLATE is not in this worker image (build deploy/ops-worker/Containerfile)"
+        # The manifest comes from the image, not from the caller: the same template
+        # scripts/render-deploy.sh renders, which CI checks against deploy/instances/.
+        MANIFEST="$(sed "s/__DOMAIN__/${GUARD_DOMAIN}/g" "$TEMPLATE")"
         manifest_has() { printf '%s\n' "$MANIFEST" | grep -q "$1"; }
-        if [ -z "$MANIFEST" ]; then
-          echo "refusing deploy: workload.manifest is empty (pass deploy/instances/${NAME}/statefulset.yaml)" >&2
-          exit 2
-        fi
-        # The manifest must be this instance's single-replica StatefulSet.
-        if ! manifest_has '^kind: StatefulSet$' || ! manifest_has "^  name: ${NAME}$" || ! manifest_has '^  replicas: 1$'; then
-          echo "refusing deploy: workload.manifest is not the single-replica StatefulSet ${NAME}" >&2
-          exit 2
-        fi
+        manifest_has '^kind: StatefulSet$' || refuse "template has no StatefulSet"
+        manifest_has "^  name: ${NAME}$" || refuse "template has no object named ${NAME}"
+        manifest_has '^  replicas: 1$' || refuse "template is not single replica"
         echo "deploy ${NAME} namespace=${NAMESPACE} replicas=1"
-        # The manifest does not create the namespace or the config; the pod cannot start without them.
-        kubectl get namespace "$NAMESPACE" >/dev/null
+        # The manifest does not create the config; the pod cannot start without it.
         kubectl get configmap "$NAME" -n "$NAMESPACE" >/dev/null
+        # Server-side dry run first: an immutable-field change fails before anything is applied.
+        printf '%s\n' "$MANIFEST" | kubectl apply --dry-run=server -n "$NAMESPACE" -f -
         printf '%s\n' "$MANIFEST" | kubectl apply -n "$NAMESPACE" -f -
         kubectl rollout status statefulset "$NAME" -n "$NAMESPACE" --timeout=300s
     next:

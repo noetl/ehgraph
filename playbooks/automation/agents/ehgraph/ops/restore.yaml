@@ -14,22 +14,29 @@
 #
 # See docs/wiki/Operations.md#lifecycle-playbooks for every verb.
 #
-# Pool: this playbook runs kubectl, which the stock worker image does not have. Run the
-# whole execution on the `ehgraph-ops` worker pool (a worker built from
-# deploy/ops-worker/Containerfile). The server has no per-step pool selector: set
-# `execution_pool` on the /api/execute request (the resource names it in
-# spec.deployment.ops_pool), or route these paths with NOETL_POOL_ROUTES on the server.
+# Pool: this playbook runs kubectl, which the stock worker image does not have. Run it
+# on the `ehgraph-ops` worker pool (a worker built from deploy/ops-worker/Containerfile).
+# The server has no per-step pool selector: set `execution_pool` on the /api/execute
+# request (the resource names it in spec.deployment.ops_pool), or route these paths with
+# NOETL_POOL_ROUTES on the server. User steps run on that pool; the server's own
+# orchestration still runs on the system pool.
+#
+# Failure reporting: the worker turns a non-zero exit into a FAILED execution only when
+# it runs with NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true (the ehgraph-ops pool must set
+# it). With it off a refusal still stops kubectl from running, because every kubectl step
+# repeats the guard below, but the execution ends COMPLETED.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_ops_restore
   path: automation/agents/ehgraph/ops/restore
   description: |
-    Offline restore of one standalone ehgraph instance. Scale the StatefulSet to 0, empty the volume, run `ehgraph restore --config ...`, then scale back to 1. Restore refuses a non-empty data dir.
-    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses an
-    embedded domain (spec.deployment.mode: embedded, or a domain in EMBEDDED_DOMAINS).
+    NOT AUTOMATED YET. Fails closed: a real restore needs a one-shot restore Job on an empty volume. Do the manual procedure in docs/wiki/Operations.md#backup-and-restore.
+    The caller passes the kind: Mcp resource as workload.mcp_resource. Refuses anything
+    that is not a standalone ehgraph instance: an embedded domain, noetl-cluster, a
+    missing resource, or a name or namespace that is not derived from the domain.
   agent: true
-  capabilities: [ehgraph, kubernetes, "ehgraph:ops:restore"]
+  capabilities: [ehgraph, "ehgraph:ops:restore"]
 workload:
   mcp_resource:
     path: ""
@@ -39,32 +46,35 @@ workload:
   verb: restore
 workflow:
   - step: start
-    desc: Refuse an embedded domain before any step that can reach kubectl.
+    desc: Refuse anything but a standalone ehgraph instance before any step that can reach kubectl.
     tool:
       kind: shell
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
+        NAME: '{{ workload.mcp_resource.metadata.name }}'
+        NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
         set -eu
         # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
         # Deploying, deleting, or rolling a standalone pod for it would make a second
-        # primary on another volume, or act on the wrong workload. Refuse.
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
-        if [ -z "$GUARD_DOMAIN" ]; then
-          echo "refusing restore: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
-          exit 2
-        fi
-        if [ "$MODE" = "embedded" ]; then
-          echo "refusing restore: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
-          exit 2
-        fi
+        refuse() { echo "refusing restore: $1" >&2; exit 2; }
+        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
         for embedded in $EMBEDDED_DOMAINS; do
-          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-            echo "refusing restore: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-            exit 2
-          fi
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
         done
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
         echo "guard ok: ${GUARD_DOMAIN} is standalone"
     next:
       spec:
@@ -72,13 +82,14 @@ workflow:
       arcs:
         - step: restore
   - step: restore
-    desc: Restore the object-store prefix into an empty volume, then start the primary.
+    desc: Refuse. Nothing is scaled, deleted or restored.
     tool:
       kind: shell
-      timeout_seconds: 900
+      timeout_seconds: 120
       env:
         MODE: '{{ workload.mcp_resource.spec.deployment.mode | default("standalone") }}'
         GUARD_DOMAIN: '{{ workload.mcp_resource.spec.deployment.domain | default(workload.mcp_resource.path | split("/") | last) }}'
+        RESOURCE_PATH: '{{ workload.mcp_resource.path }}'
         NAME: '{{ workload.mcp_resource.metadata.name }}'
         NAMESPACE: '{{ workload.mcp_resource.spec.deployment.namespace | default("ehgraph") }}'
       command: |
@@ -86,28 +97,24 @@ workflow:
         # Same guard again: this step must refuse on its own, whatever routes to it.
         # E2/E4 guard (noetl/ehgraph#10): an embedded domain's primary lives in its host.
         # Deploying, deleting, or rolling a standalone pod for it would make a second
-        # primary on another volume, or act on the wrong workload. Refuse.
+        # primary on another volume, or act on the wrong workload. The caller supplies the
+        # whole resource, so it is not trusted: it must be exactly a standalone ehgraph
+        # instance, and the object kubectl touches is derived from the domain.
         EMBEDDED_DOMAINS="noetl-cluster"
-        if [ -z "$GUARD_DOMAIN" ]; then
-          echo "refusing restore: no domain (pass the kind: Mcp resource as workload.mcp_resource)" >&2
-          exit 2
-        fi
-        if [ "$MODE" = "embedded" ]; then
-          echo "refusing restore: ${GUARD_DOMAIN} is embedded (spec.deployment.mode: embedded); roll its host instead" >&2
-          exit 2
-        fi
+        refuse() { echo "refusing restore: $1" >&2; exit 2; }
+        [ -n "$GUARD_DOMAIN" ] || refuse "no domain (pass the kind: Mcp resource as workload.mcp_resource)"
+        case "$GUARD_DOMAIN" in
+          *[!a-z0-9-]*|-*|*-) refuse "domain ${GUARD_DOMAIN} is not a lowercase DNS label" ;;
+        esac
+        [ "$MODE" = "standalone" ] || refuse "${GUARD_DOMAIN} is not standalone (spec.deployment.mode: ${MODE}); an embedded graph is rolled with its host"
         for embedded in $EMBEDDED_DOMAINS; do
-          if [ "$GUARD_DOMAIN" = "$embedded" ]; then
-            echo "refusing restore: ${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet" >&2
-            exit 2
-          fi
+          [ "$GUARD_DOMAIN" != "$embedded" ] || refuse "${GUARD_DOMAIN} is an embedded domain (E4) and has no standalone StatefulSet"
         done
-        echo "scale ${NAME} to 0, ehgraph restore --config /etc/ehgraph/config.toml, scale back to 1"
-        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=0
-        kubectl wait --for=delete pod -l "ehgraph.io/instance=${NAME}" -n "$NAMESPACE" --timeout=180s || true
-        # The restore command runs inside a one-shot pod with the same volume and backup prefix.
-        echo "ehgraph restore --config /etc/ehgraph/config.toml"
-        kubectl scale statefulset "$NAME" -n "$NAMESPACE" --replicas=1
+        [ "$RESOURCE_PATH" = "mcp/ehgraph/${GUARD_DOMAIN}" ] || refuse "resource path ${RESOURCE_PATH} does not match domain ${GUARD_DOMAIN}"
+        [ "$NAME" = "ehgraph-${GUARD_DOMAIN}" ] || refuse "resource name ${NAME} is not ehgraph-${GUARD_DOMAIN}"
+        [ "$NAMESPACE" = "ehgraph" ] || refuse "namespace ${NAMESPACE} is not ehgraph"
+        echo "restore is not automated yet; follow docs/wiki/Operations.md#backup-and-restore" >&2
+        exit 3
     next:
       spec:
         mode: exclusive

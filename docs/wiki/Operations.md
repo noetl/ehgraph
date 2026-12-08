@@ -41,7 +41,7 @@ The Service DNS used by a standalone domain's catalog resource is `ehgraph-<doma
 
 ## Lifecycle playbooks
 
-Each instance is a `kind: Mcp` catalog resource (`playbooks/automation/agents/ehgraph/resources/`). Its `spec.lifecycle` names one shared playbook per verb. The playbooks are written for the Rust runtime: noetl/server >= 3.166.0 and noetl/worker >= 6.19.2 (noetl-tools shell tool with one `command:` string). The dialect is unchanged on current `main` (server 4.1.2, worker 7.0.0).
+Each instance is a `kind: Mcp` catalog resource (`playbooks/automation/agents/ehgraph/resources/`). Its `spec.lifecycle` names one shared playbook per verb. The playbooks are written for the Rust runtime: noetl/server >= 3.166.0 and noetl/worker >= 6.19.2 (noetl-tools shell tool with one `command:` string). The dialect was checked with server 3.166.0 and worker 6.19.2; the latest releases as of 2026-12-07 are server 4.10.0 and worker 7.0.3.
 
 Nothing dispatches by verb. The Python server's `POST /api/mcp/{path}/lifecycle/{verb}` (noetl 2.26) is gone from the Rust server, so you run the playbook yourself with `POST /api/execute` and pass the resource as `workload.mcp_resource`. Register the resources and playbooks once (`POST /api/catalog/register`), then:
 

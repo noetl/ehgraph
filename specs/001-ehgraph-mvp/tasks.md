@@ -76,8 +76,12 @@ Format: `[ID] [P?] [Story] Description`. `[P]` marks tasks that can run in paral
 - [ ] T016 [US2] Contract test: a NoETL playbook (`kind: mcp`) on the local runtime
   upserts, then calls every tool in contracts/graphdb.md (SC-007).
   - noetl/ehgraph#9: `contract/graph_tools.yaml` is ported to the Rust server dialect
-    (`kind: mcp` with `endpoint`, needs `NOETL_TOOL_KIND_MCP=true`). Still to do: run it on
-    local kind (docs/wiki/Lifecycle-E2E-Kind.md) and extend it to every tool.
+    (`kind: mcp` with `endpoint`, needs `NOETL_TOOL_KIND_MCP=true`). Run on local kind on
+    2026-12-05 (docs/wiki/Lifecycle-E2E-Kind.md, "Verified run"): runbook step 12 passed,
+    three `tools/call` results `ok: true`. Still open: T016 and SC-007 require every tool
+    in contracts/graphdb.md, but the playbook calls only `graph.upsert`, `graph.node` and
+    `graph.session.open`. The automated noetl/e2e check is tracked in
+    noetl/ehgraph#30.
 
 ## Phase 5: User Story 3 — session-scoped shared-memory graph (P1)
 

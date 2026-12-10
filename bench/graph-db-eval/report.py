@@ -6,8 +6,12 @@
   results/charts/<host>-<size>-{load,read_latency,write_latency,concurrency,footprint}.png
   results/charts/compare-<size>-<hostA>-vs-<hostB>.png   (when two hosts have results)
 
+results/<host>/.meta-* (run.sh metadata), logs/ and charts/ are ignored.
+
 Run inside the client image (matplotlib is installed there):
   podman run --rm -v "$PWD":/bench -w /bench localhost/gdbe-client:<tag> python report.py
+Runs that used GDBE_WORKLOADS: pass the same filter (--workloads LIST or --workloads HOST=LIST),
+or the workloads they skipped are reported as INCOMPLETE (not run).
 """
 from __future__ import annotations
 
@@ -28,6 +32,9 @@ SEQ3 = ["#a9cdf4", "#5b9fea", "#1a5bb0"]  # light -> dark: 1, 8, 32 clients
 READS = [("point", "Point read"), ("hop1", "1-hop"), ("hop2", "2-hop count"), ("hop3", "3-hop count"), ("sp", "Shortest path")]
 SEQ_WORKLOADS = ("write",) + tuple(k for k, _ in READS)
 GREY = "#b3b3b3"  # bars of incomplete or incorrect workloads
+# host-comparison metric -> the row() flag that qualifies it
+COMPARE_FLAG = {"load_elements_per_s": "load_flag", "hop1_p50_ms": "hop1_flag",
+                "hop3_p50_ms": "hop3_flag", "conc32_ops_s": "conc32_flag"}
 
 
 def g(d, *path, default=None):
@@ -39,8 +46,13 @@ def g(d, *path, default=None):
 
 
 def load_results(root):
+    """results/<host>/<db>-<size>.json only. run.sh's results/<host>/.meta-* directories
+    (adapter config, start logs), logs/ and charts/ are never read."""
     out = []
     for p in sorted(glob.glob(os.path.join(root, "*", "*.json"))):
+        rel = os.path.relpath(p, root).split(os.sep)
+        if any(part.startswith(".") for part in rel) or rel[0] in ("charts", "logs"):
+            continue
         if p.endswith(".tmp"):
             continue
         try:
@@ -52,11 +64,86 @@ def load_results(root):
     return out
 
 
-def wrong_answers(v):
+def write_answers_ok(v, c):
+    """The write check in bench.py has no answers_ok and its pass requires complete, so a
+    write run with one timeout would read WRONG although the counts are exact. Judge the
+    answers alone here: exact counts plus a plausible spot check = answers ok (the timeouts
+    then make it INCOMPLETE). None = the check itself could not run."""
+    if "answers_ok" in c:
+        return c["answers_ok"]
+    if c.get("pass"):
+        return True
+    if c.get("mismatches") is None:
+        return None
+    if c["mismatches"] != 0:
+        return False
+    if v.get("complete") is False:
+        sc = c.get("spot_check") or {}
+        return bool(sc.get("node")) and isinstance(sc.get("out"), list) and len(sc["out"]) == 1
+    return False  # complete, counts exact, pass false: the spot check failed
+
+
+def wrong_answers(v, key=None):
     c = v.get("correct") if isinstance(v, dict) else None
     if not isinstance(c, dict):
         return False
+    if key == "write":
+        return write_answers_ok(v, c) is False
     return c.get("answers_ok", c.get("pass")) is False
+
+
+def pagerank_ref_unknown(W):
+    """check_pagerank picks its reference graph by node count. If some writes did not
+    commit, the graph matches neither reference, so a PageRank FAIL says nothing."""
+    pr, wr = W.get("pagerank"), W.get("write")
+    c = pr.get("correct") if isinstance(pr, dict) else None
+    if not isinstance(c, dict) or c.get("pass") or not isinstance(wr, dict):
+        return False
+    return (wr.get("complete") is False or wr.get("status") == "error") and \
+        c.get("scored_nodes") is not None and c.get("scored_nodes") != c.get("expected_nodes")
+
+
+SEQ_EXPECTED = ("write", "point", "hop1", "hop2", "hop3", "sp", "pagerank")
+
+
+def expected_workloads(r, filters):
+    """Workloads a run should contain: load, the sequential set, PageRank and one entry per
+    concurrency level, restricted by GDBE_WORKLOADS (results do not record it: taken from
+    config.workloads if present, else from report.py --workloads)."""
+    lv = [f"conc{c}" for c in str(g(r, "config", "conc_levels", default="1,8,32")).split(",") if c.strip()]
+    filt = g(r, "config", "workloads") or filters.get(r.get("host_tag")) or filters.get(None) or "all"
+    want = None if filt == "all" else set(filt.split(","))
+    return ["load"] + [k for k in list(SEQ_EXPECTED) + lv if want is None or k in want]
+
+
+def classify(r, filters):
+    """{workload: (wrong: bool, incomplete detail: str)} including expected workloads that
+    never ran ('not run')."""
+    W = r.get("workloads", {})
+    out = {}
+    for k, v in W.items():
+        if k == "footprint":
+            continue
+        wrong = wrong_answers(v, k)
+        det = incomplete_detail(v)
+        if k == "pagerank" and wrong and pagerank_ref_unknown(W):
+            wrong, det = False, ", ".join(x for x in (det, "reference graph unknown: writes incomplete") if x)
+        c = v.get("correct") if isinstance(v, dict) else None
+        if k == "write" and isinstance(c, dict) and write_answers_ok(v, c) is None and not c.get("pass"):
+            det = ", ".join(x for x in (det, "check failed") if x)
+        if k == "load" and isinstance(v, dict) and "error" in v:
+            det = det or "error"
+        out[k] = (wrong, det)
+    if r.get("status") not in ("skipped", "failed"):
+        for k in expected_workloads(r, filters):
+            if k not in W:
+                out[k] = (False, "not run")
+    return out
+
+
+def flag_of(cls, k):
+    wrong, det = cls.get(k, (False, ""))
+    return "WRONG" if wrong else det
 
 
 def incomplete_detail(v):
@@ -77,13 +164,12 @@ def incomplete_detail(v):
     return ", ".join(parts)
 
 
-def correctness(r):
-    """Verdict over every workload: answers wrong beats incomplete beats pass."""
+def correctness(r, cls):
+    """Verdict over every expected workload: answers wrong beats incomplete beats pass."""
     if r.get("status") in ("skipped", "failed"):
         return "–"
-    W = r.get("workloads", {})
-    wrong = [k for k, v in W.items() if wrong_answers(v)]
-    inc = [k for k, v in W.items() if incomplete_detail(v)]
+    wrong = [k for k, (w, _) in cls.items() if w]
+    inc = [k for k, (_, d) in cls.items() if d]
     if wrong:
         return "FAIL: " + ",".join(wrong) + (f" (incomplete: {','.join(inc)})" if inc else "")
     if inc:
@@ -91,8 +177,9 @@ def correctness(r):
     return "pass"
 
 
-def row(r):
+def row(r, filters):
     W = r.get("workloads", {})
+    cls = classify(r, filters)
     fp = W.get("footprint", {})
     imgs = g(r, "run", "images", default=[]) or []
     x = {
@@ -107,6 +194,7 @@ def row(r):
         "load_nodes_per_s": g(W, "load", "nodes_per_s"),
         "load_edges_per_s": g(W, "load", "edges_per_s"),
         "load_wall_s": g(W, "load", "wall_s"),
+        "load_flag": flag_of(cls, "load"),
     }
     for k in SEQ_WORKLOADS:
         for s in ("p50_ms", "p95_ms", "p99_ms", "mean_ms"):
@@ -115,19 +203,19 @@ def row(r):
         x[f"{k}_errors"] = g(W, k, "errors")
         x[f"{k}_timeouts"] = g(W, k, "timeouts")
         x[f"{k}_aborted"] = g(W, k, "aborted")
-        x[f"{k}_flag"] = ("WRONG" if wrong_answers(W.get(k)) else "") or incomplete_detail(W.get(k))
+        x[f"{k}_flag"] = flag_of(cls, k)
         if g(W, k, "status") == "n/a":
             x[f"{k}_p50_ms"] = "n/a"
     pr = W.get("pagerank", {})
     x["pagerank_s"] = "n/a" if pr.get("status") == "n/a" else pr.get("wall_s")
-    x["pagerank_flag"] = ("WRONG" if wrong_answers(pr) else "") or incomplete_detail(pr)
+    x["pagerank_flag"] = flag_of(cls, "pagerank")
     x["conc_levels"] = [int(v) for v in str(g(r, "config", "conc_levels", default="1,8,32")).split(",") if v]
     x["conc_duration_s"] = g(r, "config", "conc_duration_s")
     x["conc_warmup_s"] = g(r, "config", "conc_warmup_s")
     x["timeout_enforcement"] = g(r, "adapter", "timeout_enforcement")
     x["virtualization"] = g(r, "run", "host", "virtualization")
     for c in x["conc_levels"]:
-        x[f"conc{c}_flag"] = ("WRONG" if wrong_answers(W.get(f"conc{c}")) else "") or incomplete_detail(W.get(f"conc{c}"))
+        x[f"conc{c}_flag"] = flag_of(cls, f"conc{c}")
     for c in sorted(set(x["conc_levels"]) | {1, 8, 32}):
         x[f"conc{c}_ops_s"] = g(W, f"conc{c}", "ops_per_s")
         x[f"conc{c}_p50_ms"] = g(W, f"conc{c}", "p50_ms")
@@ -135,8 +223,8 @@ def row(r):
         x[f"conc{c}_client_cpu_cores"] = g(W, f"conc{c}", "client_cpu_cores")
     x["rss_after_load_mb"] = fp["rss_bytes"] / 2**20 if fp.get("rss_bytes") is not None else None
     x["volume_after_load_mb"] = fp["volume_bytes"] / 2**20 if fp.get("volume_bytes") is not None else None
-    x["correctness"] = correctness(r)
-    x["incomplete"] = "; ".join(f"{k}: {incomplete_detail(v)}" for k, v in W.items() if incomplete_detail(v))
+    x["correctness"] = correctness(r, cls)
+    x["incomplete"] = "; ".join(f"{k}: {d}" for k, (_, d) in cls.items() if d)
     x["errors"] = len(r.get("errors", []))
     return x
 
@@ -168,7 +256,9 @@ def write_md(rows, results, path):
          "including the Python driver). `n/a` = the database has no built-in way; `–` = not run or failed. "
          "See README.md for method and caveats.", "",
          "- **Verdict**: `pass` only if every workload ran every op with no error, timeout or budget abort and every "
-         "answer matched the ground truth. `FAIL` = wrong answers; `INCOMPLETE` = errors, timeouts or aborts.",
+         "answer matched the ground truth. `FAIL` = wrong answers; `INCOMPLETE` = errors, timeouts, aborts or an "
+         "expected workload that never ran (`not run`). A write workload with exact node/edge counts but some "
+         "errors or timeouts is `INCOMPLETE`, not `FAIL`; PageRank after such writes is `reference graph unknown`.",
          "- Latency percentiles count timed-out ops at the timeout value (they are right-censored, never dropped). "
          "`[err n, to n, aborted]` after a cell marks an incomplete workload; `WRONG` marks wrong answers.",
          "- 3-hop and shortest path run 100 ops each, so their p99 is in effect the maximum.", ""]
@@ -187,7 +277,7 @@ def write_md(rows, results, path):
             conc = " / ".join(fmt(x.get(f"conc{c}_ops_s")) + (f" [{x.get(f'conc{c}_flag')}]" if x.get(f"conc{c}_flag") else "")
                               for c in levels)
             prs = fmt(x["pagerank_s"]) + (f" [{x['pagerank_flag']}]" if x.get("pagerank_flag") else "")
-            L.append(f"| {x['db']} | {x['status']} | {x['correctness']} | {fmt(x['load_elements_per_s'])} | {pp('write')} | {pp('point')} | "
+            L.append(f"| {x['db']} | {x['status']} | {x['correctness']} | {fmt(x['load_elements_per_s'])}{f" [{x['load_flag']}]" if x.get('load_flag') else ""} | {pp('write')} | {pp('point')} | "
                      f"{pp('hop1')} | {pp('hop2')} | {pp('hop3')} | {pp('sp')} | {prs} | {conc} | "
                      f"{fmt(x['rss_after_load_mb'])} | {fmt(x['volume_after_load_mb'])} |")
         L.append("")
@@ -226,11 +316,17 @@ def write_md(rows, results, path):
         for size in sizes:
             idx = {(x["host"], x["db"]): x for x in rows if x["size"] == size}
             dbs = sorted({x["db"] for x in rows if x["size"] == size})
-            L += [f"### size {size}", "", "| DB | metric | " + " | ".join(hosts) + " |", "|---|---|" + "---:|" * len(hosts)]
+            L += [f"### size {size}", "", "`[WRONG]` / `[err n, to n, …]` / `[not run]` mark a value from a workload "
+                  "that gave wrong answers or did not complete; do not compare it.", "", "| DB | metric | " + " | ".join(hosts) + " |", "|---|---|" + "---:|" * len(hosts)]
             for db in dbs:
                 for m, lab in (("load_elements_per_s", "load el/s"), ("hop1_p50_ms", "1-hop p50 ms"),
                                ("hop3_p50_ms", "3-hop p50 ms"), ("conc32_ops_s", "1-hop ops/s @32")):
-                    L.append(f"| {db} | {lab} | " + " | ".join(fmt((idx.get((h, db)) or {}).get(m)) for h in hosts) + " |")
+                    cells = []
+                    for h in hosts:
+                        x = idx.get((h, db)) or {}
+                        f = x.get(COMPARE_FLAG[m])
+                        cells.append(fmt(x.get(m)) + (f" [{f}]" if f else ""))
+                    L.append(f"| {db} | {lab} | " + " | ".join(cells) + " |")
             L.append("")
     with open(path, "w") as f:
         f.write("\n".join(L) + "\n")
@@ -304,11 +400,14 @@ def charts(rows, outdir):
         h = 0.35 * len(names) + 1.2
 
         fig, axs = plt.subplots(1, 3, figsize=(13, h + 0.6), sharey=True)
-        hbar(axs[0], names, [x["load_elements_per_s"] for x in xs], "Bulk load, elements/s", "elements/s (higher is better)")
-        hbar(axs[1], names, [x["load_nodes_per_s"] for x in xs], "Nodes/s", "nodes/s")
-        hbar(axs[2], names, [x["load_edges_per_s"] for x in xs], "Edges/s", "edges/s")
-        fig.suptitle(f"Online bulk load through each client protocol — {host}, size {size}", x=0.01, ha="left", fontsize=11)
-        fig.tight_layout(rect=(0, 0, 1, 0.88))
+        lf = [x.get("load_flag") or "" for x in xs]
+        hbar(axs[0], names, [x["load_elements_per_s"] for x in xs], "Bulk load, elements/s", "elements/s (higher is better)", flags=lf)
+        hbar(axs[1], names, [x["load_nodes_per_s"] for x in xs], "Nodes/s", "nodes/s", flags=lf)
+        hbar(axs[2], names, [x["load_edges_per_s"] for x in xs], "Edges/s", "edges/s", flags=lf)
+        fig.suptitle(f"Online bulk load through each client protocol — {host}, size {size}\n"
+                     "grey bar = load error or wrong node/edge counts after load (not a valid load rate)",
+                     x=0.01, ha="left", fontsize=10)
+        fig.tight_layout(rect=(0, 0, 1, 0.84))
         fig.savefig(base + "-load.png", dpi=130)
         plt.close(fig)
 
@@ -393,8 +492,15 @@ def charts(rows, outdir):
         y = list(range(len(dbs)))
         for ax, (m, lab, log) in zip(axs, metrics):
             for j, (h, col) in enumerate(((ha, BLUE), (hb, ORANGE))):
-                vals = [num((idx.get((h, d)) or {}).get(m)) or 0 for d in dbs]
-                ax.barh([v + (j - 0.5) * 0.4 for v in y], vals, height=0.38, color=col, label=h)
+                xs_h = [idx.get((h, d)) or {} for d in dbs]
+                vals = [num(x.get(m)) or 0 for x in xs_h]
+                fl = [x.get(COMPARE_FLAG[m]) or "" for x in xs_h]
+                yy = [v + (j - 0.5) * 0.4 for v in y]
+                ax.barh(yy, vals, height=0.38, label=h, color=[GREY if f else col for f in fl],
+                        edgecolor=[col if f else "none" for f in fl])
+                for yi, v, f in zip(yy, vals, fl):
+                    if f:
+                        ax.text(v, yi, " WRONG" if f == "WRONG" else " inc.", va="center", fontsize=7, color="#b3261e")
             ax.set_title(lab, loc="left")
             ax.grid(axis="y", visible=False)
             if log:
@@ -403,9 +509,10 @@ def charts(rows, outdir):
         axs[0].invert_yaxis()
         fig.legend(*axs[0].get_legend_handles_labels(), frameon=False, loc="upper right", ncol=2)
         virt = {h: next((x.get("virtualization") for x in rows if x["host"] == h and x.get("virtualization")), "?") for h in (ha, hb)}
-        fig.suptitle(f"{ha} ({virt[ha]}) vs {hb} ({virt[hb]}), size {size}; a VM host is not comparable with bare metal",
-                     x=0.01, ha="left", fontsize=11)
-        fig.tight_layout(rect=(0, 0, 1, 0.9))
+        fig.suptitle(f"{ha} ({virt[ha]}) vs {hb} ({virt[hb]}), size {size}; a VM host is not comparable with bare metal\n"
+                     "grey bar (outlined in the host colour) = wrong answers (WRONG) or incomplete / not run (inc.): do not compare",
+                     x=0.01, ha="left", fontsize=10)
+        fig.tight_layout(rect=(0, 0, 1, 0.86))
         fig.savefig(os.path.join(outdir, f"compare-{size}-{ha}-vs-{hb}.png"), dpi=130)
         plt.close(fig)
     return made
@@ -415,9 +522,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default=os.path.join(HERE, "results"))
     ap.add_argument("--no-charts", action="store_true")
+    ap.add_argument("--workloads", action="append", default=[], metavar="[HOST=]LIST",
+                    help="the GDBE_WORKLOADS filter a run used (results do not record it), so the workloads it "
+                         "left out are not reported as 'not run'. Repeatable; HOST= limits it to one host tag. "
+                         "Default: $GDBE_WORKLOADS or all")
     a = ap.parse_args()
+    filters = {None: os.environ.get("GDBE_WORKLOADS", "all")}
+    for spec in a.workloads:
+        h, _, lst = spec.rpartition("=")
+        filters[h or None] = lst
     results = load_results(a.results)
-    rows = [row(r) for r in results]
+    rows = [row(r, filters) for r in results]
     if not rows:
         print("no results found")
         return

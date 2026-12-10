@@ -106,8 +106,14 @@ Verdicts and latency statistics:
   a database that times out is never shown faster than one that answered. `ok_only` has
   the statistics of the answered ops alone.
 - 3-hop and shortest path run 100 ops each, so their p99 is in effect the maximum.
-- `summary.md` shows errors, timeouts and aborts for every workload, and the charts grey
-  out incomplete or incorrect bars.
+- `summary.md` shows errors, timeouts and aborts for every workload, and the charts
+  (load, read latency, write, concurrency and the host comparison) grey out incomplete or
+  incorrect bars. An expected workload that never ran counts as `INCOMPLETE` (`not run`).
+  Results do not record the `GDBE_WORKLOADS` filter, so pass it to `report.py`
+  (`--workloads [HOST=]LIST`, or `GDBE_WORKLOADS`) to keep deliberately skipped workloads
+  out of the verdict. A write workload whose node and edge counts are exact but which had
+  errors or timeouts is reported as `INCOMPLETE`, not `FAIL`, and PageRank after it as
+  `reference graph unknown` (the graph then matches neither reference).
 
 The concurrency client uses separate processes (`multiprocessing`, spawn), so the
 Python GIL does not cap it. Each level reports `client_cpu_cores`, the CPU the
@@ -116,6 +122,12 @@ free cores of the host, the client is the bottleneck, not the database. The clie
 closed-loop (each sends its next request when the previous one returns), so latency
 under load is understated compared with an open-loop arrival rate (coordinated
 omission). The check is the result size (= out-degree) per op.
+
+Censoring at the edge of the concurrency window: only ops that finish inside the measured
+window are counted. An op that starts before the window ends and finishes after it is
+dropped, so a worker stuck in one long op for the rest of the window adds neither a
+latency sample nor an error. The effect is bounded (at most one op per client per level)
+but it slightly flatters the p99 of a database with rare very slow 1-hop calls.
 
 ## Running
 
@@ -214,6 +226,10 @@ Only ports and listen addresses, memory sizing and what the benchmark itself nee
   - host info (CPU model, nproc, memory, kernel, OS, podman), limits and footprints (idle, after load, after bench);
   - client package versions, UTC timestamps, and errors.
 - `results/<host>/<db>-<size>.samples.json.gz`: raw latencies (ms) per workload. Concurrency samples are capped at 50,000 per level.
+- `results/<host>/.meta-<db>-<size>/` (run.sh metadata, including `adapter_cfg.json` with ArcadeDB's
+  throwaway password in clear) and `results/<host>/logs/`: working files, ignored by `report.py`.
+  To publish, use `./export_results.sh DEST [RESULTS_DIR]`: it copies the result JSON, samples,
+  summaries and charts and leaves out `.meta-*` and logs.
 - `results/summary.csv`, `results/summary.md`, `results/charts/*.png`: from `report.py`. There is one chart set per host and size, plus `compare-<size>-amd64-vs-arm64.png` when both hosts have results.
 
 ## Caveats
@@ -228,6 +244,16 @@ Only ports and listen addresses, memory sizing and what the benchmark itself nee
 - **The client is Python.** It adds per-call overhead (driver, serialization, HTTP keep-alive or Bolt) to every database. It does so uniformly, but it compresses differences at the sub-millisecond end. The concurrency results report client CPU so a client bottleneck shows.
 - **Idiomatic queries differ.** The semantics are fixed (distinct nodes within k out-hops, excluding the start; directed shortest path ≤ 6), and each adapter uses that database's normal way to express them: Cypher `WITH DISTINCT`, Memgraph `*BFS`, nGQL `GO 1 TO k STEPS`, ArcadeDB `TRAVERSE … BREADTH_FIRST`, Gremlin `repeat(out().dedup().barrier())`, and ehgraph `graph.cypher` with the same Cypher text as Neo4j. The correctness check makes sure each one returns the same answer. Every adapter returns only ids (1-hop) or one count (k-hop) from the server; ehgraph's `graph.neighbors` / `graph.subgraph` tools return whole edge and node objects, so they are not used for these workloads (they can be selected with the adapter config `hop1_via` / `khop_via` = `tool`).
 - **Per-query timeouts are not enforced the same way.** Neo4j (Bolt `tx_timeout`), Memgraph (`--query-execution-timeout-sec`), FalkorDB (`TIMEOUT`) and JanusGraph (`evaluationTimeout`) cancel the query on the server. ehgraph (no server-side limit), NebulaGraph (no per-query limit in 3.x) and ArcadeDB (server setting applied, enforcement not verified) rely on the client: it stops waiting and opens a new connection or session, but the server may finish the abandoned query, which can slow the ops measured right after it. Each result records `adapter.timeout_enforcement`, and `summary.md` lists it.
+- **Memgraph's and ArcadeDB's 30 s server timeouts cap more than the timed queries.** The
+  server-side limit (`GDBE_QUERY_TIMEOUT_S`, default 30 s) is global on both:
+  Memgraph's `--query-execution-timeout-sec` also applies to every load batch, to
+  `counts()` and to PageRank (`pagerank.get()`), and ArcadeDB's `arcadedb.command.timeout`
+  also applies to the Cypher load batches sent to `/command`. JanusGraph and FalkorDB
+  PageRank, by contrast, get up to 3,600 s. On M or L, a slow PageRank or load batch on
+  these two databases can therefore fail with an error because of the harness setting, not
+  the database. The failure is recorded (`error`, `INCOMPLETE`), never hidden; check S/M
+  runs before publishing, or raise `GDBE_QUERY_TIMEOUT_S` for those databases (which also
+  raises their per-query k-hop / shortest-path limit).
 - **FalkorDB's data volume can be empty right after load.** Redis writes its RDB snapshot on its default save schedule, so the disk figure after load is whatever has been saved by then (often 0).
 - **NebulaGraph writes are two statements in one request.** nGQL has no multi-statement transaction.
 - **ehgraph: two observations from the smoke run.** They are properties of the image under test; this harness does not work around them.

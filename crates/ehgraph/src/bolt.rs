@@ -66,6 +66,13 @@ pub async fn serve(
     let mut next_id = 0u64;
     loop {
         let (stream, peer) = listener.accept().await?;
+        // A reply is several small writes (the RUN SUCCESS, each RECORD, the
+        // PULL SUCCESS). Without TCP_NODELAY, Nagle holds each one behind the
+        // previous unacknowledged one until the client's delayed ACK, about
+        // 40 ms per request (#33).
+        if let Err(err) = stream.set_nodelay(true) {
+            tracing::debug!(%peer, error = %err, "bolt set_nodelay failed");
+        }
         next_id += 1;
         let g = graph.clone();
         let opts = options.clone();

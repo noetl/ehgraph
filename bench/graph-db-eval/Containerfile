@@ -1,0 +1,7 @@
+# Benchmark client: Python 3.12 + pinned database drivers. Run with --network host.
+# The bench directory is bind-mounted at /bench at run time (code, data, results).
+FROM docker.io/library/python:3.12.16-slim
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install -r /tmp/requirements.txt && pip freeze > /requirements.lock
+WORKDIR /bench

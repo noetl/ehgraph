@@ -1,0 +1,8 @@
+# Client libraries, pinned. Installed into the client image (Containerfile).
+neo4j==5.28.8
+falkordb==1.8.2
+redis==8.2.0
+nebula3-python==3.8.3
+gremlinpython==3.8.2
+requests==2.34.2
+matplotlib==3.11.2

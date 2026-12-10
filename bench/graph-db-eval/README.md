@@ -260,3 +260,7 @@ Only ports and listen addresses, memory sizing and what the benchmark itself nee
   - Over **Bolt**, each query costs about 41 ms at p50, against about 0.3 ms for the same operation through the HTTP tools. The Bolt listener does not set `TCP_NODELAY` and writes each Bolt message separately, so the client's delayed ACK (≈40 ms on Linux) stalls every response that spans more than one write.
   - A **Cypher write** (the `MATCH … CREATE` single-write workload) takes about 240 ms on the S graph, against about 1.6 ms for the same write as `graph.upsert`. The cost grows with graph size, which suggests the head view is rebuilt per Cypher commit.
 - Latencies are client-side wall clock and include the network loopback.
+
+## Published results
+
+The 2026-12-09 run (amd64 and arm64 hosts, sizes S and M) is in [`results-2026-12-09/`](results-2026-12-09/), with host details and result-specific caveats (client-limited 32-client figures, the arm64 single-client latency floor, durability defaults, samples not committed) in its README. `export_results.sh` copies samples by default; they were removed from that published set for size.

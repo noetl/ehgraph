@@ -376,6 +376,40 @@ async fn bolt_multi_statement_transactions_are_atomic() {
     assert_eq!(records, vec![vec![Pack::Str("fresh".into())]]);
 }
 
+/// Regression for #33: a RUN + PULL round trip must not wait on Nagle. This client
+/// sends RUN, waits for its SUCCESS, then sends PULL (no pipelining), so the stall
+/// it catches is inside the PULL reply: a RECORD and then a SUCCESS, two small
+/// writes. Pipelining drivers such as the Neo4j Python driver also hit it between
+/// the RUN and PULL replies. Without TCP_NODELAY on the accepted socket, Nagle
+/// holds the second write until the client's delayed ACK (~40 ms on Linux), so
+/// every request costs ~40 ms and this test fails. The client sets nodelay too,
+/// so only the server side can stall; a healthy loopback round trip is well under
+/// a millisecond.
+#[tokio::test]
+async fn bolt_round_trip_does_not_stall_on_nagle() {
+    let (addr, _dir) = start().await;
+    let (mut c, _) = Client::connect(addr, [0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+    c.0.set_nodelay(true).unwrap();
+    c.send(0x01, hello("lab-writer")).await;
+    assert_eq!(c.recv().await.0, 0x70);
+    // The namespace only exists after its first write; create it untimed.
+    // query() itself asserts that RUN and PULL both succeed.
+    c.query("CREATE (:Probe {id: 'nagle'})", Pack::Null).await;
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let start = std::time::Instant::now();
+        let (records, _) = c.query("MATCH (p:Probe) RETURN count(p)", Pack::Null).await;
+        times.push(start.elapsed());
+        assert_eq!(records, vec![vec![Pack::Int(1)]]);
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    assert!(
+        median < std::time::Duration::from_millis(15),
+        "median round trip {median:?} looks like a Nagle stall; all: {times:?}"
+    );
+}
+
 #[tokio::test]
 async fn bolt_four_four_and_auth() {
     let (addr, _dir) = start().await;

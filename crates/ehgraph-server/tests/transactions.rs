@@ -889,6 +889,8 @@ async fn an_edge_moved_away_from_a_read_node_is_a_conflict() {
     assert_conflict(app, &tx, before).await;
 }
 
+/// Regression guard: already caught before the edge-move fix (via the edge's new
+/// endpoints); kept to pin that behaviour.
 #[tokio::test]
 async fn an_edge_moved_onto_a_read_node_is_a_conflict() {
     let h = harness().await;
@@ -964,6 +966,9 @@ async fn a_reactivated_endpoint_is_a_conflict_in_both_directions() {
     assert_conflict(app, &tx, before).await;
 }
 
+/// Regression guard: traversal records the far endpoint's id, so this already
+/// conflicted via `Footprint::nodes`; the deactivation branch itself is covered
+/// by the `semantics.rs` unit tests.
 #[tokio::test]
 async fn a_deactivated_endpoint_of_a_traversed_edge_is_a_conflict() {
     let h = harness().await;
@@ -1078,6 +1083,8 @@ async fn rollback_after_edge_moves_leaves_the_graph_unchanged() {
     );
 }
 
+/// Regression guard: a label scan records the ids it binds, so this already
+/// conflicted by node id; the old-label check is covered by unit tests.
 #[tokio::test]
 async fn a_node_relabelled_out_of_a_scanned_label_is_a_conflict() {
     let h = harness().await;

@@ -463,13 +463,17 @@ impl Footprint {
     /// - A changed edge is checked by its head image **and** its snapshot image: an
     ///   explicit-id upsert can move an edge's `src` / `dst`, and an edge moved away
     ///   from a node whose adjacency was read conflicts though its head image no
-    ///   longer names that node.
+    ///   longer names that node. The snapshot image is only considered when it was
+    ///   traversable there (edge and both endpoints active), i.e. when it was part
+    ///   of a snapshot adjacency at all.
     /// - Adjacency hides edges whose other endpoint is not an active node, so a node
     ///   whose activity changed after `since` (reactivated, created at a dangling
     ///   endpoint, or deactivated) can change a read adjacency without any of its
-    ///   edges changing: such a node's `head` edges (both directions) are checked
-    ///   against `out_of` / `in_of`. Nodes with no edge into a read adjacency do
-    ///   not conflict.
+    ///   edges changing: such a node's active `head` edges (both directions) whose
+    ///   far endpoint is active are checked against `out_of` / `in_of`. This is
+    ///   fused into the single pass over `head.edges` (no per-node adjacency
+    ///   lookups under the store lock). Nodes with no edge into a read adjacency
+    ///   do not conflict.
     /// - A node relabelled out of a scanned label is caught by its id (a scan
     ///   records the ids it binds) and by its old label being scanned.
     pub fn conflict(
@@ -479,6 +483,9 @@ impl Footprint {
         head: &MaterializedGraph,
     ) -> Option<String> {
         let adjacency = !self.out_of.is_empty() || !self.in_of.is_empty();
+        // Nodes whose active flag changed after `since` and whose own adjacency
+        // was not read: their incident edges are checked in the single edge pass.
+        let mut toggled: HashMap<&str, &Node> = HashMap::new();
         for n in head.nodes.values() {
             if n.version_updated <= since {
                 continue;
@@ -498,46 +505,63 @@ impl Footprint {
             if !adjacency || was_active == n.active {
                 continue;
             }
-            let state = if n.active { "active" } else { "inactive" };
             if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
                 return Some(format!(
-                    "node {} ({}) became {state} at version {} after this transaction's snapshot {}",
-                    n.id, n.type_name, n.version_updated, since
-                ));
-            }
-            let hit = head
-                .out_edges(&n.id)
-                .into_iter()
-                .find(|e| self.in_of.contains(&e.dst))
-                .or_else(|| {
-                    head.in_edges(&n.id)
-                        .into_iter()
-                        .find(|e| self.out_of.contains(&e.src))
-                });
-            if let Some(e) = hit {
-                return Some(format!(
-                    "relationship {} became {} at version {} (node {} became {state}) after this transaction's snapshot {}",
-                    e.id,
-                    if n.active { "traversable" } else { "untraversable" },
-                    n.version_updated,
+                    "node {} ({}) became {} at version {} after this transaction's snapshot {}",
                     n.id,
+                    n.type_name,
+                    if n.active { "active" } else { "inactive" },
+                    n.version_updated,
                     since
                 ));
             }
+            toggled.insert(n.id.as_str(), n);
         }
+        // Whether `id` is an active node in the snapshot (so an edge at it can be
+        // in a snapshot adjacency) / in head.
+        let snap_active = |id: &str| snapshot.node(id).is_some_and(|n| n.active);
+        let head_active = |id: &str| head.nodes.get(id).is_some_and(|n| n.active);
         for e in head.edges.values() {
             if e.version_updated > since
                 && (self.edges.contains(&e.id)
                     || self.out_of.contains(&e.src)
                     || self.in_of.contains(&e.dst)
+                    // The snapshot image only matters if it was traversable,
+                    // i.e. actually part of a snapshot adjacency.
                     || (adjacency
                         && snapshot.edge(&e.id).is_some_and(|old| {
-                            self.out_of.contains(&old.src) || self.in_of.contains(&old.dst)
+                            old.active
+                                && (self.out_of.contains(&old.src)
+                                    || self.in_of.contains(&old.dst))
+                                && snap_active(&old.src)
+                                && snap_active(&old.dst)
                         })))
             {
                 return Some(format!(
                     "relationship {} changed at version {} after this transaction's snapshot {}",
                     e.id, e.version_updated, since
+                ));
+            }
+            // An unchanged active edge made (un)traversable by an endpoint whose
+            // activity changed. The far endpoint must be active (if its activity
+            // changed too, it is caught above by its own id).
+            if toggled.is_empty() || !e.active {
+                continue;
+            }
+            let hit = match (toggled.get(e.src.as_str()), toggled.get(e.dst.as_str())) {
+                (Some(n), _) if self.in_of.contains(&e.dst) && head_active(&e.dst) => Some(*n),
+                (_, Some(n)) if self.out_of.contains(&e.src) && head_active(&e.src) => Some(*n),
+                _ => None,
+            };
+            if let Some(n) = hit {
+                return Some(format!(
+                    "relationship {} became {} at version {} (node {} became {}) after this transaction's snapshot {}",
+                    e.id,
+                    if n.active { "traversable" } else { "untraversable" },
+                    n.version_updated,
+                    n.id,
+                    if n.active { "active" } else { "inactive" },
+                    since
                 ));
             }
         }

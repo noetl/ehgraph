@@ -238,6 +238,10 @@ fn assert_same(a: &SessionGraph, b: &SessionGraph, ctx: &str) {
     let a_edges: Vec<Edge> = a.edges().cloned().collect();
     let b_edges: Vec<Edge> = b.edges().cloned().collect();
     assert_eq!(a_edges, b_edges, "{ctx}: edge scan");
+    let (a_nodes_batch, a_edges_batch) = a.arrow_batches().expect("arrow batches");
+    let (b_nodes_batch, b_edges_batch) = b.arrow_batches().expect("arrow batches");
+    assert!(a_nodes_batch == b_nodes_batch, "{ctx}: node Arrow batch");
+    assert!(a_edges_batch == b_edges_batch, "{ctx}: edge Arrow batch");
     let mut node_ids: Vec<String> = b.nodes().map(|n| n.id.clone()).collect();
     node_ids.push("missing".into());
     for e in &b_edges {

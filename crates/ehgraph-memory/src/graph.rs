@@ -151,7 +151,8 @@ impl SessionGraph {
             + edges.iter().map(|e| e.id.len() as u64).sum::<u64>();
         let csr_bytes = ((out_edges.len() + in_edges.len() + out_offsets.len() + in_offsets.len())
             * std::mem::size_of::<u32>()) as u64;
-        let resident_bytes = arrow_bytes + id_bytes + csr_bytes + 64;
+        let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
+        let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
         Ok(Self {
             version: graph.version,
             resident_bytes,
@@ -174,8 +175,9 @@ impl SessionGraph {
         })
     }
 
-    /// The version of the flat base under the delta (`== version` when the delta
-    /// is empty).
+    /// The version of the flat base under the delta. An empty delta means the
+    /// elements equal the base's, though `version` may be later (a batch of no-op
+    /// deactivations moves the version without changing any element).
     pub fn base_version(&self) -> u64 {
         self.base_version
     }
@@ -198,14 +200,20 @@ impl SessionGraph {
         ((2.0 * self.base_len() as f64).sqrt() as usize).clamp(256, 8192)
     }
 
-    /// Arrow batches of the base. They do not include the delta.
-    pub fn node_batch(&self) -> &arrow_array::RecordBatch {
-        &self.base.node_batch
-    }
-
-    /// See [`Self::node_batch`].
-    pub fn edge_batch(&self) -> &arrow_array::RecordBatch {
-        &self.base.edge_batch
+    /// Arrow `(nodes, edges)` batches of this view's version, in id order: what a
+    /// fresh rebuild at `version` holds. With no delta these are the resident base
+    /// batches (cheap `Arc` clones); otherwise they are built from the merged view
+    /// and not retained, so `resident_bytes` stays exact. There is no accessor for
+    /// the base batches alone: a view never exposes a version other than its own.
+    pub fn arrow_batches(
+        &self,
+    ) -> Result<(arrow_array::RecordBatch, arrow_array::RecordBatch), EhError> {
+        if self.delta.is_empty() {
+            return Ok((self.base.node_batch.clone(), self.base.edge_batch.clone()));
+        }
+        let nodes: Vec<Node> = self.nodes().cloned().collect();
+        let edges: Vec<Edge> = self.edges().cloned().collect();
+        Ok((nodes_to_batch(&nodes)?, edges_to_batch(&edges)?))
     }
 
     /// Every node, in id order (as a rebuild lists them).

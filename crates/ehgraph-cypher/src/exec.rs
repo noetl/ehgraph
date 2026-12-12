@@ -9,7 +9,6 @@ use ehgraph_core::{
     default_edge_id, validate_id, ActiveFilter, Edge, EdgeInput, Node, NodeInput, PropValue,
 };
 use ehgraph_memory::SessionGraph;
-use ehgraph_store::MaterializedGraph;
 use serde_json::{json, Value as Json};
 
 use crate::ast::*;
@@ -453,77 +452,29 @@ impl Footprint {
 
     /// The first element changed after `since` (its `version_updated > since`)
     /// that this footprint depends on, described for an error message.
-    ///
-    /// `snapshot` is the view the transaction read (at `since`). A changed edge is
-    /// checked by its head image **and** its snapshot image: an edge moved away from
-    /// a node whose adjacency was read conflicts too, though its head image no
-    /// longer names that node. (A node relabelled out of a scanned label is caught
-    /// by its id: a scan records the ids it binds.)
-    ///
-    /// Adjacency also hides edges whose other endpoint is not an active node, so a
-    /// node that became active (reactivated, or created at a dangling endpoint) or
-    /// inactive after `since` can change a read adjacency without its edges
-    /// changing: such a node's `head` edges are checked against `out_of` / `in_of`.
-    pub fn conflict(
+    pub fn conflict<'a>(
         &self,
         since: u64,
-        snapshot: &SessionGraph,
-        head: &MaterializedGraph,
+        nodes: impl IntoIterator<Item = &'a Node>,
+        edges: impl IntoIterator<Item = &'a Edge>,
     ) -> Option<String> {
-        let adjacency = !self.out_of.is_empty() || !self.in_of.is_empty();
-        for n in head.nodes.values() {
-            if n.version_updated <= since {
-                continue;
-            }
-            if self.all_nodes || self.nodes.contains(&n.id) || self.labels.contains(&n.type_name) {
+        for n in nodes {
+            if n.version_updated > since
+                && (self.all_nodes
+                    || self.nodes.contains(&n.id)
+                    || self.labels.contains(&n.type_name))
+            {
                 return Some(format!(
                     "node {} ({}) changed at version {} after this transaction's snapshot {}",
                     n.id, n.type_name, n.version_updated, since
                 ));
             }
-            let was_active = snapshot.node(&n.id).is_some_and(|old| old.active);
-            if adjacency && was_active != n.active {
-                if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
-                    return Some(format!(
-                        "node {} ({}) became {} at version {} after this transaction's snapshot {}",
-                        n.id,
-                        n.type_name,
-                        if n.active { "active" } else { "inactive" },
-                        n.version_updated,
-                        since
-                    ));
-                }
-                let hit = head
-                    .out_edges(&n.id)
-                    .into_iter()
-                    .find(|e| self.in_of.contains(&e.dst))
-                    .or_else(|| {
-                        head.in_edges(&n.id)
-                            .into_iter()
-                            .find(|e| self.out_of.contains(&e.src))
-                    });
-                if let Some(e) = hit {
-                    return Some(format!(
-                        "relationship {} became {} at version {} (node {} {}) after this transaction's snapshot {}",
-                        e.id,
-                        if n.active { "traversable" } else { "untraversable" },
-                        n.version_updated,
-                        n.id,
-                        if n.active { "activated" } else { "deactivated" },
-                        since
-                    ));
-                }
-            }
         }
-        for e in head.edges.values() {
+        for e in edges {
             if e.version_updated > since
                 && (self.edges.contains(&e.id)
                     || self.out_of.contains(&e.src)
-                    || self.in_of.contains(&e.dst)
-                    || (adjacency
-                        && snapshot.edge(&e.id).is_some_and(|old| {
-                            self.out_of.contains(&old.src) || self.in_of.contains(&old.dst)
-                        })))
+                    || self.in_of.contains(&e.dst))
             {
                 return Some(format!(
                     "relationship {} changed at version {} after this transaction's snapshot {}",

@@ -192,7 +192,10 @@ impl Engine {
             if head.version == since {
                 return Ok(());
             }
-            match c.footprint.conflict(since, c.base, head) {
+            match c
+                .footprint
+                .conflict(since, head.nodes.values(), head.edges.values())
+            {
                 None => Ok(()),
                 Some(why) => {
                     let err = EhError::new(

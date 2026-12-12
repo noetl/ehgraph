@@ -204,6 +204,47 @@ pub struct Store {
 
 struct Inner {
     namespaces: BTreeMap<String, Namespace>,
+    /// Limits and ordering of the recent-commit rings of every namespace.
+    recent: RecentBudget,
+}
+
+/// Store-wide state of the recent-commit rings ([`Namespace::recent`]).
+struct RecentBudget {
+    /// Most estimated bytes one namespace's ring keeps.
+    per_namespace_bytes: u64,
+    /// Most estimated bytes all rings keep together. Over it, the oldest kept
+    /// batches (across namespaces, by push order) are dropped first; a namespace
+    /// that lost the batches a cached view needs rebuilds that view instead.
+    total_bytes: u64,
+    /// Push counter: orders kept batches across namespaces, oldest first.
+    seq: u64,
+}
+
+impl Default for RecentBudget {
+    fn default() -> Self {
+        Self {
+            per_namespace_bytes: RECENT_COMMITS_MAX_BYTES,
+            total_bytes: RECENT_COMMITS_TOTAL_MAX_BYTES,
+            seq: 0,
+        }
+    }
+}
+
+impl Inner {
+    /// Drop the oldest kept batches, across namespaces, until every ring together
+    /// fits `recent.total_bytes`. Dropping from the front keeps each ring contiguous.
+    fn evict_recent_commits(&mut self) {
+        let mut total: u64 = self.namespaces.values().map(|ns| ns.recent.bytes).sum();
+        while total > self.recent.total_bytes {
+            let oldest = self
+                .namespaces
+                .values_mut()
+                .filter_map(|ns| ns.recent.front_seq().map(|seq| (seq, ns)))
+                .min_by_key(|(seq, _)| *seq);
+            let Some((_, ns)) = oldest else { break };
+            total -= ns.recent.pop_front();
+        }
+    }
 }
 
 struct Namespace {
@@ -238,15 +279,19 @@ pub type CommitsSince = (u64, Vec<Arc<ChangeBatch>>);
 
 /// Most batches [`Namespace::recent`] keeps.
 pub const RECENT_COMMITS_MAX: usize = 1024;
-/// Most estimated bytes [`Namespace::recent`] keeps.
+/// Default most estimated bytes one namespace's recent-commit ring keeps.
 pub const RECENT_COMMITS_MAX_BYTES: u64 = 16 << 20;
+/// Default most estimated bytes the recent-commit rings of all namespaces keep
+/// together (oldest batches are dropped first; see [`Store::set_recent_commits_limits`]).
+pub const RECENT_COMMITS_TOTAL_MAX_BYTES: u64 = 64 << 20;
 
 #[derive(Default)]
 struct RecentCommits {
     /// Off (the default) until a reader caches a view of the namespace: nothing
     /// is kept for namespaces no cached view will ever advance from.
     tracking: bool,
-    batches: VecDeque<(Arc<ChangeBatch>, u64)>,
+    /// `(batch, its estimated bytes, its store-wide push seq)`.
+    batches: VecDeque<(Arc<ChangeBatch>, u64, u64)>,
     bytes: u64,
 }
 
@@ -254,16 +299,37 @@ impl RecentCommits {
     fn set_tracking(&mut self, on: bool) {
         self.tracking = on;
         if !on {
-            self.batches = VecDeque::new();
-            self.bytes = 0;
+            self.clear();
         }
     }
 
-    fn push(&mut self, batch: Arc<ChangeBatch>) {
+    fn front_seq(&self) -> Option<u64> {
+        self.batches.front().map(|(_, _, seq)| *seq)
+    }
+
+    /// Drop the oldest kept batch; its bytes (0 when empty).
+    fn pop_front(&mut self) -> u64 {
+        match self.batches.pop_front() {
+            Some((_, bytes, _)) => {
+                self.bytes -= bytes;
+                bytes
+            }
+            None => 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.batches = VecDeque::new();
+        self.bytes = 0;
+    }
+
+    /// Keep `batch` (when tracking), within `max_bytes` and [`RECENT_COMMITS_MAX`].
+    /// A batch bigger than `max_bytes` alone empties the ring: never keep a gap.
+    fn push(&mut self, batch: Arc<ChangeBatch>, seq: u64, max_bytes: u64) {
         if !self.tracking {
             return;
         }
-        if let Some((last, _)) = self.batches.back() {
+        if let Some((last, _, _)) = self.batches.back() {
             if last.graph_version + 1 != batch.graph_version {
                 // Never keep a gap: a reader must see contiguous versions or nothing.
                 self.batches.clear();
@@ -271,17 +337,15 @@ impl RecentCommits {
             }
         }
         let bytes = batch_bytes(&batch);
-        if bytes > RECENT_COMMITS_MAX_BYTES {
-            self.batches.clear();
-            self.bytes = 0;
+        if bytes > max_bytes {
+            self.clear();
             return;
         }
-        self.batches.push_back((batch, bytes));
+        self.batches.push_back((batch, bytes, seq));
         self.bytes += bytes;
-        while self.batches.len() > RECENT_COMMITS_MAX || self.bytes > RECENT_COMMITS_MAX_BYTES {
-            match self.batches.pop_front() {
-                Some((_, b)) => self.bytes -= b,
-                None => break,
+        while self.batches.len() > RECENT_COMMITS_MAX || self.bytes > max_bytes {
+            if self.pop_front() == 0 && self.batches.is_empty() {
+                break;
             }
         }
     }
@@ -294,8 +358,8 @@ impl RecentCommits {
         if since > head {
             return None;
         }
-        let (first, _) = self.batches.front()?;
-        let (last, _) = self.batches.back()?;
+        let (first, _, _) = self.batches.front()?;
+        let (last, _, _) = self.batches.back()?;
         if first.graph_version > since + 1 || last.graph_version != head {
             return None;
         }
@@ -304,7 +368,7 @@ impl RecentCommits {
             .batches
             .iter()
             .skip(skip)
-            .map(|(b, _)| b.clone())
+            .map(|(b, _, _)| b.clone())
             .collect();
         let contiguous = out
             .iter()
@@ -314,19 +378,30 @@ impl RecentCommits {
     }
 }
 
+/// Estimated bytes a kept batch retains: every op's heap data, the ops vector's
+/// allocation, the batch's own strings, the `Arc` allocation and the ring entry.
 fn batch_bytes(batch: &ChangeBatch) -> u64 {
+    use std::mem::size_of;
+    let heap = |s: &String| s.capacity() as u64;
     let ops: u64 = batch
         .ops
         .iter()
         .map(|op| match op {
             StoredOp::UpsertNode { node } => node.approx_bytes(),
             StoredOp::UpsertEdge { edge } => edge.approx_bytes(),
-            StoredOp::DeactivateNode { id, .. } | StoredOp::DeactivateEdge { id, .. } => {
-                id.len() as u64 + 48
-            }
+            StoredOp::DeactivateNode { id, .. } | StoredOp::DeactivateEdge { id, .. } => heap(id),
         })
         .sum();
-    ops + 128
+    let strings = heap(&batch.namespace)
+        + batch.idempotency_key.as_ref().map_or(0, heap)
+        + heap(&batch.body_hash)
+        + heap(&batch.source)
+        + heap(&batch.execution_id);
+    let containers = (batch.ops.capacity() * size_of::<StoredOp>()
+        + size_of::<ChangeBatch>()
+        + 2 * size_of::<usize>()
+        + size_of::<(Arc<ChangeBatch>, u64, u64)>()) as u64;
+    ops + strings + containers
 }
 
 // ⚠ Every struct below is read back from disk. `deny_unknown_fields` plus the
@@ -431,7 +506,10 @@ impl Store {
             cfg,
             _lock: lock,
             _identity: identity,
-            inner: Mutex::new(Inner { namespaces }),
+            inner: Mutex::new(Inner {
+                namespaces,
+                recent: RecentBudget::default(),
+            }),
         })
     }
 
@@ -681,9 +759,30 @@ impl Store {
         Ok(())
     }
 
+    /// Set the recent-commit ring limits: estimated bytes per namespace and for
+    /// all namespaces together (defaults [`RECENT_COMMITS_MAX_BYTES`] and
+    /// [`RECENT_COMMITS_TOTAL_MAX_BYTES`]). Over the total, the oldest kept batches
+    /// across namespaces go first. Applies to what is already kept.
+    pub fn set_recent_commits_limits(
+        &self,
+        per_namespace_bytes: u64,
+        total_bytes: u64,
+    ) -> Result<(), EhError> {
+        let mut inner = self.lock()?;
+        inner.recent.per_namespace_bytes = per_namespace_bytes;
+        inner.recent.total_bytes = total_bytes;
+        for ns in inner.namespaces.values_mut() {
+            while ns.recent.bytes > per_namespace_bytes {
+                ns.recent.pop_front();
+            }
+        }
+        inner.evict_recent_commits();
+        Ok(())
+    }
+
     /// Estimated bytes of recent commit batches kept across all namespaces (see
-    /// [`Self::changes_since`]); at most [`RECENT_COMMITS_MAX_BYTES`] per tracked
-    /// namespace.
+    /// [`Self::changes_since`]): at most the per-namespace limit per tracked
+    /// namespace and the store-wide limit in total.
     pub fn recent_commits_bytes(&self) -> u64 {
         self.lock()
             .map(|inner| inner.namespaces.values().map(|ns| ns.recent.bytes).sum())
@@ -1000,6 +1099,8 @@ impl Store {
                 ));
             }
         }
+        inner.recent.seq += 1;
+        let (recent_seq, recent_max) = (inner.recent.seq, inner.recent.per_namespace_bytes);
         let ns = ensure_namespace(&self.cfg, inner, namespace)?;
         let version = ns.head + 1;
         stamp_ops(&mut ops, version);
@@ -1037,11 +1138,13 @@ impl Store {
         ns.graph_bytes = (ns.graph_bytes as i64).saturating_add(delta).max(0) as u64;
         if let FrameBody::Commit(batch) = frame {
             // The exact stamped batch just applied: the one commit point (#36).
-            ns.recent.push(Arc::new(batch));
+            ns.recent.push(Arc::new(batch), recent_seq, recent_max);
         }
-        write_head_file(&self.cfg, namespace, ns)?;
-        maybe_seal(&self.cfg, ns, namespace)?;
-        write_derived_marker(&self.cfg, namespace, ns.head)?;
+        let tail = write_head_file(&self.cfg, namespace, ns)
+            .and_then(|()| maybe_seal(&self.cfg, ns, namespace))
+            .and_then(|()| write_derived_marker(&self.cfg, namespace, ns.head));
+        inner.evict_recent_commits();
+        tail?;
         tracing::info!(
             instance_id = %self.cfg.instance_id,
             domain = %self.cfg.domain,

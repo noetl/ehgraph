@@ -194,7 +194,7 @@ impl Engine {
             }
             match c
                 .footprint
-                .conflict(since, head.nodes.values(), head.edges.values())
+                .conflict(since, c.base, head.nodes.values(), head.edges.values())
             {
                 None => Ok(()),
                 Some(why) => {

@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ehgraph_core::{
@@ -225,6 +225,92 @@ struct Namespace {
     /// idempotency key. Parts are immutable, so this is filled lazily by compaction
     /// and never invalidated.
     part_max_ts: HashMap<u64, (i64, bool)>,
+    /// The most recent committed batches, oldest first, contiguous and ending at
+    /// `head` (in memory only, empty after open). Lets a cached query view advance
+    /// by the commits it missed instead of rebuilding (noetl/ehgraph#36).
+    recent: RecentCommits,
+}
+
+/// `(head, the batches after some version up to head)`; see [`Store::changes_since`].
+pub type CommitsSince = (u64, Vec<Arc<ChangeBatch>>);
+
+/// Most batches [`Namespace::recent`] keeps.
+pub const RECENT_COMMITS_MAX: usize = 1024;
+/// Most estimated bytes [`Namespace::recent`] keeps.
+pub const RECENT_COMMITS_MAX_BYTES: u64 = 16 << 20;
+
+#[derive(Default)]
+struct RecentCommits {
+    batches: VecDeque<(Arc<ChangeBatch>, u64)>,
+    bytes: u64,
+}
+
+impl RecentCommits {
+    fn push(&mut self, batch: Arc<ChangeBatch>) {
+        if let Some((last, _)) = self.batches.back() {
+            if last.graph_version + 1 != batch.graph_version {
+                // Never keep a gap: a reader must see contiguous versions or nothing.
+                self.batches.clear();
+                self.bytes = 0;
+            }
+        }
+        let bytes = batch_bytes(&batch);
+        if bytes > RECENT_COMMITS_MAX_BYTES {
+            self.batches.clear();
+            self.bytes = 0;
+            return;
+        }
+        self.batches.push_back((batch, bytes));
+        self.bytes += bytes;
+        while self.batches.len() > RECENT_COMMITS_MAX || self.bytes > RECENT_COMMITS_MAX_BYTES {
+            match self.batches.pop_front() {
+                Some((_, b)) => self.bytes -= b,
+                None => break,
+            }
+        }
+    }
+
+    /// Batches `since + 1 ..= head`, if every one of them is still kept.
+    fn since(&self, since: u64, head: u64) -> Option<Vec<Arc<ChangeBatch>>> {
+        if since == head {
+            return Some(Vec::new());
+        }
+        if since > head {
+            return None;
+        }
+        let (first, _) = self.batches.front()?;
+        let (last, _) = self.batches.back()?;
+        if first.graph_version > since + 1 || last.graph_version != head {
+            return None;
+        }
+        let skip = (since + 1 - first.graph_version) as usize;
+        let out: Vec<Arc<ChangeBatch>> = self
+            .batches
+            .iter()
+            .skip(skip)
+            .map(|(b, _)| b.clone())
+            .collect();
+        let contiguous = out
+            .iter()
+            .enumerate()
+            .all(|(i, b)| b.graph_version == since + 1 + i as u64);
+        (contiguous && out.len() as u64 == head - since).then_some(out)
+    }
+}
+
+fn batch_bytes(batch: &ChangeBatch) -> u64 {
+    let ops: u64 = batch
+        .ops
+        .iter()
+        .map(|op| match op {
+            StoredOp::UpsertNode { node } => node.approx_bytes(),
+            StoredOp::UpsertEdge { edge } => edge.approx_bytes(),
+            StoredOp::DeactivateNode { id, .. } | StoredOp::DeactivateEdge { id, .. } => {
+                id.len() as u64 + 48
+            }
+        })
+        .sum();
+    ops + 128
 }
 
 // ⚠ Every struct below is read back from disk. `deny_unknown_fields` plus the
@@ -542,6 +628,26 @@ impl Store {
             .get(namespace)
             .map(|ns| ns.head)
             .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))
+    }
+
+    /// The head of `namespace` and every committed batch after `since` up to it,
+    /// read together under the store lock, so the pair is one consistent version.
+    ///
+    /// `Ok(None)` when the in-memory ring of recent commits no longer reaches back
+    /// to `since + 1` (or `since` is past head): rebuild from [`Self::graph_at`]
+    /// instead. The ring is empty after open. In memory only; the change log, its
+    /// framing and durability are untouched.
+    pub fn changes_since(
+        &self,
+        namespace: &str,
+        since: u64,
+    ) -> Result<Option<CommitsSince>, EhError> {
+        let inner = self.lock()?;
+        let ns = inner
+            .namespaces
+            .get(namespace)
+            .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
+        Ok(ns.recent.since(since, ns.head).map(|b| (ns.head, b)))
     }
 
     pub fn sealed_version(&self, namespace: &str) -> Result<u64, EhError> {
@@ -885,16 +991,13 @@ impl Store {
                 applied,
             });
         }
-        if let FrameBody::Commit(batch) = &frame {
-            absorb_frame(
-                &mut ns.graph,
-                &mut ns.keys,
-                &FrameBody::Commit(batch.clone()),
-                true,
-            )?;
-            ns.head = version;
-            ns.last_write_ms = ts_ms;
-            ns.graph_bytes = (ns.graph_bytes as i64).saturating_add(delta).max(0) as u64;
+        absorb_frame(&mut ns.graph, &mut ns.keys, &frame, true)?;
+        ns.head = version;
+        ns.last_write_ms = ts_ms;
+        ns.graph_bytes = (ns.graph_bytes as i64).saturating_add(delta).max(0) as u64;
+        if let FrameBody::Commit(batch) = frame {
+            // The exact stamped batch just applied: the one commit point (#36).
+            ns.recent.push(Arc::new(batch));
         }
         write_head_file(&self.cfg, namespace, ns)?;
         maybe_seal(&self.cfg, ns, namespace)?;
@@ -1311,6 +1414,7 @@ fn recover_namespace(cfg: &StoreConfig, namespace: &str) -> Result<Namespace, Eh
         last_write_ms,
         replay_ms,
         part_max_ts: HashMap::new(),
+        recent: RecentCommits::default(),
     };
     if recorded_version != Some(log_version) {
         tracing::warn!(
@@ -1580,6 +1684,7 @@ fn ensure_namespace<'a>(
             last_write_ms: 0,
             replay_ms: 0,
             part_max_ts: HashMap::new(),
+            recent: RecentCommits::default(),
         };
         write_head_file(cfg, namespace, &ns)?;
         inner.namespaces.insert(namespace.to_string(), ns);

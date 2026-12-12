@@ -452,9 +452,16 @@ impl Footprint {
 
     /// The first element changed after `since` (its `version_updated > since`)
     /// that this footprint depends on, described for an error message.
+    ///
+    /// `snapshot` is the view the transaction read (at `since`). A changed edge is
+    /// checked by its head image **and** its snapshot image: an edge moved away from
+    /// a node whose adjacency was read conflicts too, though its head image no
+    /// longer names that node. (A node relabelled out of a scanned label is caught
+    /// by its id: a scan records the ids it binds.)
     pub fn conflict<'a>(
         &self,
         since: u64,
+        snapshot: &SessionGraph,
         nodes: impl IntoIterator<Item = &'a Node>,
         edges: impl IntoIterator<Item = &'a Edge>,
     ) -> Option<String> {
@@ -470,11 +477,16 @@ impl Footprint {
                 ));
             }
         }
+        let adjacency = !self.out_of.is_empty() || !self.in_of.is_empty();
         for e in edges {
             if e.version_updated > since
                 && (self.edges.contains(&e.id)
                     || self.out_of.contains(&e.src)
-                    || self.in_of.contains(&e.dst))
+                    || self.in_of.contains(&e.dst)
+                    || (adjacency
+                        && snapshot.edge(&e.id).is_some_and(|old| {
+                            self.out_of.contains(&old.src) || self.in_of.contains(&old.dst)
+                        })))
             {
                 return Some(format!(
                     "relationship {} changed at version {} after this transaction's snapshot {}",
@@ -553,8 +565,7 @@ impl<'g> Work<'g> {
 
     fn scan(&self) -> impl Iterator<Item = &Node> + '_ {
         self.base
-            .nodes
-            .iter()
+            .nodes()
             .map(move |n| self.ov.nodes.get(&n.id).unwrap_or(n))
             .chain(
                 self.ov

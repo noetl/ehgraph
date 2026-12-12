@@ -382,3 +382,139 @@ fn literals_operators_and_with_where_scope() {
         vec![json!(["M", 1]), json!(["N", 2])]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Footprint::conflict: write skew whose changed element's head image does not
+// name anything the transaction read.
+
+fn fp(out_of: &[&str], in_of: &[&str]) -> ehgraph_cypher::Footprint {
+    ehgraph_cypher::Footprint {
+        out_of: out_of.iter().map(|s| s.to_string()).collect(),
+        in_of: in_of.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn at(mut n: Node, version: u64) -> Node {
+    n.version_updated = version;
+    n
+}
+
+/// A node that becomes active after a transaction's snapshot (created at a
+/// dangling edge endpoint, or reactivated) makes unchanged edges traversable: a
+/// footprint that read the other endpoint's adjacency conflicts; one that did not,
+/// does not.
+#[test]
+fn a_node_activated_at_a_read_adjacency_is_a_conflict() {
+    let ab = edge("a", "R", "b");
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        vec![node("a", "N", &[]), node("z", "N", &[])],
+        vec![ab.clone()],
+    ))
+    .unwrap();
+    assert!(snapshot.out_edges("a").is_empty(), "b does not exist yet");
+    let mut b = at(node("b", "N", &[]), 2);
+    b.version_created = 2;
+    let head = MaterializedGraph::from_elements(
+        2,
+        vec![node("a", "N", &[]), b, node("z", "N", &[])],
+        vec![ab],
+    );
+    let why = fp(&["a"], &[])
+        .conflict(1, &snapshot, &head)
+        .expect("conflict");
+    assert!(
+        why.contains("edge:a:R:b") && why.contains("node b"),
+        "{why}"
+    );
+    assert!(fp(&[], &["b"]).conflict(1, &snapshot, &head).is_some());
+    assert_eq!(fp(&["z"], &["a"]).conflict(1, &snapshot, &head), None);
+    assert_eq!(fp(&[], &[]).conflict(1, &snapshot, &head), None);
+}
+
+/// Reactivation and deactivation of an existing endpoint, both directions.
+#[test]
+fn an_endpoint_changing_activity_is_a_conflict_for_the_far_adjacency() {
+    let edges = vec![edge("a", "R", "b"), edge("b", "R", "c")];
+    let mut inactive_b = node("b", "N", &[]);
+    inactive_b.active = false;
+    let nodes = |b: Node| {
+        vec![
+            node("a", "N", &[]),
+            b,
+            node("c", "N", &[]),
+            node("z", "N", &[]),
+        ]
+    };
+
+    // Reactivated b.
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        nodes(inactive_b.clone()),
+        edges.clone(),
+    ))
+    .unwrap();
+    let head =
+        MaterializedGraph::from_elements(2, nodes(at(node("b", "N", &[]), 2)), edges.clone());
+    assert!(fp(&["a"], &[]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["c"]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["b"], &[]).conflict(1, &snapshot, &head).is_some());
+    // a's incoming and c's outgoing adjacency are not reached by b's edges.
+    assert_eq!(
+        fp(&["c", "z"], &["a", "z"]).conflict(1, &snapshot, &head),
+        None
+    );
+
+    // Deactivated b.
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        nodes(node("b", "N", &[])),
+        edges.clone(),
+    ))
+    .unwrap();
+    let head = MaterializedGraph::from_elements(2, nodes(at(inactive_b, 2)), edges);
+    let why = fp(&["a"], &[])
+        .conflict(1, &snapshot, &head)
+        .expect("conflict");
+    assert!(why.contains("untraversable"), "{why}");
+    assert!(fp(&[], &["c"]).conflict(1, &snapshot, &head).is_some());
+    assert_eq!(
+        fp(&["c", "z"], &["a", "z"]).conflict(1, &snapshot, &head),
+        None
+    );
+}
+
+/// An explicit-id edge whose endpoints moved is checked at its old endpoints too,
+/// even when the footprint never recorded the edge id itself.
+#[test]
+fn an_edge_moved_away_from_a_read_adjacency_is_a_conflict() {
+    let nodes = || {
+        ["a", "b", "c", "z"]
+            .iter()
+            .map(|id| node(id, "N", &[]))
+            .collect::<Vec<_>>()
+    };
+    let mut e = edge("a", "R", "b");
+    e.id = "e1".into();
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        nodes(),
+        vec![e.clone()],
+    ))
+    .unwrap();
+    let mut moved = e;
+    moved.src = "c".into();
+    moved.dst = "z".into();
+    moved.version_updated = 2;
+    let head = MaterializedGraph::from_elements(2, nodes(), vec![moved]);
+    assert!(fp(&["a"], &[]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["b"]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["c"], &[]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["z"]).conflict(1, &snapshot, &head).is_some());
+    // Wrong direction at every endpoint: no conflict.
+    assert_eq!(
+        fp(&["b", "z"], &["a", "c"]).conflict(1, &snapshot, &head),
+        None
+    );
+}

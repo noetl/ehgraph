@@ -12,7 +12,10 @@
 //! 1. `expect` preconditions (per-element `version_updated`, or the graph version);
 //! 2. **read-set validation**: every element changed after the snapshot is checked
 //!    against the transaction's footprint (ids it read or wrote, labels it scanned,
-//!    adjacency it expanded). Any overlap is a serialization conflict;
+//!    adjacency it expanded). Any overlap is a serialization conflict. Edges are
+//!    checked at both their old (snapshot) and new endpoints, and a node whose
+//!    active flag changed conflicts with any read adjacency one of its edges
+//!    reaches (adjacency hides edges at inactive endpoints);
 //! 3. the net effect is appended as **one** change-log frame, so one graph version.
 //!
 //! Commits are serialized by the store lock and each one validates against every
@@ -192,10 +195,7 @@ impl Engine {
             if head.version == since {
                 return Ok(());
             }
-            match c
-                .footprint
-                .conflict(since, head.nodes.values(), head.edges.values())
-            {
+            match c.footprint.conflict(since, c.base, head) {
                 None => Ok(()),
                 Some(why) => {
                     let err = EhError::new(

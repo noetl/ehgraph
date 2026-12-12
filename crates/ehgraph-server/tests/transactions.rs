@@ -790,3 +790,312 @@ async fn neo4j_query_api_explicit_transactions() {
         "Neo.TransientError.Transaction.Outdated"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Write skew the read-set check must see though the changed element's head image
+// does not name anything the transaction read: an edge moved away from a read
+// node, and a node (de)activated at the far end of an unchanged edge.
+
+async fn upsert(app: &axum::Router, body: Value) {
+    let mut body = body;
+    body["namespace"] = json!("lab");
+    body["source"] = json!("fixture");
+    body["execution_id"] = json!("concurrent");
+    let (status, out) = tool(app, "graph.upsert", body).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+async fn deactivate(app: &axum::Router, ids: &[&str]) {
+    let (status, out) = tool(
+        app,
+        "graph.deactivate",
+        json!({"namespace": "lab", "ids": ids, "execution_id": "concurrent"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+async fn assert_conflict(app: &axum::Router, tx: &str, before: u64) {
+    let (status, out) = commit(app, tx).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["error"]["code"], "VERSION_CONFLICT", "{out}");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("serialization conflict"),
+        "{out}"
+    );
+    assert_eq!(head(app).await, before, "a losing commit writes nothing");
+}
+
+/// Count a node's outgoing (`out`) or incoming (`in`) relationships and store the
+/// count on it: reads only that node's adjacency.
+fn count_links(id: &str, dir: &str) -> String {
+    let pattern = match dir {
+        "out" => "(n)-[r]->()",
+        _ => "(n)<-[r]-()",
+    };
+    format!(
+        "MATCH (n:Account {{id: '{id}'}}) OPTIONAL MATCH {pattern} \
+         WITH n, count(r) AS c SET n.links = c RETURN c"
+    )
+}
+
+#[tokio::test]
+async fn an_edge_moved_away_from_a_read_node_is_a_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:a", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:a", "out")).await,
+        vec![json!([1])]
+    );
+    // Same explicit id, new src: the head image no longer names acct:a.
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:b", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+    assert_eq!(
+        rows(app, "MATCH (a {id: 'acct:a'}) RETURN a.links").await,
+        vec![json!([null])]
+    );
+
+    // Incoming side: tx reads gw:1's incoming adjacency, the edge's dst moves away.
+    let tx = begin(app).await;
+    run_ok(
+        app,
+        &tx,
+        "MATCH (g:Gateway {id: 'gw:1'}) OPTIONAL MATCH (g)<-[r]-() \
+         WITH g, count(r) AS c SET g.links = c",
+    )
+    .await;
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:b", "dst": "acct:a", "type": "LINK"}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+}
+
+#[tokio::test]
+async fn an_edge_moved_onto_a_read_node_is_a_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:a", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:b", "out")).await,
+        vec![json!([0])]
+    );
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:b", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+}
+
+#[tokio::test]
+async fn a_reactivated_endpoint_is_a_conflict_in_both_directions() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [
+            {"src": "acct:a", "dst": "gw:1", "type": "VIA"},
+            {"src": "gw:1", "dst": "acct:b", "type": "SERVES"}
+        ]}),
+    )
+    .await;
+    deactivate(app, &["gw:1"]).await;
+
+    // Outgoing: acct:a -> gw:1 is hidden while gw:1 is inactive.
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:a", "out")).await,
+        vec![json!([0])]
+    );
+    // Reactivate gw:1; neither edge changes.
+    upsert(
+        app,
+        json!({"nodes": [{"id": "gw:1", "type": "Gateway", "props": {"name": "gw"}}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+    assert_eq!(
+        rows(app, "MATCH (a {id: 'acct:a'})-[r]->() RETURN count(r)").await,
+        vec![json!([1])]
+    );
+
+    // Incoming: gw:1 -> acct:b, hidden again, read from acct:b's side.
+    deactivate(app, &["gw:1"]).await;
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:b", "in")).await,
+        vec![json!([0])]
+    );
+    upsert(
+        app,
+        json!({"nodes": [{"id": "gw:1", "type": "Gateway", "props": {"name": "gw"}}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+}
+
+#[tokio::test]
+async fn a_deactivated_endpoint_of_a_traversed_edge_is_a_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [{"src": "acct:a", "dst": "gw:1", "type": "VIA"}]}),
+    )
+    .await;
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:a", "out")).await,
+        vec![json!([1])]
+    );
+    // The edge itself stays active; deactivating gw:1 hides it.
+    deactivate(app, &["gw:1"]).await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+}
+
+#[tokio::test]
+async fn activity_changes_and_edge_moves_elsewhere_do_not_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({
+            "nodes": [
+                {"id": "ap:1", "type": "AccessPoint"},
+                {"id": "ap:2", "type": "AccessPoint"},
+                {"id": "ap:9", "type": "AccessPoint"}
+            ],
+            "edges": [
+                {"src": "acct:a", "dst": "gw:1", "type": "VIA"},
+                {"id": "up:1", "src": "ap:1", "dst": "gw:1", "type": "UPLINK"},
+                {"src": "ap:9", "dst": "ap:2", "type": "PEER"}
+            ]
+        }),
+    )
+    .await;
+    deactivate(app, &["ap:9"]).await;
+
+    let tx = begin(app).await;
+    assert_eq!(
+        run_ok(app, &tx, &count_links("acct:a", "out")).await,
+        vec![json!([1])]
+    );
+    // Reactivating a node none of whose edges reach a read adjacency.
+    upsert(
+        app,
+        json!({"nodes": [{"id": "ap:9", "type": "AccessPoint", "props": {"back": true}}]}),
+    )
+    .await;
+    // Moving an edge between nodes the transaction never read.
+    upsert(
+        app,
+        json!({"edges": [{"id": "up:1", "src": "ap:2", "dst": "gw:1", "type": "UPLINK"}]}),
+    )
+    .await;
+    // Deactivating an unrelated node.
+    deactivate(app, &["ap:1"]).await;
+    // Unrelated property writes.
+    upsert(
+        app,
+        json!({"nodes": [{"id": "acct:b", "type": "Account", "props": {"balance": 7}}]}),
+    )
+    .await;
+    let before = head(app).await;
+    let (status, out) = commit(app, &tx).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["graph_version"], before + 1);
+    assert_eq!(
+        rows(app, "MATCH (a {id: 'acct:a'}) RETURN a.links").await,
+        vec![json!([1])]
+    );
+}
+
+#[tokio::test]
+async fn rollback_after_edge_moves_leaves_the_graph_unchanged() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:a", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+    let v0 = head(app).await;
+    let tx = begin(app).await;
+    run_ok(app, &tx, &count_links("acct:a", "out")).await;
+    run_ok(app, &tx, "MATCH (g:Gateway {id: 'gw:1'}) DETACH DELETE g").await;
+    // A concurrent move that would make this transaction lose at COMMIT.
+    upsert(
+        app,
+        json!({"edges": [{"id": "link:1", "src": "acct:b", "dst": "gw:1", "type": "LINK"}]}),
+    )
+    .await;
+    let v1 = head(app).await;
+    let (status, out) = tool(app, "graph.tx.rollback", json!({"tx_id": tx})).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(head(app).await, v1);
+    assert_eq!(v1, v0 + 1);
+    assert_eq!(
+        rows(app, "MATCH (s)-[r]->(d) RETURN r.id, s.id, d.id, s.links").await,
+        vec![json!(["link:1", "acct:b", "gw:1", null])]
+    );
+    assert_eq!(
+        rows(app, "MATCH (g:Gateway) RETURN g.id").await,
+        vec![json!(["gw:1"])]
+    );
+}
+
+#[tokio::test]
+async fn a_node_relabelled_out_of_a_scanned_label_is_a_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    seed(app).await;
+    let tx = begin(app).await;
+    run_ok(
+        app,
+        &tx,
+        "MATCH (a:Account) WITH count(a) AS n CREATE (:Summary {id: 's', accounts: n})",
+    )
+    .await;
+    upsert(
+        app,
+        json!({"nodes": [{"id": "acct:b", "type": "Customer", "props": {"balance": 50}}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+    assert!(rows(app, "MATCH (s:Summary) RETURN s").await.is_empty());
+}

@@ -1,25 +1,109 @@
-//! One resident graph: Arrow record batches plus CSR adjacency.
+//! One resident graph: Arrow record batches plus CSR adjacency, optionally with a
+//! copy-on-write delta of later commits (head views, noetl/ehgraph#36).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use ehgraph_core::{ActiveFilter, Edge, EhError, Node, PropPredicate};
+use ehgraph_core::{ActiveFilter, ChangeBatch, Edge, EhError, Node, PropPredicate, StoredOp};
 use ehgraph_store::{batch_memory_size, edges_to_batch, nodes_to_batch, MaterializedGraph};
 use serde::Serialize;
 
+/// An immutable query view of one graph version.
+///
+/// Two levels (noetl/ehgraph#36): a flat **base** (sorted elements, Arrow batches,
+/// id maps, CSR adjacency) built once by [`SessionGraph::from_materialized`], plus
+/// a small copy-on-write **delta** of the committed changes after the base, applied
+/// by [`SessionGraph::advance`]. A view is never mutated once built, so a reader or
+/// a transaction holding an `Arc` keeps exactly its version. Every read through the
+/// delta returns what a fresh rebuild at the same version returns, in the same
+/// order. Session graphs always have an empty delta.
 #[derive(Debug, Clone)]
 pub struct SessionGraph {
     pub version: u64,
-    pub nodes: Vec<Node>,
-    pub edges: Vec<Edge>,
-    pub node_batch: arrow_array::RecordBatch,
-    pub edge_batch: arrow_array::RecordBatch,
+    /// Estimated resident bytes: base plus delta.
+    pub resident_bytes: u64,
+    base_version: u64,
+    base: Arc<Base>,
+    delta: Arc<Delta>,
+}
+
+#[derive(Debug)]
+struct Base {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    node_batch: arrow_array::RecordBatch,
+    edge_batch: arrow_array::RecordBatch,
     node_index: HashMap<String, u32>,
     edge_index: HashMap<String, u32>,
     out_offsets: Vec<u32>,
     out_edges: Vec<u32>,
     in_offsets: Vec<u32>,
     in_edges: Vec<u32>,
-    pub resident_bytes: u64,
+    /// Edge endpoints that are not nodes of the base. Creating such a node later
+    /// would make base edges traversable, which the delta does not track.
+    dangling: HashSet<String>,
+    bytes: u64,
+}
+
+/// Committed changes after the base: latest images of changed elements and the
+/// adjacency of changed edges, keyed by their current endpoints.
+#[derive(Debug, Clone, Default)]
+struct Delta {
+    nodes: HashMap<String, Node>,
+    edges: HashMap<String, Edge>,
+    /// Ids of `nodes` / `edges` that the base does not have.
+    new_nodes: BTreeSet<String>,
+    new_edges: BTreeSet<String>,
+    /// Every id of `edges`, by its current `src` / `dst`.
+    out: HashMap<String, BTreeSet<String>>,
+    inn: HashMap<String, BTreeSet<String>>,
+    bytes: u64,
+}
+
+impl Delta {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len() + self.edges.len()
+    }
+}
+
+impl Base {
+    fn node(&self, id: &str) -> Option<&Node> {
+        self.node_index
+            .get(id)
+            .map(|ord| &self.nodes[*ord as usize])
+    }
+
+    fn edge(&self, id: &str) -> Option<&Edge> {
+        self.edge_index
+            .get(id)
+            .map(|ord| &self.edges[*ord as usize])
+    }
+
+    fn csr_ords(&self, out: bool, node: u32) -> &[u32] {
+        let (offsets, edges) = if out {
+            (&self.out_offsets, &self.out_edges)
+        } else {
+            (&self.in_offsets, &self.in_edges)
+        };
+        let start = offsets[node as usize] as usize;
+        let end = offsets[node as usize + 1] as usize;
+        &edges[start..end]
+    }
+
+    fn csr_edges(&self, out: bool, id: &str) -> Vec<&Edge> {
+        match self.node_index.get(id) {
+            Some(&ord) => self
+                .csr_ords(out, ord)
+                .iter()
+                .map(|e| &self.edges[*e as usize])
+                .collect(),
+            None => Vec::new(),
+        }
+    }
 }
 
 impl SessionGraph {
@@ -36,9 +120,15 @@ impl SessionGraph {
         for (ordinal, edge) in edges.iter().enumerate() {
             edge_index.insert(edge.id.clone(), ordinal as u32);
         }
+        let mut dangling = HashSet::new();
         let mut out_lists = vec![Vec::new(); nodes.len()];
         let mut in_lists = vec![Vec::new(); nodes.len()];
         for (ordinal, edge) in edges.iter().enumerate() {
+            for end in [&edge.src, &edge.dst] {
+                if !node_index.contains_key(end) {
+                    dangling.insert(end.clone());
+                }
+            }
             if !edge.active {
                 continue;
             }
@@ -64,54 +154,198 @@ impl SessionGraph {
         let resident_bytes = arrow_bytes + id_bytes + csr_bytes + 64;
         Ok(Self {
             version: graph.version,
-            nodes,
-            edges,
-            node_batch,
-            edge_batch,
-            node_index,
-            edge_index,
-            out_offsets,
-            out_edges,
-            in_offsets,
-            in_edges,
             resident_bytes,
+            base_version: graph.version,
+            base: Arc::new(Base {
+                nodes,
+                edges,
+                node_batch,
+                edge_batch,
+                node_index,
+                edge_index,
+                out_offsets,
+                out_edges,
+                in_offsets,
+                in_edges,
+                dangling,
+                bytes: resident_bytes,
+            }),
+            delta: Arc::new(Delta::default()),
+        })
+    }
+
+    /// The version of the flat base under the delta (`== version` when the delta
+    /// is empty).
+    pub fn base_version(&self) -> u64 {
+        self.base_version
+    }
+
+    /// Elements (nodes plus edges) changed after the base.
+    pub fn delta_len(&self) -> usize {
+        self.delta.len()
+    }
+
+    /// Nodes plus edges of the base.
+    pub fn base_len(&self) -> usize {
+        self.base.nodes.len() + self.base.edges.len()
+    }
+
+    /// Largest delta worth carrying over a base of this size, in elements:
+    /// `clamp(sqrt(2 * (nodes + edges)), 256, 8192)`. Copying the delta costs
+    /// O(delta) per commit and a rebuild O(base) per `limit` commits; this balances
+    /// the two.
+    pub fn delta_limit(&self) -> usize {
+        ((2.0 * self.base_len() as f64).sqrt() as usize).clamp(256, 8192)
+    }
+
+    /// Arrow batches of the base. They do not include the delta.
+    pub fn node_batch(&self) -> &arrow_array::RecordBatch {
+        &self.base.node_batch
+    }
+
+    /// See [`Self::node_batch`].
+    pub fn edge_batch(&self) -> &arrow_array::RecordBatch {
+        &self.base.edge_batch
+    }
+
+    /// Every node, in id order (as a rebuild lists them).
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> + '_ {
+        Merged::new(
+            &self.base.nodes,
+            &self.delta.new_nodes,
+            &self.delta.nodes,
+            self.delta.is_empty(),
+        )
+    }
+
+    /// Every edge, in id order.
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> + '_ {
+        Merged::new(
+            &self.base.edges,
+            &self.delta.new_edges,
+            &self.delta.edges,
+            self.delta.is_empty(),
+        )
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.base.nodes.len() + self.delta.new_nodes.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.base.edges.len() + self.delta.new_edges.len()
+    }
+
+    /// The view at the last version of `batches`, which must be the contiguous
+    /// committed batches right after `self.version`. `self` is not changed.
+    ///
+    /// `None` means "rebuild instead": a version gap, a change the delta does not
+    /// patch (a node reactivated, or created at a dangling base edge endpoint, an
+    /// element missing or of the other kind), or a delta over `limit` elements.
+    pub fn advance(&self, batches: &[Arc<ChangeBatch>], limit: usize) -> Option<SessionGraph> {
+        if batches.is_empty() {
+            return Some(self.clone());
+        }
+        let mut delta = (*self.delta).clone();
+        let mut version = self.version;
+        for batch in batches {
+            if batch.graph_version != version + 1 {
+                return None;
+            }
+            for op in &batch.ops {
+                apply_op(&self.base, &mut delta, op, batch.graph_version)?;
+            }
+            version = batch.graph_version;
+            if delta.len() > limit {
+                return None;
+            }
+        }
+        Some(SessionGraph {
+            version,
+            resident_bytes: self.base.bytes + delta.bytes,
+            base_version: self.base_version,
+            base: self.base.clone(),
+            delta: Arc::new(delta),
         })
     }
 
     pub fn node(&self, id: &str) -> Option<&Node> {
-        self.node_index
-            .get(id)
-            .map(|ord| &self.nodes[*ord as usize])
+        if !self.delta.is_empty() {
+            if let Some(node) = self.delta.nodes.get(id) {
+                return Some(node);
+            }
+        }
+        self.base.node(id)
     }
 
     pub fn edge(&self, id: &str) -> Option<&Edge> {
-        self.edge_index
-            .get(id)
-            .map(|ord| &self.edges[*ord as usize])
+        if !self.delta.is_empty() {
+            if let Some(edge) = self.delta.edges.get(id) {
+                return Some(edge);
+            }
+        }
+        self.base.edge(id)
     }
 
-    /// Active outgoing edges of an active node (empty for an unknown id).
+    /// Active outgoing edges of an active node (empty for an unknown id), in id
+    /// order; only edges whose other endpoint is an active node.
     pub fn out_edges(&self, id: &str) -> Vec<&Edge> {
-        match self.node_index.get(id) {
-            Some(&ord) => self.csr_edges(&self.out_offsets, &self.out_edges, ord),
-            None => Vec::new(),
-        }
+        self.adjacent(id, true)
     }
 
     /// Active incoming edges of an active node (empty for an unknown id).
     pub fn in_edges(&self, id: &str) -> Vec<&Edge> {
-        match self.node_index.get(id) {
-            Some(&ord) => self.csr_edges(&self.in_offsets, &self.in_edges, ord),
-            None => Vec::new(),
+        self.adjacent(id, false)
+    }
+
+    fn adjacent(&self, id: &str, out: bool) -> Vec<&Edge> {
+        if self.delta.is_empty() {
+            return self.base.csr_edges(out, id);
         }
+        if !self.node(id).is_some_and(|n| n.active) {
+            return Vec::new();
+        }
+        let active = |node: &str| self.node(node).is_some_and(|n| n.active);
+        // Base CSR edges the delta did not touch: still active; their endpoints were
+        // active at the base and may have been deactivated since.
+        let base: Vec<&Edge> = self
+            .base
+            .csr_edges(out, id)
+            .into_iter()
+            .filter(|e| !self.delta.edges.contains_key(&e.id))
+            .filter(|e| active(if out { &e.dst } else { &e.src }))
+            .collect();
+        let index = if out {
+            &self.delta.out
+        } else {
+            &self.delta.inn
+        };
+        let extra: Vec<&Edge> = index
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|eid| self.delta.edges.get(eid))
+            .filter(|e| e.active && active(&e.src) && active(&e.dst))
+            .collect();
+        if extra.is_empty() {
+            return base;
+        }
+        let mut merged = Vec::with_capacity(base.len() + extra.len());
+        let (mut a, mut b) = (base.into_iter().peekable(), extra.into_iter().peekable());
+        loop {
+            let take_a = match (a.peek(), b.peek()) {
+                (Some(x), Some(y)) => x.id < y.id,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            merged.push(if take_a { a.next() } else { b.next() }.expect("peeked"));
+        }
+        merged
     }
 
     pub fn query(&self, query: &NodeQuery) -> Page<Node> {
-        let mut matched: Vec<&Node> = self
-            .nodes
-            .iter()
-            .filter(|node| query.matches(node))
-            .collect();
+        let mut matched: Vec<&Node> = self.nodes().filter(|node| query.matches(node)).collect();
         matched.sort_by(|a, b| a.id.cmp(&b.id));
         page_after(matched, query.cursor.as_deref(), query.limit, |node| {
             &node.id
@@ -120,13 +354,13 @@ impl SessionGraph {
     }
 
     pub fn neighbors(&self, query: &NeighborQuery) -> Result<Page<Edge>, EhError> {
-        let Some(ordinal) = self.node_index.get(&query.node_id) else {
+        let Some(node) = self.node(&query.node_id) else {
             return Err(EhError::not_found(format!(
                 "node {} not found",
                 query.node_id
             )));
         };
-        if !self.nodes[*ordinal as usize].active && query.active_only {
+        if !node.active && query.active_only {
             return Err(EhError::not_found(format!(
                 "node {} is inactive",
                 query.node_id
@@ -134,10 +368,10 @@ impl SessionGraph {
         }
         let mut edges = Vec::new();
         if matches!(query.direction, Direction::Out | Direction::Both) {
-            edges.extend(self.csr_edges(&self.out_offsets, &self.out_edges, *ordinal));
+            edges.extend(self.out_edges(&query.node_id));
         }
         if matches!(query.direction, Direction::In | Direction::Both) {
-            edges.extend(self.csr_edges(&self.in_offsets, &self.in_edges, *ordinal));
+            edges.extend(self.in_edges(&query.node_id));
         }
         if let Some(type_name) = &query.edge_type {
             edges.retain(|edge| &edge.type_name == type_name);
@@ -158,6 +392,145 @@ impl SessionGraph {
                 None => return Err(EhError::not_found(format!("seed {seed} not found"))),
             }
         }
+        if self.delta.is_empty() {
+            return Ok(self.base.subgraph(query));
+        }
+        // The same walk as `Base::subgraph`, keyed by id over the merged view.
+        let mut nodes = Vec::new();
+        let mut seen: HashMap<&str, u32> = HashMap::new();
+        let mut frontier: VecDeque<&str> = VecDeque::new();
+        for seed in &query.seeds {
+            let node = self.node(seed).expect("checked");
+            if seen.insert(node.id.as_str(), 0).is_none() {
+                nodes.push(node.clone());
+                frontier.push_back(node.id.as_str());
+            }
+        }
+        let mut edges = Vec::new();
+        let mut truncated = false;
+        while let Some(id) = frontier.pop_front() {
+            let depth = seen[id];
+            if depth >= query.k {
+                continue;
+            }
+            for edge in self.out_edges(id) {
+                if let Some(types) = &query.edge_types {
+                    if !types.iter().any(|t| t == &edge.type_name) {
+                        continue;
+                    }
+                }
+                let Some(dst) = self.node(&edge.dst) else {
+                    continue;
+                };
+                if !dst.active {
+                    continue;
+                }
+                if !seen.contains_key(dst.id.as_str()) && nodes.len() >= query.max_nodes {
+                    truncated = true;
+                    continue;
+                }
+                edges.push(edge.clone());
+                if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(dst.id.as_str())
+                {
+                    slot.insert(depth + 1);
+                    nodes.push(dst.clone());
+                    frontier.push_back(dst.id.as_str());
+                }
+            }
+        }
+        Ok(Subgraph {
+            nodes,
+            edges,
+            truncated,
+        })
+    }
+
+    pub fn path(&self, query: &PathQuery) -> Result<PathResult, EhError> {
+        let src = self
+            .node(&query.src)
+            .ok_or_else(|| EhError::not_found(format!("node {} not found", query.src)))?;
+        let dst = self
+            .node(&query.dst)
+            .ok_or_else(|| EhError::not_found(format!("node {} not found", query.dst)))?;
+        if !src.active || !dst.active {
+            return Err(EhError::not_found(
+                "path endpoints must be active nodes".to_string(),
+            ));
+        }
+        if src.id == dst.id {
+            return Ok(PathResult {
+                found: true,
+                nodes: vec![query.src.clone()],
+                edges: vec![],
+            });
+        }
+        if self.delta.is_empty() {
+            return Ok(self.base.path(query));
+        }
+        let (src, dst) = (src.id.as_str(), dst.id.as_str());
+        let mut prev: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut queue = VecDeque::from([src]);
+        let mut seen: HashMap<&str, u32> = HashMap::from([(src, 0u32)]);
+        let mut found = false;
+        while let Some(id) = queue.pop_front() {
+            let depth = seen[id];
+            if depth >= query.max_hops {
+                continue;
+            }
+            for edge in self.out_edges(id) {
+                if let Some(types) = &query.edge_types {
+                    if !types.iter().any(|t| t == &edge.type_name) {
+                        continue;
+                    }
+                }
+                let Some(next) = self.node(&edge.dst) else {
+                    continue;
+                };
+                let next_id = next.id.as_str();
+                if seen.contains_key(next_id) || !next.active {
+                    continue;
+                }
+                prev.insert(next_id, (id, edge.id.as_str()));
+                seen.insert(next_id, depth + 1);
+                if next_id == dst {
+                    found = true;
+                    break;
+                }
+                queue.push_back(next_id);
+            }
+            if found {
+                break;
+            }
+        }
+        if !found {
+            return Ok(PathResult {
+                found: false,
+                nodes: vec![],
+                edges: vec![],
+            });
+        }
+        let mut node_ids = vec![dst.to_string()];
+        let mut edge_ids = Vec::new();
+        let mut cursor = dst;
+        while cursor != src {
+            let (prev_node, edge) = prev[cursor];
+            edge_ids.push(edge.to_string());
+            node_ids.push(prev_node.to_string());
+            cursor = prev_node;
+        }
+        node_ids.reverse();
+        edge_ids.reverse();
+        Ok(PathResult {
+            found: true,
+            nodes: node_ids,
+            edges: edge_ids,
+        })
+    }
+}
+
+impl Base {
+    /// Breadth-first walk over ordinals (seeds already checked).
+    fn subgraph(&self, query: &SubgraphQuery) -> Subgraph {
         let mut nodes = Vec::new();
         let mut seen = HashMap::new();
         let mut frontier: VecDeque<u32> = VecDeque::new();
@@ -175,7 +548,7 @@ impl SessionGraph {
             if depth >= query.k {
                 continue;
             }
-            for edge_ord in self.csr_ords(&self.out_offsets, &self.out_edges, ord) {
+            for &edge_ord in self.csr_ords(true, ord) {
                 let edge = &self.edges[edge_ord as usize];
                 if let Some(types) = &query.edge_types {
                     if !types.iter().any(|t| t == &edge.type_name) {
@@ -202,36 +575,17 @@ impl SessionGraph {
                 }
             }
         }
-        Ok(Subgraph {
+        Subgraph {
             nodes,
             edges,
             truncated,
-        })
+        }
     }
 
-    pub fn path(&self, query: &PathQuery) -> Result<PathResult, EhError> {
-        let src = self
-            .node_index
-            .get(&query.src)
-            .copied()
-            .ok_or_else(|| EhError::not_found(format!("node {} not found", query.src)))?;
-        let dst = self
-            .node_index
-            .get(&query.dst)
-            .copied()
-            .ok_or_else(|| EhError::not_found(format!("node {} not found", query.dst)))?;
-        if !self.nodes[src as usize].active || !self.nodes[dst as usize].active {
-            return Err(EhError::not_found(
-                "path endpoints must be active nodes".to_string(),
-            ));
-        }
-        if src == dst {
-            return Ok(PathResult {
-                found: true,
-                nodes: vec![query.src.clone()],
-                edges: vec![],
-            });
-        }
+    /// Breadth-first shortest path over ordinals (endpoints checked, distinct).
+    fn path(&self, query: &PathQuery) -> PathResult {
+        let src = self.node_index[&query.src];
+        let dst = self.node_index[&query.dst];
         let mut prev: HashMap<u32, (u32, u32)> = HashMap::new();
         let mut queue = VecDeque::from([src]);
         let mut seen = HashMap::from([(src, 0u32)]);
@@ -241,7 +595,7 @@ impl SessionGraph {
             if depth >= query.max_hops {
                 continue;
             }
-            for edge_ord in self.csr_ords(&self.out_offsets, &self.out_edges, ord) {
+            for &edge_ord in self.csr_ords(true, ord) {
                 let edge = &self.edges[edge_ord as usize];
                 if let Some(types) = &query.edge_types {
                     if !types.iter().any(|t| t == &edge.type_name) {
@@ -267,11 +621,11 @@ impl SessionGraph {
             }
         }
         if !found {
-            return Ok(PathResult {
+            return PathResult {
                 found: false,
                 nodes: vec![],
                 edges: vec![],
-            });
+            };
         }
         let mut node_ords = vec![dst];
         let mut edge_ords = Vec::new();
@@ -284,7 +638,7 @@ impl SessionGraph {
         }
         node_ords.reverse();
         edge_ords.reverse();
-        Ok(PathResult {
+        PathResult {
             found: true,
             nodes: node_ords
                 .into_iter()
@@ -294,20 +648,170 @@ impl SessionGraph {
                 .into_iter()
                 .map(|ord| self.edges[ord as usize].id.clone())
                 .collect(),
-        })
+        }
     }
+}
 
-    fn csr_ords(&self, offsets: &[u32], edges: &[u32], node: u32) -> Vec<u32> {
-        let start = offsets[node as usize] as usize;
-        let end = offsets[node as usize + 1] as usize;
-        edges[start..end].to_vec()
+/// Apply one committed op to `delta`, exactly as `MaterializedGraph::apply_op`
+/// changes the store's graph. `None` when the delta cannot represent the result.
+fn apply_op(base: &Base, delta: &mut Delta, op: &StoredOp, version: u64) -> Option<()> {
+    match op {
+        StoredOp::UpsertNode { node } => {
+            if delta.edges.contains_key(&node.id) || base.edge(&node.id).is_some() {
+                return None;
+            }
+            match delta.nodes.get(&node.id).or_else(|| base.node(&node.id)) {
+                // Reactivation would make unchanged base edges traversable again.
+                Some(prior) if !prior.active && node.active => return None,
+                Some(_) => {}
+                None if base.dangling.contains(&node.id) => return None,
+                None => {}
+            }
+            put_node(base, delta, node.clone());
+        }
+        StoredOp::UpsertEdge { edge } => {
+            if delta.nodes.contains_key(&edge.id) || base.node(&edge.id).is_some() {
+                return None;
+            }
+            put_edge(base, delta, edge.clone());
+        }
+        StoredOp::DeactivateNode { id, ts_ms } => {
+            let prior = delta.nodes.get(id).or_else(|| base.node(id))?;
+            if prior.active {
+                let mut node = prior.clone();
+                node.active = false;
+                node.last_seen = *ts_ms;
+                node.version_updated = version;
+                put_node(base, delta, node);
+            }
+        }
+        StoredOp::DeactivateEdge { id, ts_ms } => {
+            let prior = delta.edges.get(id).or_else(|| base.edge(id))?;
+            if prior.active {
+                let mut edge = prior.clone();
+                edge.active = false;
+                edge.last_seen = *ts_ms;
+                edge.version_updated = version;
+                put_edge(base, delta, edge);
+            }
+        }
     }
+    Some(())
+}
 
-    fn csr_edges(&self, offsets: &[u32], edges: &[u32], node: u32) -> Vec<&Edge> {
-        self.csr_ords(offsets, edges, node)
-            .into_iter()
-            .map(|ord| &self.edges[ord as usize])
-            .collect()
+fn node_cost(node: &Node) -> u64 {
+    node.approx_bytes() + node.id.len() as u64 + 32
+}
+
+fn edge_cost(edge: &Edge) -> u64 {
+    edge.approx_bytes() + 3 * edge.id.len() as u64 + 96
+}
+
+fn put_node(base: &Base, delta: &mut Delta, node: Node) {
+    if base.node(&node.id).is_none() {
+        delta.new_nodes.insert(node.id.clone());
+    }
+    delta.bytes += node_cost(&node);
+    if let Some(old) = delta.nodes.insert(node.id.clone(), node) {
+        delta.bytes = delta.bytes.saturating_sub(node_cost(&old));
+    }
+}
+
+fn put_edge(base: &Base, delta: &mut Delta, edge: Edge) {
+    if base.edge(&edge.id).is_none() {
+        delta.new_edges.insert(edge.id.clone());
+    }
+    if let Some(old) = delta.edges.get(&edge.id) {
+        let (src, dst) = (old.src.clone(), old.dst.clone());
+        unindex(&mut delta.out, &src, &edge.id);
+        unindex(&mut delta.inn, &dst, &edge.id);
+    }
+    delta
+        .out
+        .entry(edge.src.clone())
+        .or_default()
+        .insert(edge.id.clone());
+    delta
+        .inn
+        .entry(edge.dst.clone())
+        .or_default()
+        .insert(edge.id.clone());
+    delta.bytes += edge_cost(&edge);
+    if let Some(old) = delta.edges.insert(edge.id.clone(), edge) {
+        delta.bytes = delta.bytes.saturating_sub(edge_cost(&old));
+    }
+}
+
+fn unindex(index: &mut HashMap<String, BTreeSet<String>>, key: &str, id: &str) {
+    if let Some(set) = index.get_mut(key) {
+        set.remove(id);
+        if set.is_empty() {
+            index.remove(key);
+        }
+    }
+}
+
+trait HasId {
+    fn id(&self) -> &str;
+}
+
+impl HasId for Node {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasId for Edge {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Base elements (id order) through their delta images, merged with the delta's
+/// new ids (id order): the order a rebuild yields.
+struct Merged<'a, T> {
+    base: std::iter::Peekable<std::slice::Iter<'a, T>>,
+    new: std::iter::Peekable<std::collections::btree_set::Iter<'a, String>>,
+    images: &'a HashMap<String, T>,
+    plain: bool,
+}
+
+impl<'a, T> Merged<'a, T> {
+    fn new(
+        base: &'a [T],
+        new: &'a BTreeSet<String>,
+        images: &'a HashMap<String, T>,
+        plain: bool,
+    ) -> Self {
+        Self {
+            base: base.iter().peekable(),
+            new: new.iter().peekable(),
+            images,
+            plain,
+        }
+    }
+}
+
+impl<'a, T: HasId> Iterator for Merged<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        if self.plain {
+            return self.base.next();
+        }
+        let take_base = match (self.base.peek(), self.new.peek()) {
+            (Some(b), Some(n)) => b.id() < n.as_str(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        if take_base {
+            let item = self.base.next()?;
+            Some(self.images.get(item.id()).unwrap_or(item))
+        } else {
+            let id = self.new.next()?;
+            self.images.get(id)
+        }
     }
 }
 

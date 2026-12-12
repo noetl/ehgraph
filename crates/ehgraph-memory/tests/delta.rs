@@ -1,0 +1,541 @@
+//! Head views advanced by committed batches (noetl/ehgraph#36): every read of an
+//! advanced view must equal the same read of a fresh rebuild at that version,
+//! including order, and an advance must never change the view it started from.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use ehgraph_core::{ActiveFilter, Edge, EdgeInput, Node, NodeInput, PropPredicate, PropValue};
+use ehgraph_core::{ChangeBatch, StoredOp, WriteRequest};
+use ehgraph_memory::{Direction, NeighborQuery, NodeQuery, PathQuery, SessionGraph, SubgraphQuery};
+use ehgraph_store::{DeactivateRequest, MaterializedGraph, Store, StoreConfig, TxRequest};
+
+const NS: &str = "lab";
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn chance(&mut self, pct: u64) -> bool {
+        self.next() % 100 < pct
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        if items.is_empty() {
+            None
+        } else {
+            Some(&items[self.below(items.len())])
+        }
+    }
+}
+
+fn open(dir: &tempfile::TempDir) -> Store {
+    Store::open(StoreConfig::for_tests(dir.path().join("data"))).unwrap()
+}
+
+fn rebuild(store: &Store) -> SessionGraph {
+    SessionGraph::from_materialized(&store.graph_at(NS, None).unwrap()).unwrap()
+}
+
+fn node_input(rng: &mut Rng, id: &str) -> NodeInput {
+    let mut props = BTreeMap::new();
+    if rng.chance(70) {
+        props.insert("v".to_string(), PropValue::Int(rng.below(4) as i64));
+    }
+    if rng.chance(30) {
+        props.insert("w".to_string(), PropValue::Bool(rng.chance(50)));
+    }
+    NodeInput {
+        id: id.to_string(),
+        type_name: ["A", "B", "C"][rng.below(3)].to_string(),
+        props,
+        origin: None,
+        first_seen: None,
+        last_seen: None,
+    }
+}
+
+fn edge_input(rng: &mut Rng, id: Option<String>, src: &str, dst: &str) -> EdgeInput {
+    let mut props = BTreeMap::new();
+    if rng.chance(50) {
+        props.insert("w".to_string(), PropValue::Int(rng.below(3) as i64));
+    }
+    EdgeInput {
+        id,
+        src: src.to_string(),
+        dst: dst.to_string(),
+        type_name: ["R", "S"][rng.below(2)].to_string(),
+        props,
+        origin: None,
+        first_seen: None,
+        last_seen: None,
+    }
+}
+
+fn write(nodes: Vec<NodeInput>, edges: Vec<EdgeInput>, ts: i64) -> WriteRequest {
+    WriteRequest {
+        namespace: NS.into(),
+        nodes,
+        edges,
+        idempotency_key: None,
+        source: "fuzz".into(),
+        execution_id: format!("x{ts}"),
+        ts_ms: ts,
+    }
+}
+
+fn tx(nodes: Vec<NodeInput>, edges: Vec<EdgeInput>, deactivate: Vec<String>, ts: i64) -> TxRequest {
+    TxRequest {
+        namespace: NS.into(),
+        nodes,
+        edges,
+        deactivate,
+        expect: Default::default(),
+        idempotency_key: None,
+        source: "fuzz".into(),
+        execution_id: format!("x{ts}"),
+        ts_ms: ts,
+    }
+}
+
+fn active_nodes(g: &MaterializedGraph) -> Vec<String> {
+    g.nodes
+        .values()
+        .filter(|n| n.active)
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+/// One random commit (some attempts are rejected by the store, e.g. an edge to an
+/// inactive node; those write nothing and are simply skipped).
+fn random_commit(store: &Store, rng: &mut Rng, ts: i64, allow_reactivation: bool) {
+    let head = store.graph_at(NS, None).unwrap();
+    let active = active_nodes(&head);
+    let pool: Vec<String> = (0..24).map(|i| format!("n{i:02}")).collect();
+    let node_id = |rng: &mut Rng| -> String {
+        loop {
+            let id = rng.pick(&pool).unwrap().clone();
+            let inactive = head.nodes.get(&id).is_some_and(|n| !n.active);
+            if !inactive || allow_reactivation || rng.chance(5) {
+                return id;
+            }
+        }
+    };
+    let _ = match rng.below(10) {
+        // Create or replace nodes (props set, replaced, removed; label changes).
+        0 | 1 => {
+            let n = 1 + rng.below(3);
+            let nodes = (0..n).map(|_| node_id(rng)).collect::<Vec<_>>();
+            let mut seen = std::collections::BTreeSet::new();
+            let nodes = nodes
+                .into_iter()
+                .filter(|id| seen.insert(id.clone()))
+                .map(|id| node_input(rng, &id))
+                .collect();
+            store.upsert(write(nodes, vec![], ts)).map(|_| ())
+        }
+        // Explicit-id edge: create, change, reactivate, or move its endpoints.
+        2..=4 => {
+            let (Some(src), Some(dst)) = (rng.pick(&active).cloned(), rng.pick(&active).cloned())
+            else {
+                return;
+            };
+            let id = format!("e{:02}", rng.below(20));
+            let e = edge_input(rng, Some(id), &src, &dst);
+            store.upsert(write(vec![], vec![e], ts)).map(|_| ())
+        }
+        // Default-id edge.
+        5 => {
+            let (Some(src), Some(dst)) = (rng.pick(&active).cloned(), rng.pick(&active).cloned())
+            else {
+                return;
+            };
+            let e = edge_input(rng, None, &src, &dst);
+            store.upsert(write(vec![], vec![e], ts)).map(|_| ())
+        }
+        // Deactivate one element.
+        6 => {
+            let ids: Vec<String> = head
+                .nodes
+                .values()
+                .map(|n| n.id.clone())
+                .chain(head.edges.values().map(|e| e.id.clone()))
+                .collect();
+            let Some(id) = rng.pick(&ids).cloned() else {
+                return;
+            };
+            store
+                .deactivate(DeactivateRequest {
+                    namespace: NS.into(),
+                    ids: vec![id],
+                    origin: None,
+                    source: None,
+                    not_seen_since_ms: None,
+                    idempotency_key: None,
+                    execution_id: format!("x{ts}"),
+                    ts_ms: ts,
+                })
+                .map(|_| ())
+        }
+        // DETACH DELETE: a node and its active incident edges, one version.
+        7 => {
+            let Some(id) = rng.pick(&active).cloned() else {
+                return;
+            };
+            let mut ids: Vec<String> = head
+                .edges
+                .values()
+                .filter(|e| e.active && (e.src == id || e.dst == id))
+                .map(|e| e.id.clone())
+                .collect();
+            ids.push(id);
+            store
+                .transact(tx(vec![], vec![], ids, ts), &|_| Ok(()))
+                .map(|_| ())
+        }
+        // A mixed batch: nodes, edges and a deactivation in one version.
+        _ => {
+            let a = node_id(rng);
+            let b = node_id(rng);
+            let mut nodes = vec![node_input(rng, &a)];
+            if a != b {
+                nodes.push(node_input(rng, &b));
+            }
+            let edge_id = format!("e{:02}", rng.below(20));
+            let edges = vec![edge_input(rng, Some(edge_id), &a, &b)];
+            let others: Vec<String> = head
+                .edges
+                .values()
+                .filter(|e| e.active && e.src != a && e.dst != a && e.src != b && e.dst != b)
+                .map(|e| e.id.clone())
+                .filter(|id| !id.starts_with('e') || id.len() > 3)
+                .collect();
+            let deactivate = rng.pick(&others).cloned().into_iter().collect();
+            store
+                .transact(tx(nodes, edges, deactivate, ts), &|_| Ok(()))
+                .map(|_| ())
+        }
+    };
+}
+
+fn cloned_nodes(g: &SessionGraph) -> Vec<Node> {
+    g.nodes().cloned().collect()
+}
+
+/// Every public read of `a` equals the same read of `b`.
+fn assert_same(a: &SessionGraph, b: &SessionGraph, ctx: &str) {
+    assert_eq!(a.version, b.version, "{ctx}: version");
+    assert_eq!(a.node_count(), b.node_count(), "{ctx}: node count");
+    assert_eq!(a.edge_count(), b.edge_count(), "{ctx}: edge count");
+    assert_eq!(cloned_nodes(a), cloned_nodes(b), "{ctx}: node scan");
+    let a_edges: Vec<Edge> = a.edges().cloned().collect();
+    let b_edges: Vec<Edge> = b.edges().cloned().collect();
+    assert_eq!(a_edges, b_edges, "{ctx}: edge scan");
+    let mut node_ids: Vec<String> = b.nodes().map(|n| n.id.clone()).collect();
+    node_ids.push("missing".into());
+    for e in &b_edges {
+        assert_eq!(a.edge(&e.id), Some(e), "{ctx}: edge {}", e.id);
+    }
+    assert_eq!(a.edge("missing"), None);
+    for id in &node_ids {
+        assert_eq!(a.node(id), b.node(id), "{ctx}: node {id}");
+        assert_eq!(a.out_edges(id), b.out_edges(id), "{ctx}: out_edges({id})");
+        assert_eq!(a.in_edges(id), b.in_edges(id), "{ctx}: in_edges({id})");
+        for direction in [Direction::Out, Direction::In, Direction::Both] {
+            for active_only in [true, false] {
+                for edge_type in [None, Some("R".to_string())] {
+                    let q = NeighborQuery {
+                        node_id: id.clone(),
+                        edge_type,
+                        direction,
+                        limit: 1000,
+                        cursor: None,
+                        active_only,
+                    };
+                    match (a.neighbors(&q), b.neighbors(&q)) {
+                        (Ok(x), Ok(y)) => {
+                            assert_eq!(x.items, y.items, "{ctx}: neighbors({id})");
+                            assert_eq!(x.truncated, y.truncated);
+                        }
+                        (Err(x), Err(y)) => assert_eq!(x.message, y.message),
+                        (x, y) => {
+                            panic!("{ctx}: neighbors({id}) {:?} vs {:?}", x.is_ok(), y.is_ok())
+                        }
+                    }
+                }
+            }
+        }
+        for (k, max_nodes) in [(1, 100), (3, 100), (4, 3)] {
+            let q = SubgraphQuery {
+                seeds: vec![id.clone()],
+                k,
+                edge_types: None,
+                max_nodes,
+            };
+            match (a.subgraph(&q), b.subgraph(&q)) {
+                (Ok(x), Ok(y)) => {
+                    assert_eq!(x.nodes, y.nodes, "{ctx}: subgraph({id}) nodes");
+                    assert_eq!(x.edges, y.edges, "{ctx}: subgraph({id}) edges");
+                    assert_eq!(x.truncated, y.truncated);
+                }
+                (Err(x), Err(y)) => assert_eq!(x.message, y.message),
+                (x, y) => panic!("{ctx}: subgraph({id}) {:?} vs {:?}", x.is_ok(), y.is_ok()),
+            }
+        }
+    }
+    let seeds: Vec<String> = b
+        .nodes()
+        .filter(|n| n.active)
+        .take(3)
+        .map(|n| n.id.clone())
+        .collect();
+    if !seeds.is_empty() {
+        let q = SubgraphQuery {
+            seeds,
+            k: 2,
+            edge_types: Some(vec!["S".into()]),
+            max_nodes: 100,
+        };
+        let (x, y) = (a.subgraph(&q).unwrap(), b.subgraph(&q).unwrap());
+        assert_eq!(
+            (x.nodes, x.edges),
+            (y.nodes, y.edges),
+            "{ctx}: multi-seed subgraph"
+        );
+    }
+    for src in node_ids.iter().step_by(3) {
+        for dst in node_ids.iter().step_by(2) {
+            for (edge_types, max_hops) in [(None, 16), (Some(vec!["R".to_string()]), 2)] {
+                let q = PathQuery {
+                    src: src.clone(),
+                    dst: dst.clone(),
+                    edge_types,
+                    max_hops,
+                };
+                match (a.path(&q), b.path(&q)) {
+                    (Ok(x), Ok(y)) => {
+                        assert_eq!(
+                            (x.found, x.nodes, x.edges),
+                            (y.found, y.nodes, y.edges),
+                            "{ctx}: path {src}->{dst}"
+                        )
+                    }
+                    (Err(x), Err(y)) => assert_eq!(x.message, y.message),
+                    (x, y) => panic!(
+                        "{ctx}: path {src}->{dst} {:?} vs {:?}",
+                        x.is_ok(),
+                        y.is_ok()
+                    ),
+                }
+            }
+        }
+    }
+    for type_name in [None, Some("A".to_string()), Some("B".to_string())] {
+        for active in [
+            ActiveFilter::Active,
+            ActiveFilter::Inactive,
+            ActiveFilter::Any,
+        ] {
+            for (props, limit, cursor) in [
+                (BTreeMap::new(), 1000, None),
+                (
+                    BTreeMap::from([("v".to_string(), PropPredicate::Eq(PropValue::Int(1)))]),
+                    1000,
+                    None,
+                ),
+                (BTreeMap::new(), 3, Some("n05".to_string())),
+            ] {
+                let q = NodeQuery {
+                    type_name: type_name.clone(),
+                    origin: None,
+                    props,
+                    active,
+                    limit,
+                    cursor,
+                };
+                let (x, y) = (a.query(&q), b.query(&q));
+                assert_eq!(x.items, y.items, "{ctx}: query");
+                assert_eq!((x.truncated, x.next_cursor), (y.truncated, y.next_cursor));
+            }
+        }
+    }
+}
+
+#[test]
+fn advanced_views_equal_fresh_rebuilds() {
+    for seed in [0x9E37_79B9_7F4A_7C15u64, 7, 4242, 0xDEAD_BEEF] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut rng = Rng(seed);
+        // Seed the namespace.
+        let nodes = (0..12)
+            .map(|i| node_input(&mut rng, &format!("n{i:02}")))
+            .collect();
+        store.upsert(write(nodes, vec![], 1)).unwrap();
+        let mut view = rebuild(&store);
+        let (mut advances, mut rebuilds) = (0, 0);
+        for step in 0..400i64 {
+            let allow_reactivation = rng.0 % 7 == 0;
+            random_commit(&store, &mut rng, 1000 + step, allow_reactivation);
+            if rng.chance(40) {
+                continue; // let several commits pile up before the next read
+            }
+            let (head, batches) = store
+                .changes_since(NS, view.version)
+                .unwrap()
+                .expect("ring covers the gap");
+            let before = cloned_nodes(&view);
+            let before_version = view.version;
+            let fresh = rebuild(&store);
+            assert_eq!(fresh.version, head);
+            match view.advance(&batches, usize::MAX) {
+                Some(next) => {
+                    advances += 1;
+                    assert_same(&next, &fresh, &format!("seed {seed} step {step}"));
+                    // The view it started from is untouched.
+                    assert_eq!(view.version, before_version);
+                    assert_eq!(cloned_nodes(&view), before);
+                    // Rebase now and then, so later bases hold edges and inactive
+                    // nodes (reactivation, moves of base edges, base CSR filtering).
+                    view = if rng.chance(10) { fresh } else { next };
+                }
+                None => {
+                    rebuilds += 1;
+                    view = fresh;
+                }
+            }
+        }
+        assert!(
+            advances > 100,
+            "seed {seed}: only {advances} advances ({rebuilds} rebuilds)"
+        );
+        assert!(view.delta_len() > 0 || rebuilds > 0);
+    }
+}
+
+fn batch(version: u64, ops: Vec<StoredOp>) -> Arc<ChangeBatch> {
+    Arc::new(ChangeBatch {
+        namespace: NS.into(),
+        graph_version: version,
+        idempotency_key: None,
+        body_hash: String::new(),
+        source: "t".into(),
+        execution_id: "t".into(),
+        ts_ms: 1,
+        ops,
+    })
+}
+
+fn base_graph() -> SessionGraph {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut rng = Rng(3);
+    let nodes = (0..4)
+        .map(|i| node_input(&mut rng, &format!("n{i:02}")))
+        .collect();
+    store.upsert(write(nodes, vec![], 1)).unwrap();
+    rebuild(&store)
+}
+
+#[test]
+fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
+    let view = base_graph();
+    let v = view.version;
+    let mut reactivated = view.node("n00").unwrap().clone();
+    // A gap: the next batch must be exactly version + 1.
+    assert!(view.advance(&[batch(v + 2, vec![])], usize::MAX).is_none());
+    assert!(view.advance(&[batch(v, vec![])], usize::MAX).is_none());
+    // Contiguous, empty batches advance.
+    let next = view
+        .advance(&[batch(v + 1, vec![]), batch(v + 2, vec![])], usize::MAX)
+        .unwrap();
+    assert_eq!(next.version, v + 2);
+    assert_eq!(next.base_version(), v);
+    // Deactivating a missing element cannot be patched.
+    let missing = StoredOp::DeactivateNode {
+        id: "nope".into(),
+        ts_ms: 1,
+    };
+    assert!(view
+        .advance(&[batch(v + 1, vec![missing])], usize::MAX)
+        .is_none());
+    // Node reactivation falls back.
+    let off = view
+        .advance(
+            &[batch(
+                v + 1,
+                vec![StoredOp::DeactivateNode {
+                    id: "n00".into(),
+                    ts_ms: 1,
+                }],
+            )],
+            usize::MAX,
+        )
+        .unwrap();
+    assert!(!off.node("n00").unwrap().active);
+    reactivated.version_updated = v + 2;
+    assert!(off
+        .advance(
+            &[batch(
+                v + 2,
+                vec![StoredOp::UpsertNode { node: reactivated }]
+            )],
+            usize::MAX
+        )
+        .is_none());
+}
+
+#[test]
+fn a_delta_over_the_limit_asks_for_a_rebuild() {
+    let view = base_graph();
+    let v = view.version;
+    let mk = |i: usize| StoredOp::UpsertNode {
+        node: Node {
+            id: format!("new{i:04}"),
+            type_name: "A".into(),
+            props: Default::default(),
+            first_seen: 1,
+            last_seen: 1,
+            active: true,
+            origin: None,
+            source: "t".into(),
+            execution_id: "t".into(),
+            version_created: v + 1,
+            version_updated: v + 1,
+        },
+    };
+    assert_eq!(view.delta_limit(), 256, "small graphs get the floor");
+    let ok: Vec<StoredOp> = (0..256).map(mk).collect();
+    let next = view
+        .advance(&[batch(v + 1, ok)], view.delta_limit())
+        .unwrap();
+    assert_eq!(next.delta_len(), 256);
+    assert!(
+        next.resident_bytes > view.resident_bytes,
+        "delta bytes are counted"
+    );
+    let over: Vec<StoredOp> = (0..257).map(mk).collect();
+    assert!(view
+        .advance(&[batch(v + 1, over)], view.delta_limit())
+        .is_none());
+    // The limit grows with the base: sqrt(2 * (nodes + edges)), capped.
+    let big = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        (0..200_000)
+            .map(|i| match mk(i) {
+                StoredOp::UpsertNode { node } => node,
+                _ => unreachable!(),
+            })
+            .collect(),
+        vec![],
+    ))
+    .unwrap();
+    assert_eq!(big.delta_limit(), 632);
+}

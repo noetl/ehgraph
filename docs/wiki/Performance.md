@@ -20,7 +20,7 @@ Targets are for **10^6 elements in one namespace on one node**, and they apply i
 | `graph.node` via `call_async` (embedded) | ≤ 5 ms | Includes the hop to the host's blocking pool |
 | `graph.neighbors` (limit 100), head view warm | ≤ 10 ms | |
 | `graph.subgraph` k=2, max 500 nodes | ≤ 50 ms | |
-| `graph.neighbors` right after a write | ≤ 2 s (*scales*) | Rebuilds the cached head view; open a session for read-heavy work on a changing graph |
+| `graph.neighbors` right after a write | ≤ 2 s (*scales*) | Usually advances the cached head view by the new commit (noetl/ehgraph#36); a full rebuild only after a gap, a node reactivation, or a delta over its limit. Open a session for read-heavy work on a changing graph |
 | `graph.upsert`, 10 nodes, warm | ≤ 20 ms | fsync-bound; independent of graph size |
 | Bulk load (batches of 1,000 nodes / 2,000 edges) | ≥ 20,000 elements/s | |
 | `graph.session.open`, full scope | ≤ 5 s (*scales*) | |
@@ -58,6 +58,7 @@ The fixes behind the "after" columns (noetl/ehgraph#7):
 - **Sessionless reads at head** no longer rebuild a query view of the whole namespace on every call.
   - `graph.node` and `graph.edge` read the live graph directly.
   - The other read tools use a cached head view. It is rebuilt only when the head moves, and kept only up to `per_session_bytes`. Its size is reported as `ehgraph_head_view_bytes`.
+  - When the head moves, the cached view is **advanced** rather than rebuilt (noetl/ehgraph#36): the new view shares the flat base and adds a small copy-on-write delta of the commits since, read from an in-memory ring of recent commit batches (up to 1024 batches / 16 MiB per namespace, empty after a restart). Cypher writes run on the advanced view too. A version gap, a node reactivation, or a delta over `clamp(sqrt(2·(nodes+edges)), 256, 8192)` elements falls back to a full, synchronous rebuild. `ehgraph_head_view_rebuilds_total` and `ehgraph_head_view_advances_total` count the two paths; base plus delta count against `per_session_bytes`.
 - **`graph.upsert` plans against an overlay** of the batch's own images instead of cloning the namespace. Before this change every write was O(namespace).
 - **The derived-cache marker** is no longer fsynced. Nothing reads it back, and it accounted for 2 of the 5 fsyncs per commit.
 

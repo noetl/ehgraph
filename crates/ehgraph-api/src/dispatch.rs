@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,13 +55,19 @@ pub struct ToolSpec {
 /// Query views of each namespace at head, for sessionless reads (C17).
 ///
 /// Building a view is O(namespace), so doing it per call made every sessionless read
-/// as slow as a full scan. A view is reused until the head moves. Only views up to
-/// `per_session_bytes` are kept, so the cache is bounded like one session per
-/// namespace; a larger namespace is still served, just rebuilt per call (open a
-/// session for repeated reads of a large graph).
+/// as slow as a full scan. A view is reused until the head moves; then it is
+/// **advanced** by the batches committed since (`Store::changes_since`) into a new
+/// immutable view (flat base plus a small copy-on-write delta), instead of being
+/// rebuilt (noetl/ehgraph#36). A gap, a change the delta does not patch, or a delta
+/// over [`SessionGraph::delta_limit`] rebuilds it (synchronously). Only views up to
+/// `per_session_bytes` (base plus delta) are kept, so the cache is bounded like one
+/// session per namespace; a larger namespace is still served, just rebuilt per call
+/// (open a session for repeated reads of a large graph).
 #[derive(Default)]
 pub struct HeadViews {
     views: Mutex<HashMap<String, Arc<SessionGraph>>>,
+    rebuilds: AtomicU64,
+    advances: AtomicU64,
 }
 
 impl HeadViews {
@@ -70,6 +77,21 @@ impl HeadViews {
             .lock()
             .map(|views| views.values().map(|v| v.resident_bytes).sum())
             .unwrap_or(0)
+    }
+
+    /// Head views built from scratch (O(namespace) each).
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds.load(Ordering::Relaxed)
+    }
+
+    /// Head views derived from the cached one by applying later commits.
+    pub fn advances(&self) -> u64 {
+        self.advances.load(Ordering::Relaxed)
+    }
+
+    /// The cached view of `namespace`, if any.
+    pub fn cached(&self, namespace: &str) -> Option<Arc<SessionGraph>> {
+        self.views.lock().ok()?.get(namespace).cloned()
     }
 }
 
@@ -883,16 +905,34 @@ impl Engine {
         Ok((version, f(&graph)?))
     }
 
+    /// The view at head. Reuses the cached view when it is current, advances it by
+    /// the commits it missed when it can, and rebuilds otherwise. Every view this
+    /// returns is one complete version, and a published view is never changed.
     pub(crate) fn head_view(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
-        let head = self.store.head(namespace)?;
-        if let Ok(views) = self.head_views.views.lock() {
-            if let Some(view) = views.get(namespace).filter(|v| v.version == head) {
-                return Ok(view.clone());
+        if let Some(cached) = self.head_views.cached(namespace) {
+            // Head and the batches up to it are read together under the store lock,
+            // so the advanced view is exactly that head, whatever commits race us.
+            if let Some((_, batches)) = self.store.changes_since(namespace, cached.version)? {
+                if batches.is_empty() {
+                    return Ok(cached);
+                }
+                if let Some(view) = cached.advance(&batches, cached.delta_limit()) {
+                    self.head_views.advances.fetch_add(1, Ordering::Relaxed);
+                    return Ok(self.publish_view(namespace, Arc::new(view)));
+                }
             }
         }
+        // Follow-up: rebuild off the request path and keep serving the overlay.
         let view = Arc::new(SessionGraph::from_materialized(
             &self.store.graph_at(namespace, None)?,
         )?);
+        self.head_views.rebuilds.fetch_add(1, Ordering::Relaxed);
+        Ok(self.publish_view(namespace, view))
+    }
+
+    /// Cache `view` unless a newer one is cached already (versions only move
+    /// forward) or it is over `per_session_bytes`.
+    fn publish_view(&self, namespace: &str, view: Arc<SessionGraph>) -> Arc<SessionGraph> {
         if let Ok(mut views) = self.head_views.views.lock() {
             if view.resident_bytes <= self.per_session_bytes {
                 let newer = views
@@ -905,7 +945,7 @@ impl Engine {
                 views.remove(namespace);
             }
         }
-        Ok(view)
+        view
     }
 
     /// Point read at head straight from the live graph: no view, no copy.

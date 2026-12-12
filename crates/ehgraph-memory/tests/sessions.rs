@@ -73,8 +73,8 @@ fn open_req(owner: &str, now: i64) -> OpenRequest {
 #[test]
 fn queries_use_the_resident_graph() {
     let graph = sample(3);
-    assert_eq!(graph.node_batch.num_rows(), 3);
-    assert_eq!(graph.edge_batch.num_rows(), 3);
+    assert_eq!(graph.node_batch().num_rows(), 3);
+    assert_eq!(graph.edge_batch().num_rows(), 3);
     assert_eq!(graph.node("device:sw1").unwrap().type_name, "Device");
     let neighbors = graph
         .neighbors(&NeighborQuery {

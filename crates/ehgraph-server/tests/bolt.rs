@@ -437,3 +437,79 @@ async fn bolt_four_four_and_auth() {
         &Pack::Str("Neo.ClientError.Security.Unauthorized".into())
     );
 }
+
+/// Auto-commit writes over Bolt, each followed at once by a read: every read sees
+/// the write before it (the head view advances per commit, noetl/ehgraph#36).
+#[tokio::test]
+async fn bolt_autocommit_writes_are_visible_to_the_next_read() {
+    let (addr, _dir) = start().await;
+    let (mut c, _) = Client::connect(addr, [0, 4, 4, 5, 0, 2, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+    c.send(0x01, hello("lab-writer")).await;
+    assert_eq!(c.recv().await.0, 0x70);
+    let count = |n: i64| vec![vec![Pack::Int(n)]];
+    let mut last = 0;
+    for i in 0..40i64 {
+        let (_, summary) = c
+            .query(
+                "CREATE (:Item {id: $id, n: $n})",
+                Pack::Map(vec![
+                    ("id".into(), Pack::Str(format!("item:{i}"))),
+                    ("n".into(), Pack::Int(i)),
+                ]),
+            )
+            .await;
+        let version = bookmark_version(&summary);
+        assert!(version > last, "versions only move forward");
+        last = version;
+        let (records, _) = c.query("MATCH (x:Item) RETURN count(x)", Pack::Null).await;
+        assert_eq!(records, count(i + 1), "after CREATE #{i}");
+        if i > 0 {
+            let (records, _) = c
+                .query(
+                    "MATCH (a:Item {id: $a}), (b:Item {id: $b}) CREATE (a)-[:NEXT]->(b)",
+                    Pack::Map(vec![
+                        ("a".into(), Pack::Str(format!("item:{}", i - 1))),
+                        ("b".into(), Pack::Str(format!("item:{i}"))),
+                    ]),
+                )
+                .await;
+            assert!(records.is_empty());
+            let (records, _) = c
+                .query(
+                    "MATCH (:Item)-[r:NEXT]->(:Item) RETURN count(r)",
+                    Pack::Null,
+                )
+                .await;
+            assert_eq!(records, count(i));
+        }
+    }
+    let (_, summary) = c
+        .query("MATCH (x:Item {id: 'item:5'}) SET x.n = 500", Pack::Null)
+        .await;
+    assert_eq!(
+        field(field(&summary, "stats"), "properties-set"),
+        &Pack::Int(1)
+    );
+    let (records, _) = c
+        .query("MATCH (x:Item {id: 'item:5'}) RETURN x.n", Pack::Null)
+        .await;
+    assert_eq!(records, vec![vec![Pack::Int(500)]]);
+    c.query("MATCH (x:Item {id: 'item:5'}) DETACH DELETE x", Pack::Null)
+        .await;
+    let (records, _) = c.query("MATCH (x:Item) RETURN count(x)", Pack::Null).await;
+    assert_eq!(records, count(39));
+    let (records, _) = c
+        .query(
+            "MATCH (:Item)-[r:NEXT]->(:Item) RETURN count(r)",
+            Pack::Null,
+        )
+        .await;
+    assert_eq!(records, count(37), "both NEXT edges at item:5 are gone");
+    let (records, _) = c
+        .query(
+            "MATCH p = (a:Item {id: 'item:0'})-[:NEXT*]->(b:Item) RETURN count(p)",
+            Pack::Null,
+        )
+        .await;
+    assert_eq!(records, count(4), "the chain stops at the deleted item");
+}

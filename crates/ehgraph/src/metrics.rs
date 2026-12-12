@@ -55,6 +55,16 @@ pub fn render(engine: &Engine, mode: &str) -> String {
         "ehgraph_head_view_bytes{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
         engine.head_views.bytes()
     ));
+    out.push_str("# TYPE ehgraph_head_view_rebuilds_total counter\n");
+    out.push_str(&format!(
+        "ehgraph_head_view_rebuilds_total{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
+        engine.head_views.rebuilds()
+    ));
+    out.push_str("# TYPE ehgraph_head_view_advances_total counter\n");
+    out.push_str(&format!(
+        "ehgraph_head_view_advances_total{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
+        engine.head_views.advances()
+    ));
     out.push_str("# TYPE ehgraph_budget_bytes gauge\n");
     for (kind, value) in [
         ("resident_graph", engine.resident_graph_bytes),

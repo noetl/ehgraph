@@ -136,6 +136,16 @@ fn counters(graph: &EhGraph) -> (u64, u64, u64) {
     )
 }
 
+/// `ehgraph_recent_commits_bytes` from the metrics text.
+fn ring_bytes(graph: &EhGraph) -> u64 {
+    let text = graph.metrics_text();
+    text.lines()
+        .find(|l| l.starts_with("ehgraph_recent_commits_bytes{"))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("ehgraph_recent_commits_bytes missing:\n{text}"))
+}
+
 #[tokio::test]
 async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
     let h = harness().await;
@@ -164,6 +174,10 @@ async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
         "{advances} -> {advances_after}"
     );
     assert!(bytes > 0, "the advanced view is cached");
+    assert!(
+        ring_bytes(&h.graph) > 0,
+        "a cached namespace keeps its commits"
+    );
 
     // Many distinct new elements cross the delta limit (256 for a small graph)
     // once: exactly one rebuild, then advancing resumes on the new base.
@@ -528,6 +542,81 @@ async fn moving_an_edge_away_from_a_read_node_is_a_conflict() {
     assert_eq!(out["data"]["rows"], json!([[0]]));
 }
 
+/// An edge hidden from a read adjacency because its other endpoint is inactive
+/// becomes traversable when a concurrent commit reactivates that endpoint, though
+/// the edge itself does not change: a write based on the old count conflicts.
+#[tokio::test]
+async fn reactivating_an_endpoint_of_a_read_adjacency_is_a_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    upsert(
+        app,
+        json!([{"id": "a", "type": "Hub"}, {"id": "b", "type": "Leaf"}]),
+        json!([{"id": "ab", "src": "a", "dst": "b", "type": "R"}]),
+    )
+    .await;
+    deactivate(app, json!(["b"])).await;
+    let query = "MATCH (a:Hub {id: 'a'}) OPTIONAL MATCH (a)-[r]->() WITH a, count(r) AS n SET a.links = n RETURN n";
+    let begin = ok(app, "graph.tx.begin", json!({"namespace": "lab"})).await;
+    let tx = begin["data"]["tx_id"].as_str().unwrap().to_string();
+    let out = ok(app, "graph.tx.run", json!({"tx_id": tx, "query": query})).await;
+    assert_eq!(out["data"]["rows"], json!([[0]]));
+    // Elsewhere: b comes back; `ab` (unchanged) is traversable again.
+    upsert(app, json!([{"id": "b", "type": "Leaf"}]), json!([])).await;
+    let (status, out) = tool(app, "graph.tx.commit", json!({"tx_id": tx})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["error"]["code"], "VERSION_CONFLICT");
+    assert_eq!(
+        rows(app, "MATCH (a:Hub) RETURN a.links", json!({})).await,
+        vec![json!([null])]
+    );
+    let out = cypher(app, query, json!({})).await;
+    assert_eq!(out["data"]["rows"], json!([[1]]));
+
+    // Incoming side: `xc` is hidden from c's in-adjacency while x is inactive.
+    upsert(
+        app,
+        json!([{"id": "c", "type": "Sink"}, {"id": "x", "type": "Leaf"}]),
+        json!([{"id": "xc", "src": "x", "dst": "c", "type": "R"}]),
+    )
+    .await;
+    deactivate(app, json!(["x"])).await;
+    let query = "MATCH (c:Sink {id: 'c'}) OPTIONAL MATCH (c)<-[r]-() WITH c, count(r) AS n SET c.links = n RETURN n";
+    let begin = ok(app, "graph.tx.begin", json!({"namespace": "lab"})).await;
+    let tx = begin["data"]["tx_id"].as_str().unwrap().to_string();
+    let out = ok(app, "graph.tx.run", json!({"tx_id": tx, "query": query})).await;
+    assert_eq!(out["data"]["rows"], json!([[0]]));
+    upsert(app, json!([{"id": "x", "type": "Leaf"}]), json!([])).await;
+    let (status, out) = tool(app, "graph.tx.commit", json!({"tx_id": tx})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["error"]["code"], "VERSION_CONFLICT");
+}
+
+/// Activating a node that no read adjacency can reach does not conflict.
+#[tokio::test]
+async fn reactivating_an_unrelated_node_does_not_conflict() {
+    let h = harness().await;
+    let app = &h.app;
+    upsert(
+        app,
+        json!([{"id": "a", "type": "Hub"}, {"id": "b", "type": "Leaf"}, {"id": "z", "type": "Leaf"}]),
+        json!([{"id": "ab", "src": "a", "dst": "b", "type": "R"}]),
+    )
+    .await;
+    deactivate(app, json!(["z"])).await;
+    let begin = ok(app, "graph.tx.begin", json!({"namespace": "lab"})).await;
+    let tx = begin["data"]["tx_id"].as_str().unwrap().to_string();
+    ok(
+        app,
+        "graph.tx.run",
+        json!({"tx_id": tx, "query": "MATCH (a:Hub {id: 'a'}) OPTIONAL MATCH (a)-[r]->() WITH a, count(r) AS n SET a.links = n RETURN n"}),
+    )
+    .await;
+    upsert(app, json!([{"id": "z", "type": "Leaf"}]), json!([])).await;
+    let (status, out) = tool(app, "graph.tx.commit", json!({"tx_id": tx})).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+}
+
 #[tokio::test]
 async fn a_view_over_the_per_session_budget_is_served_but_not_cached() {
     let h = harness_with("\n[budgets]\nper_session_bytes = 1\nglobal_bytes = 1048576\n").await;
@@ -543,6 +632,11 @@ async fn a_view_over_the_per_session_budget_is_served_but_not_cached() {
     }
     let (after, _, bytes) = counters(&h.graph);
     assert_eq!(bytes, 0, "nothing over the budget is cached");
+    assert_eq!(
+        ring_bytes(&h.graph),
+        0,
+        "no recent commits are kept for a namespace with no cached view"
+    );
     assert!(
         after >= before + 10,
         "every write and read rebuilt: {before} -> {after}"

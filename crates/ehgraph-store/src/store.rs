@@ -227,7 +227,9 @@ struct Namespace {
     part_max_ts: HashMap<u64, (i64, bool)>,
     /// The most recent committed batches, oldest first, contiguous and ending at
     /// `head` (in memory only, empty after open). Lets a cached query view advance
-    /// by the commits it missed instead of rebuilding (noetl/ehgraph#36).
+    /// by the commits it missed instead of rebuilding (noetl/ehgraph#36). Filled
+    /// only while tracking is on ([`Store::track_recent_commits`]), i.e. while a
+    /// cached view of this namespace can use it.
     recent: RecentCommits,
 }
 
@@ -241,12 +243,26 @@ pub const RECENT_COMMITS_MAX_BYTES: u64 = 16 << 20;
 
 #[derive(Default)]
 struct RecentCommits {
+    /// Off (the default) until a reader caches a view of the namespace: nothing
+    /// is kept for namespaces no cached view will ever advance from.
+    tracking: bool,
     batches: VecDeque<(Arc<ChangeBatch>, u64)>,
     bytes: u64,
 }
 
 impl RecentCommits {
+    fn set_tracking(&mut self, on: bool) {
+        self.tracking = on;
+        if !on {
+            self.batches = VecDeque::new();
+            self.bytes = 0;
+        }
+    }
+
     fn push(&mut self, batch: Arc<ChangeBatch>) {
+        if !self.tracking {
+            return;
+        }
         if let Some((last, _)) = self.batches.back() {
             if last.graph_version + 1 != batch.graph_version {
                 // Never keep a gap: a reader must see contiguous versions or nothing.
@@ -635,7 +651,8 @@ impl Store {
     ///
     /// `Ok(None)` when the in-memory ring of recent commits no longer reaches back
     /// to `since + 1` (or `since` is past head): rebuild from [`Self::graph_at`]
-    /// instead. The ring is empty after open. In memory only; the change log, its
+    /// instead. The ring is empty after open and only filled while
+    /// [`Self::track_recent_commits`] is on. In memory only; the change log, its
     /// framing and durability are untouched.
     pub fn changes_since(
         &self,
@@ -648,6 +665,29 @@ impl Store {
             .get(namespace)
             .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
         Ok(ns.recent.since(since, ns.head).map(|b| (ns.head, b)))
+    }
+
+    /// Start (`on`) or stop keeping recent commit batches of `namespace` for
+    /// [`Self::changes_since`]. Turn it on **before** reading the graph a cached
+    /// view is built from, so every commit after that view's version is kept.
+    /// Turning it off drops what was kept. Unknown namespaces are ignored.
+    pub fn track_recent_commits(&self, namespace: &str, on: bool) -> Result<(), EhError> {
+        let mut inner = self.lock()?;
+        if let Some(ns) = inner.namespaces.get_mut(namespace) {
+            if ns.recent.tracking != on {
+                ns.recent.set_tracking(on);
+            }
+        }
+        Ok(())
+    }
+
+    /// Estimated bytes of recent commit batches kept across all namespaces (see
+    /// [`Self::changes_since`]); at most [`RECENT_COMMITS_MAX_BYTES`] per tracked
+    /// namespace.
+    pub fn recent_commits_bytes(&self) -> u64 {
+        self.lock()
+            .map(|inner| inner.namespaces.values().map(|ns| ns.recent.bytes).sum())
+            .unwrap_or(0)
     }
 
     pub fn sealed_version(&self, namespace: &str) -> Result<u64, EhError> {

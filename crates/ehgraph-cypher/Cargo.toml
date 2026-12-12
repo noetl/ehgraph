@@ -11,7 +11,5 @@ repository.workspace = true
 [dependencies]
 ehgraph-core = { workspace = true }
 ehgraph-memory = { workspace = true }
-serde_json = { workspace = true }
-
-[dev-dependencies]
 ehgraph-store = { workspace = true }
+serde_json = { workspace = true }

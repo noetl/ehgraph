@@ -922,6 +922,10 @@ impl Engine {
                 }
             }
         }
+        // Keep this namespace's commits from here on, so the view built below can
+        // advance; on before the read, so no commit after its version is missed.
+        // `publish_view` turns it off again if the view is not cached.
+        self.store.track_recent_commits(namespace, true)?;
         // Follow-up: rebuild off the request path and keep serving the overlay.
         let view = Arc::new(SessionGraph::from_materialized(
             &self.store.graph_at(namespace, None)?,
@@ -931,19 +935,28 @@ impl Engine {
     }
 
     /// Cache `view` unless a newer one is cached already (versions only move
-    /// forward) or it is over `per_session_bytes`.
+    /// forward) or it is over `per_session_bytes`. When the namespace is left with
+    /// no cached view, the store stops keeping its recent commits (nothing would
+    /// advance from them).
     fn publish_view(&self, namespace: &str, view: Arc<SessionGraph>) -> Arc<SessionGraph> {
+        let mut uncached = false;
         if let Ok(mut views) = self.head_views.views.lock() {
+            let newer = views
+                .get(namespace)
+                .is_some_and(|cached| cached.version > view.version);
             if view.resident_bytes <= self.per_session_bytes {
-                let newer = views
-                    .get(namespace)
-                    .is_some_and(|cached| cached.version > view.version);
                 if !newer {
                     views.insert(namespace.to_string(), view.clone());
                 }
-            } else {
+            } else if !newer {
                 views.remove(namespace);
+                uncached = true;
             }
+        }
+        if uncached {
+            // A racing reader may cache a view after this; its next advance then
+            // finds no batches and rebuilds, which turns tracking back on.
+            let _ = self.store.track_recent_commits(namespace, false);
         }
         view
     }

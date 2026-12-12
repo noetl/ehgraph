@@ -37,6 +37,9 @@ fn changes_since_returns_the_contiguous_stamped_batches_up_to_head() {
     let store = open(&dir);
     for i in 0..10 {
         assert_eq!(upsert(&store, &format!("n{i}"), i), i as u64 + 1);
+        if i == 0 {
+            store.track_recent_commits("lab", true).unwrap();
+        }
     }
     let (head, batches) = store.changes_since("lab", 4).unwrap().unwrap();
     assert_eq!(head, 10);
@@ -71,11 +74,13 @@ fn changes_since_returns_the_contiguous_stamped_batches_up_to_head() {
 fn no_op_writes_add_no_batch_and_deactivations_do() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
-    upsert(&store, "a", 1);
+    upsert(&store, "seed", 0);
+    store.track_recent_commits("lab", true).unwrap();
+    assert_eq!(upsert(&store, "a", 1), 2);
     // Identical content: no new version, nothing recorded.
-    assert_eq!(upsert(&store, "a", 1), 1);
-    let (head, batches) = store.changes_since("lab", 0).unwrap().unwrap();
-    assert_eq!((head, batches.len()), (1, 1));
+    assert_eq!(upsert(&store, "a", 1), 2);
+    let (head, batches) = store.changes_since("lab", 1).unwrap().unwrap();
+    assert_eq!((head, batches.len()), (2, 1));
     store
         .deactivate(DeactivateRequest {
             namespace: "lab".into(),
@@ -88,8 +93,8 @@ fn no_op_writes_add_no_batch_and_deactivations_do() {
             ts_ms: 99,
         })
         .unwrap();
-    let (head, batches) = store.changes_since("lab", 1).unwrap().unwrap();
-    assert_eq!(head, 2);
+    let (head, batches) = store.changes_since("lab", 2).unwrap().unwrap();
+    assert_eq!(head, 3);
     assert!(matches!(
         batches[0].ops.as_slice(),
         [StoredOp::DeactivateNode { id, ts_ms: 99 }] if id == "a"
@@ -103,6 +108,9 @@ fn the_ring_is_capped_and_a_gap_is_reported_as_none() {
     let total = RECENT_COMMITS_MAX as u64 + 50;
     for i in 0..total {
         upsert(&store, "a", i as i64);
+        if i == 0 {
+            store.track_recent_commits("lab", true).unwrap();
+        }
     }
     assert!(store.changes_since("lab", 0).unwrap().is_none());
     assert!(store.changes_since("lab", 49).unwrap().is_none());
@@ -119,13 +127,49 @@ fn the_ring_is_memory_only_and_empty_after_reopen() {
         let store = open(&dir);
         for i in 0..5 {
             upsert(&store, "a", i);
+            store.track_recent_commits("lab", true).unwrap();
         }
     }
     let store = open(&dir);
+    store.track_recent_commits("lab", true).unwrap();
     assert_eq!(store.head("lab").unwrap(), 5);
     assert!(store.changes_since("lab", 4).unwrap().is_none());
     assert_eq!(store.changes_since("lab", 5).unwrap().unwrap().1.len(), 0);
     upsert(&store, "a", 100);
     let (head, batches) = store.changes_since("lab", 5).unwrap().unwrap();
     assert_eq!((head, batches.len()), (6, 1));
+}
+
+/// Nothing is kept for a namespace no cached view tracks (review of #36: the
+/// ring's memory must not grow with the number of namespaces), and turning
+/// tracking off drops what was kept. The bytes kept are reported.
+#[test]
+fn only_tracked_namespaces_keep_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    for i in 0..20 {
+        upsert(&store, &format!("n{i}"), i);
+    }
+    assert_eq!(store.recent_commits_bytes(), 0);
+    assert!(store.changes_since("lab", 10).unwrap().is_none());
+    assert_eq!(store.changes_since("lab", 20).unwrap().unwrap().1.len(), 0);
+
+    store.track_recent_commits("lab", true).unwrap();
+    for i in 20..25 {
+        upsert(&store, &format!("n{i}"), i);
+    }
+    let (head, batches) = store.changes_since("lab", 20).unwrap().unwrap();
+    assert_eq!((head, batches.len()), (25, 5));
+    assert!(store.recent_commits_bytes() > 0);
+    // Turning it on again keeps what is there.
+    store.track_recent_commits("lab", true).unwrap();
+    assert_eq!(store.changes_since("lab", 20).unwrap().unwrap().1.len(), 5);
+
+    store.track_recent_commits("lab", false).unwrap();
+    assert_eq!(store.recent_commits_bytes(), 0);
+    assert!(store.changes_since("lab", 20).unwrap().is_none());
+    upsert(&store, "n99", 99);
+    assert_eq!(store.recent_commits_bytes(), 0);
+    // Unknown namespaces are ignored.
+    store.track_recent_commits("nope", true).unwrap();
 }

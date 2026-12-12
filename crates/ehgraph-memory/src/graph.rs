@@ -661,8 +661,17 @@ fn apply_op(base: &Base, delta: &mut Delta, op: &StoredOp, version: u64) -> Opti
                 return None;
             }
             match delta.nodes.get(&node.id).or_else(|| base.node(&node.id)) {
-                // Reactivation would make unchanged base edges traversable again.
-                Some(prior) if !prior.active && node.active => return None,
+                // Reactivating a node inactive in the base would make base edges
+                // traversable that the base CSR left out. A node active in the base
+                // (deactivated only in the delta) keeps its CSR edges, which reads
+                // filter on the current active flag, so it needs no rebuild.
+                Some(prior)
+                    if !prior.active
+                        && node.active
+                        && base.node(&node.id).is_none_or(|b| !b.active) =>
+                {
+                    return None
+                }
                 Some(_) => {}
                 None if base.dangling.contains(&node.id) => return None,
                 None => {}

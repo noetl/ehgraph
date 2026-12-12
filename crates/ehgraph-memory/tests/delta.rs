@@ -379,6 +379,7 @@ fn advanced_views_equal_fresh_rebuilds() {
             .map(|i| node_input(&mut rng, &format!("n{i:02}")))
             .collect();
         store.upsert(write(nodes, vec![], 1)).unwrap();
+        store.track_recent_commits(NS, true).unwrap();
         let mut view = rebuild(&store);
         let (mut advances, mut rebuilds) = (0, 0);
         for step in 0..400i64 {
@@ -466,7 +467,8 @@ fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
     assert!(view
         .advance(&[batch(v + 1, vec![missing])], usize::MAX)
         .is_none());
-    // Node reactivation falls back.
+    // Reactivating a node that is active in the base (deactivated only in the
+    // delta) advances: its base CSR edges are still there.
     let off = view
         .advance(
             &[batch(
@@ -481,7 +483,25 @@ fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
         .unwrap();
     assert!(!off.node("n00").unwrap().active);
     reactivated.version_updated = v + 2;
-    assert!(off
+    let back = off
+        .advance(
+            &[batch(
+                v + 2,
+                vec![StoredOp::UpsertNode {
+                    node: reactivated.clone(),
+                }],
+            )],
+            usize::MAX,
+        )
+        .expect("base-active node reactivates in the delta");
+    assert!(back.node("n00").unwrap().active);
+    // Reactivating a node that is inactive in the base falls back: base edges
+    // at it were left out of the CSR.
+    let graph =
+        MaterializedGraph::from_elements(v + 1, cloned_nodes(&off), off.edges().cloned().collect());
+    let inactive_base = SessionGraph::from_materialized(&graph).unwrap();
+    assert!(!inactive_base.node("n00").unwrap().active);
+    assert!(inactive_base
         .advance(
             &[batch(
                 v + 2,

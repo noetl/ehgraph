@@ -410,15 +410,6 @@ impl EhGraph {
     }
 
     /// Prometheus text for this instance.
-    /// Test hook: wait until no background head-view compaction is queued or
-    /// running (up to 30 s). `false` on timeout or after shutdown.
-    #[doc(hidden)]
-    pub fn wait_head_views_idle(&self) -> bool {
-        self.engine()
-            .map(|engine| engine.head_views.wait_idle())
-            .unwrap_or(false)
-    }
-
     pub fn metrics_text(&self) -> String {
         match self.engine() {
             Ok(engine) => metrics::render(&engine, self.shared.mode.as_str()),

@@ -116,15 +116,28 @@ impl SessionGraph {
     /// (`nodes()` / `edges()` already yield the merged elements in id order), but
     /// this needs no store access: background head-view compaction builds from the
     /// cached view, so it holds the store lock for no time at all.
+    ///
+    /// Public because that compaction lives in another crate (`ehgraph-api`'s
+    /// head-view cache); it is an ordinary, side-effect-free read of this view.
     pub fn compacted(&self) -> Result<Self, EhError> {
+        Ok(self.compacted_unless(&|| false)?.expect("never cancelled"))
+    }
+
+    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) if `cancelled` returns
+    /// `true` when checked between the node and edge phases or before the build.
+    pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
         if self.delta.is_empty() && self.base_version == self.version {
-            return Ok(self.clone());
+            return Ok(Some(self.clone()));
         }
-        Self::from_sorted(
-            self.version,
-            self.nodes().cloned().collect(),
-            self.edges().cloned().collect(),
-        )
+        let nodes: Vec<Node> = self.nodes().cloned().collect();
+        if cancelled() {
+            return Ok(None);
+        }
+        let edges: Vec<Edge> = self.edges().cloned().collect();
+        if cancelled() {
+            return Ok(None);
+        }
+        Self::from_sorted(self.version, nodes, edges).map(Some)
     }
 
     /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.

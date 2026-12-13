@@ -146,6 +146,19 @@ fn metric(graph: &EhGraph, prefix: &str) -> u64 {
         .unwrap_or_else(|| panic!("{prefix} missing from metrics:\n{text}"))
 }
 
+/// Poll `ehgraph_head_view_compactions_pending` until no background compaction is
+/// queued or running (10 s cap).
+async fn until_compactions_idle(graph: &EhGraph) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while metric(graph, "ehgraph_head_view_compactions_pending{") > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "head view compaction still pending after 10 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 /// `ehgraph_recent_commits_bytes` from the metrics text.
 fn ring_bytes(graph: &EhGraph) -> u64 {
     let text = graph.metrics_text();
@@ -207,7 +220,7 @@ async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
     );
     let (rebuilds_end, _, _) = counters(&h.graph);
     assert!(rebuilds_end <= rebuilds + 1, "{rebuilds} -> {rebuilds_end}");
-    assert!(h.graph.wait_head_views_idle());
+    until_compactions_idle(&h.graph).await;
     assert!(metric(&h.graph, "ehgraph_head_view_compactions_total{") >= 1);
 }
 
@@ -237,7 +250,7 @@ async fn background_compaction_keeps_distinct_writes_off_the_rebuild_path() {
             );
         }
         // Let a queued compaction land before the next write (deterministic).
-        assert!(h.graph.wait_head_views_idle());
+        until_compactions_idle(&h.graph).await;
     }
     let (rebuilds_after, _, bytes) = counters(&h.graph);
     assert_eq!(rebuilds_after, rebuilds, "no synchronous rebuild");

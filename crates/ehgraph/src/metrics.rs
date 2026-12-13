@@ -93,6 +93,11 @@ pub fn render(engine: &Engine, mode: &str) -> String {
             "{name}{{instance_id=\"{instance}\",domain=\"{domain}\"}} {value}\n"
         ));
     }
+    out.push_str("# TYPE ehgraph_head_view_compactions_pending gauge\n");
+    out.push_str(&format!(
+        "ehgraph_head_view_compactions_pending{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
+        engine.head_views.compactions_pending()
+    ));
     out.push_str("# TYPE ehgraph_budget_bytes gauge\n");
     for (kind, value) in [
         ("resident_graph", engine.resident_graph_bytes),

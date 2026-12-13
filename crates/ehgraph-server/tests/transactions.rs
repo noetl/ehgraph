@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use ehgraph::EhGraph;
 use ehgraph_server::{boot, Config};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -7,10 +8,15 @@ use tower::ServiceExt;
 
 struct Harness {
     app: axum::Router,
+    graph: EhGraph,
     _dir: tempfile::TempDir,
 }
 
 async fn harness() -> Harness {
+    harness_with("").await
+}
+
+async fn harness_with(extra: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("ehgraph.toml");
     let data = dir.path().join("data");
@@ -27,6 +33,7 @@ listen = "127.0.0.1:9"
 role = "primary"
 build = "test"
 backup_interval_s = 0
+{extra}
 
 [auth]
 mode = "bearer"
@@ -60,6 +67,7 @@ write = true
     let running = boot(Config::load(&config_path).unwrap()).unwrap();
     Harness {
         app: running.router,
+        graph: running.graph,
         _dir: dir,
     }
 }
@@ -1105,4 +1113,97 @@ async fn a_node_relabelled_out_of_a_scanned_label_is_a_conflict() {
     let before = head(app).await;
     assert_conflict(app, &tx, before).await;
     assert!(rows(app, "MATCH (s:Summary) RETURN s").await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The commit-time conflict check reads only the commits after the snapshot when
+// the store still keeps them all (the cached head view keeps them), and falls
+// back to the full head scan, with the same verdict, when it does not.
+
+/// `(indexed, full_scan)` from `ehgraph_tx_conflict_checks_total`.
+fn conflict_checks(graph: &EhGraph) -> (u64, u64) {
+    let text = graph.metrics_text();
+    let value = |path: &str| -> u64 {
+        text.lines()
+            .find(|l| {
+                l.starts_with("ehgraph_tx_conflict_checks_total{")
+                    && l.contains(&format!("path=\"{path}\""))
+            })
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{path} missing from metrics:\n{text}"))
+    };
+    (value("indexed"), value("full_scan"))
+}
+
+/// One conflicting and one non-conflicting commit against concurrent writes,
+/// including a node deactivated at the far end of a read adjacency.
+async fn conflict_scenarios(app: &axum::Router) {
+    seed(app).await;
+    upsert(
+        app,
+        json!({"edges": [{"src": "acct:a", "dst": "acct:b", "type": "PAYS"}]}),
+    )
+    .await;
+
+    // Unrelated concurrent write: commits.
+    let tx = begin(app).await;
+    run_ok(
+        app,
+        &tx,
+        "MATCH (a:Account {id: 'acct:a'}) SET a.balance = a.balance + 1",
+    )
+    .await;
+    upsert(
+        app,
+        json!({"nodes": [{"id": "gw:1", "type": "Gateway", "props": {"name": "gw2"}}]}),
+    )
+    .await;
+    let (status, out) = commit(app, &tx).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+
+    // Lost update: conflicts.
+    let tx = begin(app).await;
+    run_ok(
+        app,
+        &tx,
+        "MATCH (a:Account {id: 'acct:a'}) SET a.balance = 0",
+    )
+    .await;
+    upsert(
+        app,
+        json!({"nodes": [{"id": "acct:a", "type": "Account", "props": {"balance": 7}}]}),
+    )
+    .await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+
+    // Far endpoint deactivated: the unchanged edge a->b left a's read adjacency.
+    let tx = begin(app).await;
+    run_ok(app, &tx, &count_links("acct:a", "out")).await;
+    deactivate(app, &["acct:b"]).await;
+    let before = head(app).await;
+    assert_conflict(app, &tx, before).await;
+}
+
+#[tokio::test]
+async fn commit_conflict_checks_use_the_recent_commits_when_kept() {
+    let h = harness().await;
+    let (indexed, full) = conflict_checks(&h.graph);
+    conflict_scenarios(&h.app).await;
+    let (indexed_after, full_after) = conflict_checks(&h.graph);
+    assert_eq!(full_after, full, "no full head scan while commits are kept");
+    assert_eq!(indexed_after, indexed + 3);
+}
+
+#[tokio::test]
+async fn commit_conflict_checks_fall_back_to_the_full_scan_without_history() {
+    // Views over 1 byte are never cached, so the store keeps no recent commits:
+    // every check after a concurrent commit has a gap and scans head.
+    let h = harness_with("\n[budgets]\nper_session_bytes = 1\nglobal_bytes = 1048576\n").await;
+    let (indexed, full) = conflict_checks(&h.graph);
+    conflict_scenarios(&h.app).await;
+    let (indexed_after, full_after) = conflict_checks(&h.graph);
+    assert_eq!(indexed_after, indexed, "nothing to index from");
+    assert_eq!(full_after, full + 3);
 }

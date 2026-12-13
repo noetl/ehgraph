@@ -526,6 +526,7 @@ dependencies = [
  "ehgraph-memory",
  "ehgraph-store",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

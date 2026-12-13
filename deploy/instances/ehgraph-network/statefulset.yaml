@@ -28,7 +28,7 @@ spec:
     spec:
       containers:
         - name: ehgraph
-          image: ghcr.io/noetl/ehgraph@sha256:ca6e4a78859ffbcb6ab20a1e624e4df31c635a64cc25e8d6dedb4e6371157b76
+          image: ghcr.io/noetl/ehgraph@sha256:0ae1df7b4cbc607ed981c747a371aea1beb29f3627fde6b2dcc9e0cfffbe9dbd
           args: ["serve", "--config", "/etc/ehgraph/config.toml"]
           ports:
             - name: http

@@ -108,8 +108,40 @@ impl Base {
 
 impl SessionGraph {
     pub fn from_materialized(graph: &MaterializedGraph) -> Result<Self, EhError> {
-        let nodes = graph.node_list();
-        let edges = graph.edge_list();
+        Self::from_sorted(graph.version, graph.node_list(), graph.edge_list())
+    }
+
+    /// This view rebuilt as a flat base with an empty delta, at the same version.
+    /// Reads equal a fresh [`SessionGraph::from_materialized`] at `version`
+    /// (`nodes()` / `edges()` already yield the merged elements in id order), but
+    /// this needs no store access: background head-view compaction builds from the
+    /// cached view, so it holds the store lock for no time at all.
+    ///
+    /// Public because that compaction lives in another crate (`ehgraph-api`'s
+    /// head-view cache); it is an ordinary, side-effect-free read of this view.
+    pub fn compacted(&self) -> Result<Self, EhError> {
+        Ok(self.compacted_unless(&|| false)?.expect("never cancelled"))
+    }
+
+    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) if `cancelled` returns
+    /// `true` when checked between the node and edge phases or before the build.
+    pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
+        if self.delta.is_empty() && self.base_version == self.version {
+            return Ok(Some(self.clone()));
+        }
+        let nodes: Vec<Node> = self.nodes().cloned().collect();
+        if cancelled() {
+            return Ok(None);
+        }
+        let edges: Vec<Edge> = self.edges().cloned().collect();
+        if cancelled() {
+            return Ok(None);
+        }
+        Self::from_sorted(self.version, nodes, edges).map(Some)
+    }
+
+    /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.
+    fn from_sorted(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
         let node_batch = nodes_to_batch(&nodes)?;
         let edge_batch = edges_to_batch(&edges)?;
         let mut node_index = HashMap::with_capacity(nodes.len());
@@ -154,9 +186,9 @@ impl SessionGraph {
         let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
         let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
         Ok(Self {
-            version: graph.version,
+            version,
             resident_bytes,
-            base_version: graph.version,
+            base_version: version,
             base: Arc::new(Base {
                 nodes,
                 edges,
@@ -180,6 +212,12 @@ impl SessionGraph {
     /// deactivations moves the version without changing any element).
     pub fn base_version(&self) -> u64 {
         self.base_version
+    }
+
+    /// Whether `self` and `other` sit on the same flat base, so dropping one while
+    /// the other lives frees only its delta (cheap), never the base (O(graph)).
+    pub fn shares_base(&self, other: &SessionGraph) -> bool {
+        Arc::ptr_eq(&self.base, &other.base)
     }
 
     /// Elements (nodes plus edges) changed after the base.

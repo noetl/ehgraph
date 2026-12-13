@@ -425,6 +425,53 @@ fn advanced_views_equal_fresh_rebuilds() {
     }
 }
 
+/// Background compaction (`SessionGraph::compacted`) rebuilds a view from itself:
+/// every read equals a fresh rebuild from the store at the same version, the delta
+/// is empty, and the compacted view keeps advancing like any rebuilt base.
+#[test]
+fn compacted_views_equal_fresh_rebuilds() {
+    for seed in [0x9E37_79B9_7F4A_7C15u64, 11, 4243] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut rng = Rng(seed);
+        let nodes = (0..12)
+            .map(|i| node_input(&mut rng, &format!("n{i:02}")))
+            .collect();
+        store.upsert(write(nodes, vec![], 1)).unwrap();
+        store.track_recent_commits(NS, true).unwrap();
+        let mut view = rebuild(&store);
+        let mut compactions = 0;
+        for step in 0..250i64 {
+            random_commit(&store, &mut rng, 1000 + step, false);
+            let (_, batches) = store
+                .changes_since(NS, view.version)
+                .unwrap()
+                .expect("ring covers the gap");
+            let fresh = rebuild(&store);
+            view = match view.advance(&batches, usize::MAX) {
+                Some(next) => next,
+                None => fresh.clone(),
+            };
+            if view.delta_len() > 0 && (rng.chance(25) || step % 50 == 49) {
+                let compacted = view.compacted().unwrap();
+                assert_eq!(compacted.delta_len(), 0, "seed {seed} step {step}");
+                assert_eq!(compacted.base_version(), view.version);
+                assert_eq!(compacted.resident_bytes, fresh.resident_bytes);
+                assert_same(
+                    &compacted,
+                    &fresh,
+                    &format!("compacted seed {seed} step {step}"),
+                );
+                // Also against the uncompacted view it came from.
+                assert_same(&compacted, &view, &format!("delta seed {seed} step {step}"));
+                compactions += 1;
+                view = compacted;
+            }
+        }
+        assert!(compactions > 10, "seed {seed}: {compactions} compactions");
+    }
+}
+
 fn batch(version: u64, ops: Vec<StoredOp>) -> Arc<ChangeBatch> {
     Arc::new(ChangeBatch {
         namespace: NS.into(),

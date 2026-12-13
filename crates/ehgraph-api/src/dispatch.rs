@@ -107,8 +107,11 @@ struct HeadInner {
     rebuilds_coalesced: AtomicU64,
     /// Compaction jobs queued or running.
     pending: AtomicU64,
-    /// The worker is inside a compaction (not idle on the queue).
-    running: AtomicBool,
+    /// Work items (compactions and retires) queued for the worker or being
+    /// processed by it. Raised by the sender before the item is queued, lowered
+    /// by the worker only after the item (and every view it holds) is dropped,
+    /// so `0` means the worker is idle with an empty queue.
+    busy: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -125,6 +128,23 @@ struct Slot {
     /// large to cache still raises it): nothing older may become the cached view,
     /// so a delayed publisher never moves the cache backwards after an eviction.
     min_version: u64,
+    /// Base version of the view that set `min_version`: at the floor's version
+    /// a view on an older base is below the floor too (a flatter base wins).
+    min_base: u64,
+}
+
+impl Slot {
+    /// Whether `view` is below the floor: older, or at the floor's version on an
+    /// older base.
+    fn below_floor(&self, view: &SessionGraph) -> bool {
+        (view.version, view.base_version()) < (self.min_version, self.min_base)
+    }
+
+    /// Raise the floor to `view` (call only when `view` is not below it).
+    fn raise_floor(&mut self, view: &SessionGraph) {
+        self.min_version = view.version;
+        self.min_base = view.base_version();
+    }
 }
 
 struct CompactJob {
@@ -139,6 +159,9 @@ enum Work {
     /// Views replaced in the cache whose drop may free a whole base (O(graph)):
     /// dropped here, off the request path and outside every lock.
     Retire(Vec<Arc<SessionGraph>>),
+    /// Arbitrary work, for tests (blocking or panicking jobs).
+    #[cfg(test)]
+    Run(Box<dyn FnOnce() + Send>),
 }
 
 struct Compactor {
@@ -246,16 +269,14 @@ impl HeadInner {
             slots.insert(namespace.to_string(), Slot::default());
         }
         let slot = slots.get_mut(namespace).expect("inserted above");
-        // Never older than the floor; at equal version the fresher base wins (a
-        // view on an older base must not replace one a compaction flattened).
-        if view.version < slot.min_version
-            || slot.view.as_ref().is_some_and(|cached| {
-                cached.version == view.version && cached.base_version() > view.base_version()
-            })
-        {
+        // Never below the floor: not older, and at equal version not on an older
+        // base (a view on an older base must not replace one a compaction
+        // flattened, nor fill the slot after such a view was evicted). The cached
+        // view, if any, always sits at the floor.
+        if slot.below_floor(view) {
             return slot.view.is_none();
         }
-        slot.min_version = view.version;
+        slot.raise_floor(view);
         if view.resident_bytes <= max_bytes {
             retired.extend(slot.view.replace(view.clone()));
         } else {
@@ -311,10 +332,10 @@ impl HeadInner {
             return vec![view];
         }
         if view.version >= cached.version {
-            if view.version < slot.min_version {
+            if slot.below_floor(&view) {
                 return vec![view];
             }
-            slot.min_version = view.version;
+            slot.raise_floor(&view);
             let mut old: Vec<_> = slot.view.replace(view).into_iter().collect();
             old.extend(slot.parked.take());
             return old;
@@ -350,6 +371,29 @@ impl HeadInner {
         }
     }
 
+    /// Run one work item on the worker thread. A panic anywhere in it (compaction,
+    /// `offer_compacted`, dropping retired views) is caught, so it never kills the
+    /// worker; `run_job`'s guard still clears the compaction flag and the pending
+    /// count. `busy` is lowered last, after the item and its views are dropped.
+    fn process(&self, work: Work) {
+        struct Busy<'a>(&'a AtomicU64);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _busy = Busy(&self.busy);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
+            Work::Compact(job) => self.run_job(job),
+            Work::Retire(views) => drop(views),
+            #[cfg(test)]
+            Work::Run(job) => job(),
+        }));
+        if outcome.is_err() {
+            tracing::warn!("head view worker job panicked");
+        }
+    }
+
     fn run_job(&self, job: CompactJob) {
         /// Clears the flag and the pending count however the job ends.
         struct Done<'a>(&'a HeadInner, &'a str);
@@ -360,16 +404,6 @@ impl HeadInner {
             }
         }
         let _done = Done(self, &job.namespace);
-        /// Marks the worker busy for the job (see `Drop for HeadViews`); set
-        /// before `stop` is read.
-        struct Running<'a>(&'a AtomicBool);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        self.running.store(true, Ordering::SeqCst);
-        let _running = Running(&self.running);
         // Shutdown, or the namespace was evicted / re-based while the job queued:
         // a result would only be discarded.
         if self.stop.load(Ordering::SeqCst) || !self.still_wanted(&job.namespace, &job.view) {
@@ -555,10 +589,7 @@ impl HeadViews {
                 .name("ehgraph-head-compact".into())
                 .spawn(move || {
                     for work in rx {
-                        match work {
-                            Work::Compact(job) => inner.run_job(job),
-                            Work::Retire(views) => drop(views),
-                        }
+                        inner.process(work);
                     }
                 });
             match spawned {
@@ -574,12 +605,17 @@ impl HeadViews {
                 }
             }
         }
-        match worker.as_ref().and_then(|w| w.jobs.as_ref()) {
-            Some(jobs) => jobs.try_send(work).map_err(|err| match err {
+        let Some(jobs) = worker.as_ref().and_then(|w| w.jobs.as_ref()) else {
+            return Err(work);
+        };
+        // Raised before the item is visible to the worker, which lowers it.
+        self.inner.busy.fetch_add(1, Ordering::SeqCst);
+        jobs.try_send(work).map_err(|err| {
+            self.inner.busy.fetch_sub(1, Ordering::SeqCst);
+            match err {
                 TrySendError::Full(work) | TrySendError::Disconnected(work) => work,
-            }),
-            None => Err(work),
-        }
+            }
+        })
     }
 
     /// Become the rebuild leader for `namespace`, or join the rebuild in flight.
@@ -679,20 +715,24 @@ impl HeadViews {
 }
 
 impl Drop for HeadViews {
-    /// Stop the worker: queued jobs are skipped and a running compaction gives up
-    /// at its next check. An idle worker is joined; one mid-compaction is
-    /// detached rather than waited for. Detaching is safe: the worker holds only
-    /// `Arc<HeadInner>` and view `Arc`s (never the store or the engine) and exits
-    /// right after the current compaction.
+    /// Stop the worker: queued compactions are skipped and a running one gives up
+    /// at its next check. The worker is joined only when it is idle with an empty
+    /// queue (`busy == 0`); while it has any work, a compaction or a retire
+    /// (dropping a replaced view can free a whole base), queued or in progress,
+    /// it is detached rather than waited for, so shutdown never stalls on it.
+    /// Detaching is safe: the worker holds only `Arc<HeadInner>` and view `Arc`s
+    /// (never the store or the engine) and exits once its queue is drained.
     fn drop(&mut self) {
-        // Pairs with `run_job` (sets `running`, then reads `stop`; both SeqCst):
-        // either we see it running and detach, or it sees `stop` and skips.
+        // `&mut self`: no `send` runs concurrently, so once the queue is closed
+        // `busy` only falls. `busy == 0` (SeqCst, lowered by the worker after the
+        // item is dropped) means nothing is queued or in progress, and the join
+        // returns as soon as the worker sees the closed queue.
         self.inner.stop.store(true, Ordering::SeqCst);
         let worker = lock(&self.worker).take();
         if let Some(mut worker) = worker {
             drop(worker.jobs.take());
             if let Some(thread) = worker.thread.take() {
-                if !self.inner.running.load(Ordering::SeqCst) {
+                if self.inner.busy.load(Ordering::SeqCst) == 0 {
                     let _ = thread.join();
                 }
             }
@@ -2477,6 +2517,108 @@ mod tests {
         assert_eq!((views.compactions(), views.compactions_skipped()), (1, 2));
         assert_eq!(views.cached("lab").unwrap().delta_len(), 0);
         assert_eq!(views.compactions_pending(), 0);
+    }
+
+    use super::Work;
+
+    /// Spin (up to 30 s) until `done`.
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_worker_is_busy_for_retires_too_and_only_then_idle() {
+        let views = HeadViews::default();
+        let retired = view(1, 50);
+        let weak = Arc::downgrade(&retired);
+        assert!(views.send(Work::Retire(vec![retired])).is_ok());
+        // `busy` falls to 0 only after the retired view is dropped.
+        eventually("retire processed", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn drop_detaches_a_worker_busy_with_a_retire() {
+        let views = HeadViews::default();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        // Stands in for a slow retire: holds the worker until released.
+        let slow = Work::Run(Box::new(move || {
+            let _ = started.send(());
+            let _ = released.recv();
+        }));
+        assert!(views.send(slow).is_ok());
+        running.recv().unwrap();
+        let retired = view(1, 50);
+        let weak = Arc::downgrade(&retired);
+        assert!(views.send(Work::Retire(vec![retired])).is_ok());
+        assert_eq!(views.inner.busy.load(Ordering::SeqCst), 2);
+        let inner = views.inner.clone();
+        // Drop returns while the worker is still busy (it would hang if it joined).
+        let (dropped, done) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(views);
+            let _ = dropped.send(());
+        });
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("drop joined a busy worker");
+        assert!(weak.strong_count() > 0, "retire still queued");
+        // The detached worker drains its queue and exits.
+        release.send(()).unwrap();
+        eventually("retire drained", || weak.strong_count() == 0);
+        eventually("worker idle", || inner.busy.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn a_panicking_job_neither_kills_the_worker_nor_sticks_its_flags() {
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        assert!(views.send(Work::Run(Box::new(|| panic!("boom")))).is_ok());
+        let retired = view(1, 2);
+        let weak = Arc::downgrade(&retired);
+        assert!(views.send(Work::Retire(vec![retired])).is_ok());
+        eventually("worker survived", || weak.strong_count() == 0);
+        eventually("worker idle", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        // Still serving: a later compaction runs and clears its flags.
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        views.publish("lab", &v2, max);
+        lock(&views.inner.slots).get_mut("lab").unwrap().compacting = true;
+        views.inner.pending.fetch_add(1, Ordering::SeqCst);
+        let job = super::CompactJob {
+            namespace: "lab".into(),
+            view: v2.clone(),
+            max_bytes: max,
+        };
+        assert!(views.send(Work::Compact(job)).is_ok());
+        assert!(views.wait_idle());
+        assert_eq!(views.compactions(), 1);
+        assert!(!lock(&views.inner.slots)["lab"].compacting);
+    }
+
+    #[test]
+    fn at_the_floor_version_an_older_base_is_below_the_floor() {
+        let v5 = view(5, 1);
+        let v6_on_5 = advanced(&v5, 1, 1);
+        assert_eq!((v6_on_5.version, v6_on_5.base_version()), (6, 5));
+        let max = v6_on_5.resident_bytes.max(v5.resident_bytes);
+        let views = HeadViews::default();
+        // A flat v6 too big to cache evicts and sets the floor to (6, 6).
+        assert!(views.publish("lab", &view(6, 200), max));
+        // A same-version view on an older base may not fill the slot.
+        assert!(views.publish("lab", &v6_on_5, max));
+        assert_eq!(cached_version(&views), None);
+        // A flat v6 that fits may.
+        assert!(!views.publish("lab", &view(6, 1), max));
+        assert_eq!(cached_version(&views), Some(6));
     }
 
     #[test]

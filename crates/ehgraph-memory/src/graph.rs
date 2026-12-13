@@ -214,6 +214,12 @@ impl SessionGraph {
         self.base_version
     }
 
+    /// Whether `self` and `other` sit on the same flat base, so dropping one while
+    /// the other lives frees only its delta (cheap), never the base (O(graph)).
+    pub fn shares_base(&self, other: &SessionGraph) -> bool {
+        Arc::ptr_eq(&self.base, &other.base)
+    }
+
     /// Elements (nodes plus edges) changed after the base.
     pub fn delta_len(&self) -> usize {
         self.delta.len()

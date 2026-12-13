@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -112,21 +112,19 @@ struct HeadInner {
     stop: AtomicBool,
 }
 
-/// One namespace in the cache. A slot may exist without a view while its
-/// compaction is in flight, so the "one compaction per namespace" flag survives
-/// an eviction.
+/// One namespace in the cache. A slot outlives its view (it is never removed),
+/// so the version floor and the "one compaction per namespace" flag survive an
+/// eviction; without a view it is a few words.
 #[derive(Default)]
 struct Slot {
     view: Option<Arc<SessionGraph>>,
     compacting: bool,
     /// A compacted view older than `view`, waiting to be caught up by a read.
     parked: Option<Arc<SessionGraph>>,
-}
-
-impl Slot {
-    fn is_empty(&self) -> bool {
-        self.view.is_none() && self.parked.is_none() && !self.compacting
-    }
+    /// Newest version ever accepted for the namespace, cached or not (a view too
+    /// large to cache still raises it): nothing older may become the cached view,
+    /// so a delayed publisher never moves the cache backwards after an eviction.
+    min_version: u64,
 }
 
 struct CompactJob {
@@ -135,8 +133,16 @@ struct CompactJob {
     max_bytes: u64,
 }
 
+/// Work for the background thread.
+enum Work {
+    Compact(CompactJob),
+    /// Views replaced in the cache whose drop may free a whole base (O(graph)):
+    /// dropped here, off the request path and outside every lock.
+    Retire(Vec<Arc<SessionGraph>>),
+}
+
 struct Compactor {
-    jobs: Option<SyncSender<CompactJob>>,
+    jobs: Option<SyncSender<Work>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -226,76 +232,105 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HeadInner {
-    /// See [`HeadViews::publish`].
-    fn publish(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) -> bool {
+    /// See [`HeadViews::publish`]. Views it removes from the slot are moved into
+    /// `retired`, for the caller to drop after the lock is released.
+    fn publish(
+        &self,
+        namespace: &str,
+        view: &Arc<SessionGraph>,
+        max_bytes: u64,
+        retired: &mut Vec<Arc<SessionGraph>>,
+    ) -> bool {
         let mut slots = lock(&self.slots);
-        // Newer version wins; at equal version the fresher base wins (a view on an
-        // older base must not replace one a compaction already flattened).
-        if slots
-            .get(namespace)
-            .and_then(|slot| slot.view.as_ref())
-            .is_some_and(|cached| {
-                cached.version > view.version
-                    || (cached.version == view.version
-                        && cached.base_version() > view.base_version())
+        if !slots.contains_key(namespace) {
+            slots.insert(namespace.to_string(), Slot::default());
+        }
+        let slot = slots.get_mut(namespace).expect("inserted above");
+        // Never older than the floor; at equal version the fresher base wins (a
+        // view on an older base must not replace one a compaction flattened).
+        if view.version < slot.min_version
+            || slot.view.as_ref().is_some_and(|cached| {
+                cached.version == view.version && cached.base_version() > view.base_version()
             })
         {
-            return false;
+            return slot.view.is_none();
         }
-        let slot = slots.entry(namespace.to_string()).or_default();
-        if slot
-            .parked
-            .as_ref()
-            .is_some_and(|parked| parked.version <= view.base_version())
-        {
-            // The new view's base is at least as fresh: nothing to catch up.
-            slot.parked = None;
-        }
+        slot.min_version = view.version;
         if view.resident_bytes <= max_bytes {
-            slot.view = Some(view.clone());
-            false
+            retired.extend(slot.view.replace(view.clone()));
         } else {
-            slot.view = None;
-            slot.parked = None;
-            if slot.is_empty() {
-                slots.remove(namespace);
-            }
-            true
+            retired.extend(slot.view.take());
         }
+        // Keep a parked view only while it is still worth catching up (newer than
+        // the cached base) and still fits beside the cached view.
+        let keep_parked = slot.parked.as_ref().is_some_and(|parked| {
+            slot.view.as_ref().is_some_and(|cached| {
+                parked.version > cached.base_version()
+                    && cached.resident_bytes.saturating_add(parked.resident_bytes) <= max_bytes
+            })
+        });
+        if !keep_parked {
+            retired.extend(slot.parked.take());
+        }
+        slot.view.is_none()
     }
 
     /// Publish a background-compacted view, newest wins; the cache never moves
     /// backwards. No newer than the cached base: discarded. At the cached version
-    /// (or newer): replaces it if it fits. Older: parked for the next read to
-    /// catch up, but only if cached plus parked fit `max_bytes` together (else
-    /// discarded and counted as skipped).
+    /// (never below the slot's floor): replaces it if it fits. Older: parked for
+    /// the next read to catch up (its result is published, floor-checked), but
+    /// only if cached plus parked fit `max_bytes` together (else discarded and
+    /// counted as skipped). Replaced and discarded views are dropped after the
+    /// lock is released (this runs on the worker thread).
     fn offer_compacted(&self, namespace: &str, view: Arc<SessionGraph>, max_bytes: u64) {
         if view.resident_bytes > max_bytes {
             return;
         }
-        let mut slots = lock(&self.slots);
-        let Some(slot) = slots.get_mut(namespace) else {
-            return;
+        let garbage = {
+            let mut slots = lock(&self.slots);
+            self.offer_locked(slots.get_mut(namespace), view, max_bytes)
+        };
+        drop(garbage);
+    }
+
+    /// [`HeadInner::offer_compacted`] under the slots lock; returns the views to
+    /// drop once it is released.
+    fn offer_locked(
+        &self,
+        slot: Option<&mut Slot>,
+        view: Arc<SessionGraph>,
+        max_bytes: u64,
+    ) -> Vec<Arc<SessionGraph>> {
+        let Some(slot) = slot else {
+            return vec![view];
         };
         let Some(cached) = slot.view.as_ref() else {
-            return;
+            return vec![view];
         };
         if view.version <= cached.base_version() {
-            return;
+            return vec![view];
         }
         if view.version >= cached.version {
-            slot.view = Some(view);
-            slot.parked = None;
-        } else if slot
+            if view.version < slot.min_version {
+                return vec![view];
+            }
+            slot.min_version = view.version;
+            let mut old: Vec<_> = slot.view.replace(view).into_iter().collect();
+            old.extend(slot.parked.take());
+            return old;
+        }
+        if slot
             .parked
             .as_ref()
-            .is_none_or(|parked| parked.version < view.version)
+            .is_some_and(|parked| parked.version >= view.version)
         {
-            if cached.resident_bytes.saturating_add(view.resident_bytes) <= max_bytes {
-                slot.parked = Some(view);
-            } else {
-                self.compactions_skipped.fetch_add(1, Ordering::Relaxed);
-            }
+            return vec![view];
+        }
+        if cached.resident_bytes.saturating_add(view.resident_bytes) <= max_bytes {
+            slot.parked.replace(view).into_iter().collect()
+        } else {
+            self.compactions_skipped.fetch_add(1, Ordering::Relaxed);
+            vec![view]
         }
     }
 
@@ -308,14 +343,10 @@ impl HeadInner {
             .is_some_and(|cached| cached.base_version() <= view.base_version())
     }
 
-    /// Clear the namespace's compaction flag (and drop an empty slot).
+    /// Clear the namespace's compaction flag.
     fn end_compaction(&self, namespace: &str) {
-        let mut slots = lock(&self.slots);
-        if let Some(slot) = slots.get_mut(namespace) {
+        if let Some(slot) = lock(&self.slots).get_mut(namespace) {
             slot.compacting = false;
-            if slot.is_empty() {
-                slots.remove(namespace);
-            }
         }
     }
 
@@ -439,9 +470,28 @@ impl HeadViews {
     /// the cached one changes nothing, whether it fits `max_bytes` or not, so an
     /// older oversized candidate never evicts a newer cached view. A view not
     /// older than the cached one replaces it if it fits, and removes it if it
-    /// does not. `true` when this left the namespace with no cached view.
+    /// does not; either way it raises the namespace's version floor, so no older
+    /// view is cached afterwards. `true` when the namespace has no cached view.
+    ///
+    /// Replaced views are dropped outside the lock; one on another base than
+    /// `view` (its drop may free a whole graph) goes to the background thread.
     fn publish(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) -> bool {
-        self.inner.publish(namespace, view, max_bytes)
+        let mut retired = Vec::new();
+        let empty = self.inner.publish(namespace, view, max_bytes, &mut retired);
+        self.retire(retired, Some(view));
+        empty
+    }
+
+    /// Drop `views` off the request path: those on `keep`'s base free only a
+    /// delta and are dropped here; the rest are handed to the background thread
+    /// (dropped here only if it cannot take them). Call with no lock held.
+    fn retire(&self, mut views: Vec<Arc<SessionGraph>>, keep: Option<&SessionGraph>) {
+        if let Some(keep) = keep {
+            views.retain(|old| !old.shares_base(keep));
+        }
+        if !views.is_empty() {
+            let _ = self.send(Work::Retire(views));
+        }
     }
 
     /// Take the parked compacted view of `namespace`, for the caller to catch up.
@@ -483,27 +533,32 @@ impl HeadViews {
             view: view.clone(),
             max_bytes,
         };
-        if !self.enqueue(job) {
+        if let Err(job) = self.send(Work::Compact(job)) {
             self.inner
                 .compactions_skipped
                 .fetch_add(1, Ordering::Relaxed);
             self.inner.end_compaction(namespace);
             self.inner.pending.fetch_sub(1, Ordering::SeqCst);
+            drop(job);
         }
     }
 
-    /// Hand `job` to the worker, starting it on first use. `false` when the queue
-    /// is full or the worker cannot run.
-    fn enqueue(&self, job: CompactJob) -> bool {
+    /// Hand `work` to the worker, starting it on first use. Gives it back when
+    /// the queue is full or the worker cannot run (it is never dropped while the
+    /// worker lock is held).
+    fn send(&self, work: Work) -> Result<(), Work> {
         let mut worker = lock(&self.worker);
         if worker.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<CompactJob>(COMPACT_QUEUE);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(COMPACT_QUEUE);
             let inner = self.inner.clone();
             let spawned = std::thread::Builder::new()
                 .name("ehgraph-head-compact".into())
                 .spawn(move || {
-                    for job in rx {
-                        inner.run_job(job);
+                    for work in rx {
+                        match work {
+                            Work::Compact(job) => inner.run_job(job),
+                            Work::Retire(views) => drop(views),
+                        }
                     }
                 });
             match spawned {
@@ -515,13 +570,15 @@ impl HeadViews {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "head view compaction worker did not start");
-                    return false;
+                    return Err(work);
                 }
             }
         }
         match worker.as_ref().and_then(|w| w.jobs.as_ref()) {
-            Some(jobs) => jobs.try_send(job).is_ok(),
-            None => false,
+            Some(jobs) => jobs.try_send(work).map_err(|err| match err {
+                TrySendError::Full(work) | TrySendError::Disconnected(work) => work,
+            }),
+            None => Err(work),
         }
     }
 
@@ -1476,10 +1533,22 @@ impl Engine {
     fn advance_cached(&self, namespace: &str) -> Result<Option<Arc<SessionGraph>>, EhError> {
         // A background compaction finished behind head: catch it up and prefer
         // it (a small delta over a fresh base). On a ring gap, use the cached view.
+        // A parked view that is not used holds the only reference to its base:
+        // retire it to the background thread instead of dropping it here.
         if let Some(parked) = self.head_views.take_parked(namespace) {
-            if let Some((_, batches)) = self.store.changes_since(namespace, parked.version)? {
-                if let Some(view) = parked.advance(&batches, parked.delta_limit()) {
-                    if !batches.is_empty() {
+            let caught_up = match self.store.changes_since(namespace, parked.version) {
+                Ok(Some((_, batches))) => parked
+                    .advance(&batches, parked.delta_limit())
+                    .map(|view| (view, !batches.is_empty())),
+                Ok(None) => None,
+                Err(err) => {
+                    self.head_views.retire(vec![parked], None);
+                    return Err(err);
+                }
+            };
+            match caught_up {
+                Some((view, advanced)) => {
+                    if advanced {
                         self.head_views
                             .inner
                             .advances
@@ -1487,6 +1556,7 @@ impl Engine {
                     }
                     return Ok(Some(self.publish_view(namespace, Arc::new(view))));
                 }
+                None => self.head_views.retire(vec![parked], None),
             }
         }
         let Some(cached) = self.head_views.cached(namespace) else {
@@ -2295,6 +2365,86 @@ mod tests {
         views.inner.offer_compacted("lab", c2, max);
         assert!(views.take_parked("lab").is_some());
         assert_eq!(views.compactions_skipped(), 1);
+    }
+
+    #[test]
+    fn publish_drops_a_parked_view_that_no_longer_fits() {
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        let v3 = advanced(&v2, 1, 2);
+        let v4 = advanced(&v3, 1, 2);
+        let c2 = Arc::new(v2.compacted().unwrap());
+        assert!(v4.resident_bytes > v3.resident_bytes);
+        // Room for v3 + c2 but not v4 + c2.
+        let max = v3.resident_bytes + c2.resident_bytes;
+        assert!(v4.resident_bytes <= max);
+        let views = HeadViews::default();
+        views.publish("lab", &v3, max);
+        views.inner.offer_compacted("lab", c2.clone(), max);
+        assert_eq!(views.bytes(), v3.resident_bytes + c2.resident_bytes);
+        // A bigger view on the same base: the parked view no longer fits beside it.
+        views.publish("lab", &v4, max);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &v4));
+        assert!(views.take_parked("lab").is_none());
+        assert!(views.bytes() <= max);
+
+        // With room for both, the parked view survives the publish.
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        views.publish("lab", &v3, max);
+        views.inner.offer_compacted("lab", c2.clone(), max);
+        views.publish("lab", &v4, max);
+        assert!(Arc::ptr_eq(&views.take_parked("lab").unwrap(), &c2));
+    }
+
+    #[test]
+    fn the_version_floor_survives_an_eviction() {
+        let small = view(5, 1);
+        let max = small.resident_bytes;
+        let views = HeadViews::default();
+        views.publish("lab", &small, max);
+        // A newer view too big to cache empties the slot but raises the floor.
+        assert!(views.publish("lab", &view(6, 200), max));
+        assert_eq!(cached_version(&views), None);
+        // A delayed older publisher cannot cache an older version now.
+        assert!(
+            views.publish("lab", &view(5, 1), max),
+            "refused, still empty"
+        );
+        assert_eq!(cached_version(&views), None);
+        // Nor can a compaction (nothing cached to replace or park beside).
+        views
+            .inner
+            .offer_compacted("lab", Arc::new(small.compacted().unwrap()), max);
+        assert_eq!(cached_version(&views), None);
+        assert!(views.take_parked("lab").is_none());
+        // The floor outlives the compaction flag too.
+        views.inner.end_compaction("lab");
+        assert_eq!(lock(&views.inner.slots)["lab"].min_version, 6);
+        // At or above the floor: cached again.
+        assert!(!views.publish("lab", &view(6, 1), max));
+        assert_eq!(cached_version(&views), Some(6));
+    }
+
+    #[test]
+    fn replaced_bases_are_dropped_off_the_request_thread() {
+        let max = u64::MAX;
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        let views = HeadViews::default();
+        views.publish("lab", &v2, max);
+        let old_base = Arc::downgrade(&v2);
+        drop(v2);
+        // A view on another base replaces it: the old one goes to the worker.
+        let c2 = Arc::new(view(2, 2).compacted().unwrap());
+        views.publish("lab", &c2, max);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while old_base.strong_count() > 0 {
+            assert!(std::time::Instant::now() < deadline, "never dropped");
+            std::thread::yield_now();
+        }
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &c2));
+        drop(v1);
     }
 
     #[test]

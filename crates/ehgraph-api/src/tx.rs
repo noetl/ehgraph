@@ -30,8 +30,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ehgraph_core::{EhError, Envelope, ErrorCode, Expect};
-use ehgraph_cypher::{Changes, Footprint, TxState};
+use ehgraph_core::{ChangeBatch, EhError, Envelope, ErrorCode, Expect};
+use ehgraph_cypher::{Changes, ConflictPath, Footprint, TxState};
 use ehgraph_memory::SessionGraph;
 use ehgraph_store::{MaterializedGraph, TxRequest};
 use serde::Deserialize;
@@ -52,12 +52,28 @@ pub struct TxRegistry {
     txs: Mutex<HashMap<String, Arc<Mutex<Tx>>>>,
     seq: AtomicU64,
     ids: RandomState,
+    /// Commit-time conflict checks answered from the recent commits only.
+    conflict_indexed: AtomicU64,
+    /// Commit-time conflict checks that scanned the whole head graph.
+    conflict_full_scan: AtomicU64,
 }
 
 impl TxRegistry {
     /// Number of open transactions.
     pub fn open(&self) -> usize {
         self.txs.lock().map(|txs| txs.len()).unwrap_or(0)
+    }
+
+    /// Commit-time conflict checks (head moved past the snapshot) answered from
+    /// the commits after the snapshot, without scanning the head graph.
+    pub fn conflict_checks_indexed(&self) -> u64 {
+        self.conflict_indexed.load(Ordering::Relaxed)
+    }
+
+    /// Commit-time conflict checks that scanned the whole head graph (the
+    /// commits after the snapshot were not all kept, or the delta was large).
+    pub fn conflict_checks_full_scan(&self) -> u64 {
+        self.conflict_full_scan.load(Ordering::Relaxed)
     }
 
     /// Drop transactions whose idle deadline passed. Busy ones are left alone.
@@ -191,11 +207,21 @@ impl Engine {
         }
         let since = c.base.version;
         let conflict: RefCell<Option<EhError>> = RefCell::new(None);
-        let validate = |head: &MaterializedGraph| -> Result<(), EhError> {
+        let validate = |head: &MaterializedGraph,
+                        history: Option<&[&ChangeBatch]>|
+         -> Result<(), EhError> {
             if head.version == since {
                 return Ok(());
             }
-            match c.footprint.conflict(since, c.base, head) {
+            // Only what the commits after the snapshot changed, when the store
+            // still has them all; the exact full scan otherwise (same answer).
+            let (found, path) = c.footprint.conflict_checked(since, c.base, head, history);
+            let counter = match path {
+                ConflictPath::Indexed => &self.txs.conflict_indexed,
+                ConflictPath::FullScan => &self.txs.conflict_full_scan,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            match found {
                 None => Ok(()),
                 Some(why) => {
                     let err = EhError::new(
@@ -218,7 +244,7 @@ impl Engine {
             execution_id: c.execution_id.to_string(),
             ts_ms: c.ts_ms,
         };
-        match self.store.transact(request, &validate) {
+        match self.store.transact_with_history(request, since, &validate) {
             Ok(outcome) => {
                 let writes = if c.changes.is_empty() {
                     Vec::new()

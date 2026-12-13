@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ehgraph_core::{Edge, Node, PropValue};
+use ehgraph_core::{ChangeBatch, Edge, Node, PropValue, StoredOp};
 use ehgraph_cypher::{execute, parse, ExecOptions, Val};
 use ehgraph_memory::SessionGraph;
 use ehgraph_store::MaterializedGraph;
@@ -395,6 +395,84 @@ fn fp(out_of: &[&str], in_of: &[&str]) -> ehgraph_cypher::Footprint {
     }
 }
 
+/// The batches `since + 1 ..= head.version` a store would have recorded to
+/// reach `head`: one upsert op per element whose `version_updated` is that
+/// version (what `conflict_indexed` reads is which ids each batch names).
+fn history(since: u64, head: &MaterializedGraph) -> Vec<ChangeBatch> {
+    (since + 1..=head.version)
+        .map(|v| ChangeBatch {
+            namespace: "lab".into(),
+            graph_version: v,
+            idempotency_key: None,
+            body_hash: String::new(),
+            source: "t".into(),
+            execution_id: "t".into(),
+            ts_ms: 0,
+            ops: head
+                .nodes
+                .values()
+                .filter(|n| n.version_updated == v)
+                .map(|n| StoredOp::UpsertNode { node: n.clone() })
+                .chain(
+                    head.edges
+                        .values()
+                        .filter(|e| e.version_updated == v)
+                        .map(|e| StoredOp::UpsertEdge { edge: e.clone() }),
+                )
+                .collect(),
+        })
+        .collect()
+}
+
+/// `Footprint::conflict` (the oracle), asserting that the indexed check and
+/// `conflict_with` give the exact same answer (same element, same message).
+trait Checked {
+    fn checked(
+        &self,
+        since: u64,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+    ) -> Option<String>;
+}
+
+impl Checked for ehgraph_cypher::Footprint {
+    fn checked(
+        &self,
+        since: u64,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+    ) -> Option<String> {
+        let full = self.conflict(since, snapshot, head);
+        let batches = history(since, head);
+        let refs: Vec<&ChangeBatch> = batches.iter().collect();
+        assert_eq!(
+            self.conflict_indexed(since, snapshot, head, &refs),
+            Ok(full.clone()),
+            "indexed check disagrees with the full scan for {self:?}"
+        );
+        assert_eq!(
+            self.conflict_checked(since, snapshot, head, Some(&refs)),
+            (full.clone(), ehgraph_cypher::ConflictPath::Indexed)
+        );
+        assert_eq!(
+            self.conflict_checked(since, snapshot, head, None),
+            (full.clone(), ehgraph_cypher::ConflictPath::FullScan)
+        );
+        // A history that is not exactly `since + 1 ..= head` is refused.
+        if !refs.is_empty() {
+            assert_eq!(
+                self.conflict_indexed(since, snapshot, head, &refs[1..]),
+                Err(ehgraph_cypher::Fallback::History)
+            );
+            assert_eq!(
+                self.conflict_checked(since, snapshot, head, Some(&refs[1..])),
+                (full.clone(), ehgraph_cypher::ConflictPath::FullScan)
+            );
+        }
+        full
+    }
+}
+
 fn at(mut n: Node, version: u64) -> Node {
     n.version_updated = version;
     n
@@ -422,15 +500,15 @@ fn a_node_activated_at_a_read_adjacency_is_a_conflict() {
         vec![ab],
     );
     let why = fp(&["a"], &[])
-        .conflict(1, &snapshot, &head)
+        .checked(1, &snapshot, &head)
         .expect("conflict");
     assert!(
         why.contains("edge:a:R:b") && why.contains("node b"),
         "{why}"
     );
-    assert!(fp(&[], &["b"]).conflict(1, &snapshot, &head).is_some());
-    assert_eq!(fp(&["z"], &["a"]).conflict(1, &snapshot, &head), None);
-    assert_eq!(fp(&[], &[]).conflict(1, &snapshot, &head), None);
+    assert!(fp(&[], &["b"]).checked(1, &snapshot, &head).is_some());
+    assert_eq!(fp(&["z"], &["a"]).checked(1, &snapshot, &head), None);
+    assert_eq!(fp(&[], &[]).checked(1, &snapshot, &head), None);
 }
 
 /// Reactivation and deactivation of an existing endpoint, both directions.
@@ -457,12 +535,12 @@ fn an_endpoint_changing_activity_is_a_conflict_for_the_far_adjacency() {
     .unwrap();
     let head =
         MaterializedGraph::from_elements(2, nodes(at(node("b", "N", &[]), 2)), edges.clone());
-    assert!(fp(&["a"], &[]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&[], &["c"]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&["b"], &[]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["a"], &[]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["c"]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&["b"], &[]).checked(1, &snapshot, &head).is_some());
     // a's incoming and c's outgoing adjacency are not reached by b's edges.
     assert_eq!(
-        fp(&["c", "z"], &["a", "z"]).conflict(1, &snapshot, &head),
+        fp(&["c", "z"], &["a", "z"]).checked(1, &snapshot, &head),
         None
     );
 
@@ -475,12 +553,12 @@ fn an_endpoint_changing_activity_is_a_conflict_for_the_far_adjacency() {
     .unwrap();
     let head = MaterializedGraph::from_elements(2, nodes(at(inactive_b, 2)), edges);
     let why = fp(&["a"], &[])
-        .conflict(1, &snapshot, &head)
+        .checked(1, &snapshot, &head)
         .expect("conflict");
     assert!(why.contains("untraversable"), "{why}");
-    assert!(fp(&[], &["c"]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["c"]).checked(1, &snapshot, &head).is_some());
     assert_eq!(
-        fp(&["c", "z"], &["a", "z"]).conflict(1, &snapshot, &head),
+        fp(&["c", "z"], &["a", "z"]).checked(1, &snapshot, &head),
         None
     );
 }
@@ -508,13 +586,13 @@ fn an_edge_moved_away_from_a_read_adjacency_is_a_conflict() {
     moved.dst = "z".into();
     moved.version_updated = 2;
     let head = MaterializedGraph::from_elements(2, nodes(), vec![moved]);
-    assert!(fp(&["a"], &[]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&[], &["b"]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&["c"], &[]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&[], &["z"]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["a"], &[]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["b"]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&["c"], &[]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["z"]).checked(1, &snapshot, &head).is_some());
     // Wrong direction at every endpoint: no conflict.
     assert_eq!(
-        fp(&["b", "z"], &["a", "c"]).conflict(1, &snapshot, &head),
+        fp(&["b", "z"], &["a", "c"]).checked(1, &snapshot, &head),
         None
     );
 }
@@ -552,10 +630,10 @@ fn an_untraversable_snapshot_edge_moved_elsewhere_is_not_a_conflict() {
         vec![inactive],
     ))
     .unwrap();
-    assert_eq!(fp(&["a"], &["b"]).conflict(1, &snapshot, &head), None);
+    assert_eq!(fp(&["a"], &["b"]).checked(1, &snapshot, &head), None);
     // Its new endpoints still conflict.
-    assert!(fp(&["c"], &[]).conflict(1, &snapshot, &head).is_some());
-    assert!(fp(&[], &["d"]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["c"], &[]).checked(1, &snapshot, &head).is_some());
+    assert!(fp(&[], &["d"]).checked(1, &snapshot, &head).is_some());
 
     // Active e: a->b with an inactive endpoint in the snapshot (b, which stays
     // inactive in head, so only the edge changed).
@@ -567,7 +645,7 @@ fn an_untraversable_snapshot_edge_moved_elsewhere_is_not_a_conflict() {
     .unwrap();
     let head_b_inactive = MaterializedGraph::from_elements(2, nodes(&["b"]), vec![moved]);
     assert_eq!(
-        fp(&["a"], &["b"]).conflict(1, &snapshot, &head_b_inactive),
+        fp(&["a"], &["b"]).checked(1, &snapshot, &head_b_inactive),
         None
     );
 
@@ -575,7 +653,7 @@ fn an_untraversable_snapshot_edge_moved_elsewhere_is_not_a_conflict() {
     let snapshot =
         SessionGraph::from_materialized(&MaterializedGraph::from_elements(1, nodes(&[]), vec![e]))
             .unwrap();
-    assert!(fp(&["a"], &[]).conflict(1, &snapshot, &head).is_some());
+    assert!(fp(&["a"], &[]).checked(1, &snapshot, &head).is_some());
 }
 
 /// Review finding (P3): an endpoint changing activity only conflicts through an
@@ -601,7 +679,7 @@ fn an_endpoint_activity_change_behind_an_untraversable_edge_is_not_a_conflict() 
         vec![node("a", "N", &[]), reactivated_b.clone()],
         vec![ab],
     );
-    assert_eq!(fp(&["a"], &[]).conflict(1, &snapshot, &head), None);
+    assert_eq!(fp(&["a"], &[]).checked(1, &snapshot, &head), None);
 
     // Active edge a->b, a inactive in both views; b reactivated.
     let mut inactive_a = node("a", "N", &[]);
@@ -614,7 +692,7 @@ fn an_endpoint_activity_change_behind_an_untraversable_edge_is_not_a_conflict() 
     ))
     .unwrap();
     let head = MaterializedGraph::from_elements(2, vec![inactive_a, reactivated_b], vec![ab]);
-    assert_eq!(fp(&["a"], &[]).conflict(1, &snapshot, &head), None);
+    assert_eq!(fp(&["a"], &[]).checked(1, &snapshot, &head), None);
 
     // A node created inactive at a dangling endpoint: nothing became traversable.
     let ab = edge("a", "R", "b");
@@ -628,5 +706,76 @@ fn an_endpoint_activity_change_behind_an_untraversable_edge_is_not_a_conflict() 
     created.version_created = 2;
     created.active = false;
     let head = MaterializedGraph::from_elements(2, vec![node("a", "N", &[]), created], vec![ab]);
-    assert_eq!(fp(&["a"], &["b"]).conflict(1, &snapshot, &head), None);
+    assert_eq!(fp(&["a"], &["b"]).checked(1, &snapshot, &head), None);
+}
+
+/// Review finding: toggling a hub would pull all its edges into the indexed
+/// check's candidate set from a one-op history; past the budget it falls back to
+/// the exact full scan, with the identical answer.
+#[test]
+fn a_hub_toggle_over_the_indexed_budget_falls_back_to_the_full_scan() {
+    let leaves: Vec<String> = (0..500).map(|i| format!("l{i:03}")).collect();
+    let nodes = |hub: Node| {
+        let mut v: Vec<Node> = leaves.iter().map(|id| node(id, "N", &[])).collect();
+        v.push(hub);
+        v.push(node("z", "N", &[]));
+        v
+    };
+    let edges: Vec<Edge> = leaves.iter().map(|l| edge("h", "R", l)).collect();
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        nodes(node("h", "N", &[])),
+        edges.clone(),
+    ))
+    .unwrap();
+    let mut inactive_h = at(node("h", "N", &[]), 2);
+    inactive_h.active = false;
+    let head = MaterializedGraph::from_elements(2, nodes(inactive_h), edges);
+    let batches = history(1, &head);
+    assert_eq!(batches[0].ops.len(), 1, "one op: the hub");
+    let refs: Vec<&ChangeBatch> = batches.iter().collect();
+    for f in [fp(&[], &["l250"]), fp(&["z"], &["z"])] {
+        let full = f.conflict(1, &snapshot, &head);
+        assert_eq!(
+            f.conflict_indexed(1, &snapshot, &head, &refs),
+            Err(ehgraph_cypher::Fallback::Budget)
+        );
+        assert_eq!(
+            f.conflict_checked(1, &snapshot, &head, Some(&refs)),
+            (full, ehgraph_cypher::ConflictPath::FullScan)
+        );
+    }
+    let why = fp(&[], &["l250"])
+        .conflict(1, &snapshot, &head)
+        .expect("conflict");
+    assert!(why.contains("untraversable"), "{why}");
+    assert_eq!(fp(&["z"], &["z"]).conflict(1, &snapshot, &head), None);
+}
+
+/// The indexed check reports an op naming an element missing from head (it can
+/// not prove the delta complete) instead of guessing.
+#[test]
+fn an_indexed_check_with_an_inconsistent_history_falls_back() {
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        vec![node("a", "N", &[])],
+        vec![],
+    ))
+    .unwrap();
+    let head = MaterializedGraph::from_elements(2, vec![at(node("a", "N", &[]), 2)], vec![]);
+    let mut batches = history(1, &head);
+    batches[0].ops.push(StoredOp::DeactivateEdge {
+        id: "ghost".into(),
+        ts_ms: 0,
+    });
+    let refs: Vec<&ChangeBatch> = batches.iter().collect();
+    let f = fp(&["a"], &[]);
+    assert_eq!(
+        f.conflict_indexed(1, &snapshot, &head, &refs),
+        Err(ehgraph_cypher::Fallback::Missing("ghost".into()))
+    );
+    assert_eq!(
+        f.conflict_with(1, &snapshot, &head, Some(&refs)),
+        f.conflict(1, &snapshot, &head)
+    );
 }

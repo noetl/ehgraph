@@ -20,6 +20,6 @@ pub use arrow_batch::{batch_memory_size, edges_to_batch, nodes_to_batch};
 pub use state::{KeyLimits, KeyWindow, MaterializedGraph};
 pub use store::{
     BackupNamespace, BackupPlan, CommitsSince, CompactCrash, CompactionReport, DeactivateRequest,
-    NsSummary, SnapshotInfo, Store, StoreConfig, TxRequest, VersionInfo, WriteOutcome,
-    RECENT_COMMITS_MAX, RECENT_COMMITS_MAX_BYTES, RECENT_COMMITS_TOTAL_MAX_BYTES,
+    HistoryValidate, NsSummary, SnapshotInfo, Store, StoreConfig, TxRequest, VersionInfo,
+    WriteOutcome, RECENT_COMMITS_MAX, RECENT_COMMITS_MAX_BYTES, RECENT_COMMITS_TOTAL_MAX_BYTES,
 };

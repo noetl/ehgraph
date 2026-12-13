@@ -70,6 +70,15 @@ pub fn render(engine: &Engine, mode: &str) -> String {
         "ehgraph_head_view_advances_total{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
         engine.head_views.advances()
     ));
+    out.push_str("# TYPE ehgraph_tx_conflict_checks_total counter\n");
+    for (path, value) in [
+        ("indexed", engine.txs.conflict_checks_indexed()),
+        ("full_scan", engine.txs.conflict_checks_full_scan()),
+    ] {
+        out.push_str(&format!(
+            "ehgraph_tx_conflict_checks_total{{instance_id=\"{instance}\",domain=\"{domain}\",path=\"{path}\"}} {value}\n"
+        ));
+    }
     out.push_str("# TYPE ehgraph_budget_bytes gauge\n");
     for (kind, value) in [
         ("resident_graph", engine.resident_graph_bytes),

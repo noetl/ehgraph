@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,13 +55,19 @@ pub struct ToolSpec {
 /// Query views of each namespace at head, for sessionless reads (C17).
 ///
 /// Building a view is O(namespace), so doing it per call made every sessionless read
-/// as slow as a full scan. A view is reused until the head moves. Only views up to
-/// `per_session_bytes` are kept, so the cache is bounded like one session per
-/// namespace; a larger namespace is still served, just rebuilt per call (open a
-/// session for repeated reads of a large graph).
+/// as slow as a full scan. A view is reused until the head moves; then it is
+/// **advanced** by the batches committed since (`Store::changes_since`) into a new
+/// immutable view (flat base plus a small copy-on-write delta), instead of being
+/// rebuilt (noetl/ehgraph#36). A gap, a change the delta does not patch, or a delta
+/// over [`SessionGraph::delta_limit`] rebuilds it (synchronously). Only views up to
+/// `per_session_bytes` (base plus delta) are kept, so the cache is bounded like one
+/// session per namespace; a larger namespace is still served, just rebuilt per call
+/// (open a session for repeated reads of a large graph).
 #[derive(Default)]
 pub struct HeadViews {
     views: Mutex<HashMap<String, Arc<SessionGraph>>>,
+    rebuilds: AtomicU64,
+    advances: AtomicU64,
 }
 
 impl HeadViews {
@@ -70,6 +77,45 @@ impl HeadViews {
             .lock()
             .map(|views| views.values().map(|v| v.resident_bytes).sum())
             .unwrap_or(0)
+    }
+
+    /// Head views built from scratch (O(namespace) each).
+    pub fn rebuilds(&self) -> u64 {
+        self.rebuilds.load(Ordering::Relaxed)
+    }
+
+    /// Head views derived from the cached one by applying later commits.
+    pub fn advances(&self) -> u64 {
+        self.advances.load(Ordering::Relaxed)
+    }
+
+    /// The cached view of `namespace`, if any.
+    pub fn cached(&self, namespace: &str) -> Option<Arc<SessionGraph>> {
+        self.views.lock().ok()?.get(namespace).cloned()
+    }
+
+    /// Offer `view` for the cache. Versions only move forward: a view older than
+    /// the cached one changes nothing, whether it fits `max_bytes` or not, so an
+    /// older oversized candidate never evicts a newer cached view. A view not
+    /// older than the cached one replaces it if it fits, and removes it if it
+    /// does not. `true` when this left the namespace with no cached view.
+    fn publish(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) -> bool {
+        let Ok(mut views) = self.views.lock() else {
+            return false;
+        };
+        if views
+            .get(namespace)
+            .is_some_and(|cached| cached.version > view.version)
+        {
+            return false;
+        }
+        if view.resident_bytes <= max_bytes {
+            views.insert(namespace.to_string(), view.clone());
+            false
+        } else {
+            views.remove(namespace);
+            true
+        }
     }
 }
 
@@ -883,29 +929,49 @@ impl Engine {
         Ok((version, f(&graph)?))
     }
 
+    /// The view at head. Reuses the cached view when it is current, advances it by
+    /// the commits it missed when it can, and rebuilds otherwise. Every view this
+    /// returns is one complete version, and a published view is never changed.
     pub(crate) fn head_view(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
-        let head = self.store.head(namespace)?;
-        if let Ok(views) = self.head_views.views.lock() {
-            if let Some(view) = views.get(namespace).filter(|v| v.version == head) {
-                return Ok(view.clone());
+        if let Some(cached) = self.head_views.cached(namespace) {
+            // Head and the batches up to it are read together under the store lock,
+            // so the advanced view is exactly that head, whatever commits race us.
+            if let Some((_, batches)) = self.store.changes_since(namespace, cached.version)? {
+                if batches.is_empty() {
+                    return Ok(cached);
+                }
+                if let Some(view) = cached.advance(&batches, cached.delta_limit()) {
+                    self.head_views.advances.fetch_add(1, Ordering::Relaxed);
+                    return Ok(self.publish_view(namespace, Arc::new(view)));
+                }
             }
         }
+        // Keep this namespace's commits from here on, so the view built below can
+        // advance; on before the read, so no commit after its version is missed.
+        // `publish_view` turns it off again if the view is not cached.
+        self.store.track_recent_commits(namespace, true)?;
+        // Follow-up: rebuild off the request path and keep serving the overlay.
         let view = Arc::new(SessionGraph::from_materialized(
             &self.store.graph_at(namespace, None)?,
         )?);
-        if let Ok(mut views) = self.head_views.views.lock() {
-            if view.resident_bytes <= self.per_session_bytes {
-                let newer = views
-                    .get(namespace)
-                    .is_some_and(|cached| cached.version > view.version);
-                if !newer {
-                    views.insert(namespace.to_string(), view.clone());
-                }
-            } else {
-                views.remove(namespace);
-            }
+        self.head_views.rebuilds.fetch_add(1, Ordering::Relaxed);
+        Ok(self.publish_view(namespace, view))
+    }
+
+    /// Cache `view` unless a newer one is cached already (versions only move
+    /// forward) or it is over `per_session_bytes`. When the namespace is left with
+    /// no cached view, the store stops keeping its recent commits (nothing would
+    /// advance from them).
+    fn publish_view(&self, namespace: &str, view: Arc<SessionGraph>) -> Arc<SessionGraph> {
+        if self
+            .head_views
+            .publish(namespace, &view, self.per_session_bytes)
+        {
+            // A racing reader may cache a view after this; its next advance then
+            // finds no batches and rebuilds, which turns tracking back on.
+            let _ = self.store.track_recent_commits(namespace, false);
         }
-        Ok(view)
+        view
     }
 
     /// Point read at head straight from the live graph: no view, no copy.
@@ -1276,5 +1342,103 @@ pub fn ensure_primary(role: Role) -> Result<(), EhError> {
             ErrorCode::Unavailable,
             "read replicas and standby are not enabled; Stage 1 needs election and store-side fencing",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+
+    use ehgraph_core::Node;
+    use ehgraph_memory::SessionGraph;
+    use ehgraph_store::MaterializedGraph;
+
+    use super::HeadViews;
+
+    /// A view at `version` with `nodes` nodes (more nodes, more bytes).
+    fn view(version: u64, nodes: usize) -> Arc<SessionGraph> {
+        let nodes = (0..nodes)
+            .map(|i| Node {
+                id: format!("n{i}"),
+                type_name: "T".into(),
+                props: BTreeMap::new(),
+                origin: None,
+                source: "t".into(),
+                execution_id: "x".into(),
+                first_seen: 1,
+                last_seen: 1,
+                active: true,
+                version_created: 1,
+                version_updated: 1,
+            })
+            .collect();
+        Arc::new(
+            SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+                version,
+                nodes,
+                vec![],
+            ))
+            .unwrap(),
+        )
+    }
+
+    fn cached_version(views: &HeadViews) -> Option<u64> {
+        views.cached("lab").map(|v| v.version)
+    }
+
+    #[test]
+    fn an_older_oversized_view_never_evicts_a_newer_cached_one() {
+        let small = view(5, 1);
+        let big_old = view(4, 200);
+        let max = small.resident_bytes;
+        assert!(big_old.resident_bytes > max);
+        let views = HeadViews::default();
+        assert!(!views.publish("lab", &small, max));
+        assert!(!views.publish("lab", &big_old, max), "older: no change");
+        assert_eq!(cached_version(&views), Some(5));
+        // An older view that fits does not replace the newer one either.
+        assert!(!views.publish("lab", &view(3, 1), max));
+        assert_eq!(cached_version(&views), Some(5));
+        // A newer (or same-version) oversized view does remove it.
+        assert!(views.publish("lab", &view(6, 200), max));
+        assert_eq!(cached_version(&views), None);
+        assert!(!views.publish("lab", &view(7, 1), max));
+        assert!(views.publish("lab", &view(7, 200), max));
+        assert_eq!(cached_version(&views), None);
+    }
+
+    /// Two readers publish at once: a newer view that fits and an older one that
+    /// does not. Whatever the interleaving, the newer view stays cached.
+    #[test]
+    fn concurrent_publication_keeps_the_newest_view() {
+        let newer = view(10, 1);
+        let older_big = view(9, 200);
+        let max = newer.resident_bytes;
+        for round in 0..200 {
+            let views = Arc::new(HeadViews::default());
+            if round % 3 == 0 {
+                // A stale view already cached: both candidates race to replace it.
+                views.publish("lab", &view(1, 1), max);
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = [newer.clone(), older_big.clone()]
+                .into_iter()
+                .enumerate()
+                .map(|(i, candidate)| {
+                    let (views, barrier) = (views.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        if (round + i) % 2 == 0 {
+                            std::thread::yield_now();
+                        }
+                        views.publish("lab", &candidate, max)
+                    })
+                })
+                .collect();
+            let uncached: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(cached_version(&views), Some(10), "round {round}");
+            assert!(!uncached[0], "round {round}: the fitting view is cached");
+        }
     }
 }

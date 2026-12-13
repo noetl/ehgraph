@@ -636,8 +636,7 @@ impl<'g> Work<'g> {
 
     fn scan(&self) -> impl Iterator<Item = &Node> + '_ {
         self.base
-            .nodes
-            .iter()
+            .nodes()
             .map(move |n| self.ov.nodes.get(&n.id).unwrap_or(n))
             .chain(
                 self.ov

@@ -24,7 +24,8 @@ mod value;
 
 pub use ast::Query;
 pub use exec::{
-    execute, execute_in, Changes, ExecOptions, Footprint, Out, Outcome, Overlay, Stats, TxState,
+    execute, execute_in, Changes, ConflictPath, ExecOptions, Fallback, Footprint, Out, Outcome,
+    Overlay, Stats, TxState,
 };
 pub use parser::parse;
 pub use value::Val;

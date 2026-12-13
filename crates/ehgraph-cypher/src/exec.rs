@@ -2,11 +2,12 @@
 
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
 use ehgraph_core::{
-    default_edge_id, validate_id, ActiveFilter, Edge, EdgeInput, Node, NodeInput, PropValue,
+    default_edge_id, validate_id, ActiveFilter, ChangeBatch, Edge, EdgeInput, Node, NodeInput,
+    PropValue, StoredOp,
 };
 use ehgraph_memory::SessionGraph;
 use ehgraph_store::MaterializedGraph;
@@ -482,91 +483,273 @@ impl Footprint {
         snapshot: &SessionGraph,
         head: &MaterializedGraph,
     ) -> Option<String> {
-        let adjacency = !self.out_of.is_empty() || !self.in_of.is_empty();
+        let adjacency = self.reads_adjacency();
         // Nodes whose active flag changed after `since` and whose own adjacency
         // was not read: their incident edges are checked in the single edge pass.
         let mut toggled: HashMap<&str, &Node> = HashMap::new();
         for n in head.nodes.values() {
-            if n.version_updated <= since {
-                continue;
+            match self.node_hit(since, adjacency, snapshot, n) {
+                NodeCheck::Clear => {}
+                NodeCheck::Hit(why) => return Some(why),
+                NodeCheck::Toggled => {
+                    toggled.insert(n.id.as_str(), n);
+                }
             }
-            let old = snapshot.node(&n.id);
-            if self.all_nodes
-                || self.nodes.contains(&n.id)
-                || self.labels.contains(&n.type_name)
-                || old.is_some_and(|o| self.labels.contains(&o.type_name))
-            {
-                return Some(format!(
-                    "node {} ({}) changed at version {} after this transaction's snapshot {}",
-                    n.id, n.type_name, n.version_updated, since
-                ));
-            }
-            let was_active = old.is_some_and(|o| o.active);
-            if !adjacency || was_active == n.active {
-                continue;
-            }
-            if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
-                return Some(format!(
-                    "node {} ({}) became {} at version {} after this transaction's snapshot {}",
-                    n.id,
-                    n.type_name,
-                    if n.active { "active" } else { "inactive" },
-                    n.version_updated,
-                    since
-                ));
-            }
-            toggled.insert(n.id.as_str(), n);
         }
-        // Whether `id` is an active node in the snapshot (so an edge at it can be
-        // in a snapshot adjacency) / in head.
-        let snap_active = |id: &str| snapshot.node(id).is_some_and(|n| n.active);
-        let head_active = |id: &str| head.nodes.get(id).is_some_and(|n| n.active);
         for e in head.edges.values() {
-            if e.version_updated > since
-                && (self.edges.contains(&e.id)
-                    || self.out_of.contains(&e.src)
-                    || self.in_of.contains(&e.dst)
-                    // The snapshot image only matters if it was traversable,
-                    // i.e. actually part of a snapshot adjacency.
-                    || (adjacency
-                        && snapshot.edge(&e.id).is_some_and(|old| {
-                            old.active
-                                && (self.out_of.contains(&old.src)
-                                    || self.in_of.contains(&old.dst))
-                                && snap_active(&old.src)
-                                && snap_active(&old.dst)
-                        })))
-            {
-                return Some(format!(
-                    "relationship {} changed at version {} after this transaction's snapshot {}",
-                    e.id, e.version_updated, since
-                ));
-            }
-            // An unchanged active edge made (un)traversable by an endpoint whose
-            // activity changed. The far endpoint must be active (if its activity
-            // changed too, it is caught above by its own id).
-            if toggled.is_empty() || !e.active {
-                continue;
-            }
-            let hit = match (toggled.get(e.src.as_str()), toggled.get(e.dst.as_str())) {
-                (Some(n), _) if self.in_of.contains(&e.dst) && head_active(&e.dst) => Some(*n),
-                (_, Some(n)) if self.out_of.contains(&e.src) && head_active(&e.src) => Some(*n),
-                _ => None,
-            };
-            if let Some(n) = hit {
-                return Some(format!(
-                    "relationship {} became {} at version {} (node {} became {}) after this transaction's snapshot {}",
-                    e.id,
-                    if n.active { "traversable" } else { "untraversable" },
-                    n.version_updated,
-                    n.id,
-                    if n.active { "active" } else { "inactive" },
-                    since
-                ));
+            if let Some(why) = self.edge_hit(since, adjacency, snapshot, head, &toggled, e) {
+                return Some(why);
             }
         }
         None
     }
+
+    /// [`Self::conflict`] computed from the commits `since + 1 ..= head` instead
+    /// of a scan of all of `head`: exactly the same answer (same first hit, same
+    /// message) in O(ops · log N + Σ degree(toggled nodes)).
+    ///
+    /// `batches` must be the committed batches `since + 1 ..= head.version`, in
+    /// order, that produced `head` from the version the snapshot was read at.
+    /// Every head element whose `version_updated > since` is named by an op in
+    /// them (the store only changes its graph by applying a batch it then keeps),
+    /// so only those elements, plus the active edges at nodes whose activity
+    /// changed (from the raw adjacency index, which keeps edges at inactive or
+    /// missing endpoints), can satisfy the predicates. Candidates are visited in
+    /// id order, nodes first, like the full scan.
+    ///
+    /// `Err` when the history is not provably that: wrong length, a version gap,
+    /// or an op naming an element missing from `head`. Use [`Self::conflict`] then
+    /// ([`Self::conflict_with`] does).
+    pub fn conflict_indexed(
+        &self,
+        since: u64,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+        batches: &[&ChangeBatch],
+    ) -> Result<Option<String>, Fallback> {
+        if since > head.version || batches.len() as u64 != head.version - since {
+            return Err(Fallback::History);
+        }
+        if batches
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.graph_version != since + 1 + i as u64)
+        {
+            return Err(Fallback::History);
+        }
+        let mut changed_nodes: BTreeSet<&str> = BTreeSet::new();
+        let mut candidate_edges: BTreeSet<&str> = BTreeSet::new();
+        for b in batches {
+            for op in &b.ops {
+                match op {
+                    StoredOp::UpsertNode { node } => changed_nodes.insert(node.id.as_str()),
+                    StoredOp::DeactivateNode { id, .. } => changed_nodes.insert(id.as_str()),
+                    StoredOp::UpsertEdge { edge } => candidate_edges.insert(edge.id.as_str()),
+                    StoredOp::DeactivateEdge { id, .. } => candidate_edges.insert(id.as_str()),
+                };
+            }
+        }
+        let adjacency = self.reads_adjacency();
+        let mut toggled: HashMap<&str, &Node> = HashMap::new();
+        for id in &changed_nodes {
+            let n = head
+                .nodes
+                .get(*id)
+                .ok_or_else(|| Fallback::Missing(id.to_string()))?;
+            match self.node_hit(since, adjacency, snapshot, n) {
+                NodeCheck::Clear => {}
+                NodeCheck::Hit(why) => return Ok(Some(why)),
+                NodeCheck::Toggled => {
+                    toggled.insert(n.id.as_str(), n);
+                }
+            }
+        }
+        // Unchanged active edges made (un)traversable by a toggled endpoint.
+        for id in toggled.keys() {
+            candidate_edges.extend(head.adjacent_edge_ids(id));
+        }
+        for id in candidate_edges {
+            let e = head
+                .edges
+                .get(id)
+                .ok_or_else(|| Fallback::Missing(id.to_string()))?;
+            if let Some(why) = self.edge_hit(since, adjacency, snapshot, head, &toggled, e) {
+                return Ok(Some(why));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::conflict`], via [`Self::conflict_indexed`] when `history` (the
+    /// batches `since + 1 ..= head`) is known and small next to `head`, and the
+    /// exact full scan otherwise (no history, a gap, any anomaly).
+    pub fn conflict_with(
+        &self,
+        since: u64,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+        history: Option<&[&ChangeBatch]>,
+    ) -> Option<String> {
+        self.conflict_checked(since, snapshot, head, history).0
+    }
+
+    /// [`Self::conflict_with`], also reporting which check produced the answer.
+    pub fn conflict_checked(
+        &self,
+        since: u64,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+        history: Option<&[&ChangeBatch]>,
+    ) -> (Option<String>, ConflictPath) {
+        if let Some(batches) = history {
+            let ops: usize = batches.iter().map(|b| b.ops.len()).sum();
+            // Speed only (either path gives the same answer): a delta touching
+            // a large part of a large graph is cheaper to check by one plain scan.
+            let size = head.nodes.len() + head.edges.len();
+            if ops <= (size / 8).max(INDEXED_MIN_OPS) {
+                if let Ok(found) = self.conflict_indexed(since, snapshot, head, batches) {
+                    return (found, ConflictPath::Indexed);
+                }
+            }
+        }
+        (self.conflict(since, snapshot, head), ConflictPath::FullScan)
+    }
+
+    fn reads_adjacency(&self) -> bool {
+        !self.out_of.is_empty() || !self.in_of.is_empty()
+    }
+
+    /// The node predicate shared by [`Self::conflict`] and
+    /// [`Self::conflict_indexed`] (so the two cannot drift).
+    fn node_hit(
+        &self,
+        since: u64,
+        adjacency: bool,
+        snapshot: &SessionGraph,
+        n: &Node,
+    ) -> NodeCheck {
+        if n.version_updated <= since {
+            return NodeCheck::Clear;
+        }
+        let old = snapshot.node(&n.id);
+        if self.all_nodes
+            || self.nodes.contains(&n.id)
+            || self.labels.contains(&n.type_name)
+            || old.is_some_and(|o| self.labels.contains(&o.type_name))
+        {
+            return NodeCheck::Hit(format!(
+                "node {} ({}) changed at version {} after this transaction's snapshot {}",
+                n.id, n.type_name, n.version_updated, since
+            ));
+        }
+        let was_active = old.is_some_and(|o| o.active);
+        if !adjacency || was_active == n.active {
+            return NodeCheck::Clear;
+        }
+        if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
+            return NodeCheck::Hit(format!(
+                "node {} ({}) became {} at version {} after this transaction's snapshot {}",
+                n.id,
+                n.type_name,
+                if n.active { "active" } else { "inactive" },
+                n.version_updated,
+                since
+            ));
+        }
+        NodeCheck::Toggled
+    }
+
+    /// The edge predicate shared by [`Self::conflict`] and
+    /// [`Self::conflict_indexed`]; `toggled` is what the node pass collected.
+    fn edge_hit(
+        &self,
+        since: u64,
+        adjacency: bool,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+        toggled: &HashMap<&str, &Node>,
+        e: &Edge,
+    ) -> Option<String> {
+        // Whether `id` is an active node in the snapshot (so an edge at it can be
+        // in a snapshot adjacency) / in head.
+        let snap_active = |id: &str| snapshot.node(id).is_some_and(|n| n.active);
+        let head_active = |id: &str| head.nodes.get(id).is_some_and(|n| n.active);
+        if e.version_updated > since
+            && (self.edges.contains(&e.id)
+                || self.out_of.contains(&e.src)
+                || self.in_of.contains(&e.dst)
+                // The snapshot image only matters if it was traversable,
+                // i.e. actually part of a snapshot adjacency.
+                || (adjacency
+                    && snapshot.edge(&e.id).is_some_and(|old| {
+                        old.active
+                            && (self.out_of.contains(&old.src) || self.in_of.contains(&old.dst))
+                            && snap_active(&old.src)
+                            && snap_active(&old.dst)
+                    })))
+        {
+            return Some(format!(
+                "relationship {} changed at version {} after this transaction's snapshot {}",
+                e.id, e.version_updated, since
+            ));
+        }
+        // An unchanged active edge made (un)traversable by an endpoint whose
+        // activity changed. The far endpoint must be active (if its activity
+        // changed too, it is caught above by its own id).
+        if toggled.is_empty() || !e.active {
+            return None;
+        }
+        let hit = match (toggled.get(e.src.as_str()), toggled.get(e.dst.as_str())) {
+            (Some(n), _) if self.in_of.contains(&e.dst) && head_active(&e.dst) => Some(*n),
+            (_, Some(n)) if self.out_of.contains(&e.src) && head_active(&e.src) => Some(*n),
+            _ => None,
+        };
+        hit.map(|n| {
+            format!(
+                "relationship {} became {} at version {} (node {} became {}) after this transaction's snapshot {}",
+                e.id,
+                if n.active { "traversable" } else { "untraversable" },
+                n.version_updated,
+                n.id,
+                if n.active { "active" } else { "inactive" },
+                since
+            )
+        })
+    }
+}
+
+/// [`Footprint::conflict_checked`] always tries the indexed check for deltas of
+/// up to this many ops (and up to an eighth of the graph's elements beyond it).
+const INDEXED_MIN_OPS: usize = 64;
+
+/// Outcome of the shared node predicate for one head node.
+enum NodeCheck {
+    /// Not changed after the snapshot, or changed in no way the footprint saw.
+    Clear,
+    /// A conflict, described.
+    Hit(String),
+    /// Its active flag changed and the footprint read some adjacency (not its
+    /// own): its incident edges decide.
+    Toggled,
+}
+
+/// Why [`Footprint::conflict_indexed`] could not decide; fall back to
+/// [`Footprint::conflict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fallback {
+    /// The batches are not exactly `since + 1 ..= head` (length or versions).
+    History,
+    /// An op names an element `head` does not have.
+    Missing(String),
+}
+
+/// Which check [`Footprint::conflict_checked`] used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPath {
+    /// The changed elements named by the recent commits (and their adjacency).
+    Indexed,
+    /// The full scan of the head graph.
+    FullScan,
 }
 
 /// The per-transaction state `execute_in` carries between statements.

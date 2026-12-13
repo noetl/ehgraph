@@ -274,6 +274,11 @@ struct Namespace {
     recent: RecentCommits,
 }
 
+/// A [`Store::transact_with_history`] check: the head graph and, when the ring
+/// provably has them all, the committed batches after the caller's snapshot.
+pub type HistoryValidate<'a> =
+    dyn Fn(&MaterializedGraph, Option<&[&ChangeBatch]>) -> Result<(), EhError> + 'a;
+
 /// `(head, the batches after some version up to head)`; see [`Store::changes_since`].
 pub type CommitsSince = (u64, Vec<Arc<ChangeBatch>>);
 
@@ -350,13 +355,15 @@ impl RecentCommits {
         }
     }
 
-    /// Batches `since + 1 ..= head`, if every one of them is still kept.
-    fn since(&self, since: u64, head: u64) -> Option<Vec<Arc<ChangeBatch>>> {
-        if since == head {
-            return Some(Vec::new());
-        }
+    /// Index of the first kept batch after `since` when every batch
+    /// `since + 1 ..= head` is kept, contiguous and ending at `head` (the ring
+    /// length when `since == head`); `None` otherwise.
+    fn range_start(&self, since: u64, head: u64) -> Option<usize> {
         if since > head {
             return None;
+        }
+        if since == head {
+            return Some(self.batches.len());
         }
         let (first, _, _) = self.batches.front()?;
         let (last, _, _) = self.batches.back()?;
@@ -364,17 +371,33 @@ impl RecentCommits {
             return None;
         }
         let skip = (since + 1 - first.graph_version) as usize;
-        let out: Vec<Arc<ChangeBatch>> = self
+        if self.batches.len() - skip != (head - since) as usize {
+            return None;
+        }
+        let contiguous = self
             .batches
-            .iter()
-            .skip(skip)
-            .map(|(b, _, _)| b.clone())
-            .collect();
-        let contiguous = out
-            .iter()
+            .range(skip..)
             .enumerate()
-            .all(|(i, b)| b.graph_version == since + 1 + i as u64);
-        (contiguous && out.len() as u64 == head - since).then_some(out)
+            .all(|(i, (b, _, _))| b.graph_version == since + 1 + i as u64);
+        contiguous.then_some(skip)
+    }
+
+    /// The kept batches `since + 1 ..= head`, borrowed, if every one of them is
+    /// still kept (empty when `since == head`).
+    fn range(&self, since: u64, head: u64) -> Option<impl Iterator<Item = &ChangeBatch> + '_> {
+        let skip = self.range_start(since, head)?;
+        Some(self.batches.range(skip..).map(|(b, _, _)| &**b))
+    }
+
+    /// Batches `since + 1 ..= head`, if every one of them is still kept.
+    fn since(&self, since: u64, head: u64) -> Option<Vec<Arc<ChangeBatch>>> {
+        let skip = self.range_start(since, head)?;
+        Some(
+            self.batches
+                .range(skip..)
+                .map(|(b, _, _)| b.clone())
+                .collect(),
+        )
     }
 }
 
@@ -598,6 +621,34 @@ impl Store {
         request: TxRequest,
         validate: &dyn Fn(&MaterializedGraph) -> Result<(), EhError>,
     ) -> Result<WriteOutcome, EhError> {
+        self.transact_impl(request, None, &|head, _| validate(head))
+    }
+
+    /// [`Self::transact`], whose `validate` also gets the committed batches
+    /// `since + 1 ..= head` (borrowed from the recent-commit ring, oldest first,
+    /// read under the same lock as `head`), so a caller can check only what
+    /// changed after its snapshot at `since`.
+    ///
+    /// The history is `None` whenever the ring cannot prove it complete: tracking
+    /// off ([`Self::track_recent_commits`]), batches evicted (count or byte caps),
+    /// a reopened store (the ring is empty after open), `since` past head, or an
+    /// unknown namespace. It is `Some(&[])` when `since == head`. In memory only:
+    /// nothing about the log, its framing or durability changes.
+    pub fn transact_with_history(
+        &self,
+        request: TxRequest,
+        since: u64,
+        validate: &HistoryValidate<'_>,
+    ) -> Result<WriteOutcome, EhError> {
+        self.transact_impl(request, Some(since), validate)
+    }
+
+    fn transact_impl(
+        &self,
+        request: TxRequest,
+        since: Option<u64>,
+        validate: &HistoryValidate<'_>,
+    ) -> Result<WriteOutcome, EhError> {
         validate_namespace(&request.namespace)?;
         if request.source.is_empty() || request.execution_id.is_empty() {
             return Err(EhError::invalid("source and execution_id are required"));
@@ -623,7 +674,16 @@ impl Store {
             None => (&empty, 0),
         };
         check_expect(existing, head, &request.namespace, &request.expect)?;
-        validate(existing)?;
+        {
+            // Borrowed from the ring under this lock: exactly the commits
+            // `since + 1 ..= head` that produced `existing` from version `since`.
+            let history: Option<Vec<&ChangeBatch>> = since.and_then(|since| {
+                let ns = inner.namespaces.get(&request.namespace)?;
+                debug_assert_eq!(ns.graph.version, ns.head);
+                Some(ns.recent.range(since, ns.head)?.collect())
+            });
+            validate(existing, history.as_deref())?;
+        }
         let mut ops = Vec::new();
         if !request.nodes.is_empty() || !request.edges.is_empty() {
             let schema = read_schema(&self.cfg, &request.namespace)?;

@@ -56,6 +56,16 @@ impl MaterializedGraph {
         self.edge_refs(&self.in_adj, id)
     }
 
+    /// Ids of the **active** edges whose `src` (first) or `dst` (then) is `id`,
+    /// whether or not `id` is an existing or active node: the raw adjacency
+    /// index, not filtered by endpoint activity. No allocation. An edge whose
+    /// endpoints are both `id` is yielded twice.
+    pub fn adjacent_edge_ids<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a str> + 'a {
+        let out = self.out_adj.get(id).map(Vec::as_slice).unwrap_or_default();
+        let inc = self.in_adj.get(id).map(Vec::as_slice).unwrap_or_default();
+        out.iter().chain(inc.iter()).map(String::as_str)
+    }
+
     fn edge_refs<'a>(&'a self, index: &BTreeMap<String, Vec<String>>, id: &str) -> Vec<&'a Edge> {
         index
             .get(id)

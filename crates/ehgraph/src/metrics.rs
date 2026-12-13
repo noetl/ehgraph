@@ -70,6 +70,29 @@ pub fn render(engine: &Engine, mode: &str) -> String {
         "ehgraph_head_view_advances_total{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
         engine.head_views.advances()
     ));
+    for (name, value) in [
+        (
+            "ehgraph_head_view_compactions_total",
+            engine.head_views.compactions(),
+        ),
+        (
+            "ehgraph_head_view_compaction_failures_total",
+            engine.head_views.compaction_failures(),
+        ),
+        (
+            "ehgraph_head_view_compactions_skipped_total",
+            engine.head_views.compactions_skipped(),
+        ),
+        (
+            "ehgraph_head_view_rebuilds_coalesced_total",
+            engine.head_views.rebuilds_coalesced(),
+        ),
+    ] {
+        out.push_str(&format!("# TYPE {name} counter\n"));
+        out.push_str(&format!(
+            "{name}{{instance_id=\"{instance}\",domain=\"{domain}\"}} {value}\n"
+        ));
+    }
     out.push_str("# TYPE ehgraph_budget_bytes gauge\n");
     for (kind, value) in [
         ("resident_graph", engine.resident_graph_bytes),

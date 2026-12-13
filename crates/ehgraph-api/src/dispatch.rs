@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ehgraph_backup::{self, NamespaceCheckpoint};
 use ehgraph_core::{
@@ -63,35 +65,328 @@ pub struct ToolSpec {
 /// `per_session_bytes` (base plus delta) are kept, so the cache is bounded like one
 /// session per namespace; a larger namespace is still served, just rebuilt per call
 /// (open a session for repeated reads of a large graph).
+///
+/// Two things keep the synchronous rebuild off the hot path:
+///
+/// - **Background compaction.** When an advance leaves a cached view with a delta of
+///   at least `max(delta_limit / 2, 128)` elements, one store-wide worker thread
+///   rebuilds a flat base from the view itself ([`SessionGraph::compacted`]; no
+///   store lock at all) and publishes it newest-wins: a result no newer than the
+///   cached base is discarded, one at the cached version replaces it, and an older
+///   one is parked and caught up by the next read (`changes_since` + `advance`).
+///   At most one compaction per namespace is queued or running.
+/// - **Single flight.** Concurrent misses of one namespace share one rebuild: the
+///   first caller builds, the others wait for its result (or retry once if it
+///   fails or takes over [`FLIGHT_WAIT`]).
 #[derive(Default)]
 pub struct HeadViews {
-    views: Mutex<HashMap<String, Arc<SessionGraph>>>,
+    inner: Arc<HeadInner>,
+    worker: Mutex<Option<Compactor>>,
+}
+
+/// Elements below which a delta is never worth compacting in the background.
+const COMPACT_MIN_DELTA: usize = 128;
+/// Compaction jobs waiting for the worker, store-wide.
+const COMPACT_QUEUE: usize = 64;
+/// How long a caller waits for another caller's rebuild before retrying.
+const FLIGHT_WAIT: Duration = Duration::from_secs(30);
+
+/// State shared with the compaction worker. The worker holds only this and the
+/// views it compacts, never the store or the engine, so engine shutdown never
+/// waits for it.
+#[derive(Default)]
+struct HeadInner {
+    slots: Mutex<HashMap<String, Slot>>,
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
     rebuilds: AtomicU64,
     advances: AtomicU64,
+    compactions: AtomicU64,
+    compaction_failures: AtomicU64,
+    compactions_skipped: AtomicU64,
+    rebuilds_coalesced: AtomicU64,
+    /// Compaction jobs queued or running.
+    pending: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// One namespace in the cache. A slot may exist without a view while its
+/// compaction is in flight, so the "one compaction per namespace" flag survives
+/// an eviction.
+#[derive(Default)]
+struct Slot {
+    view: Option<Arc<SessionGraph>>,
+    compacting: bool,
+    /// A compacted view older than `view`, waiting to be caught up by a read.
+    parked: Option<Arc<SessionGraph>>,
+}
+
+impl Slot {
+    fn is_empty(&self) -> bool {
+        self.view.is_none() && self.parked.is_none() && !self.compacting
+    }
+}
+
+struct CompactJob {
+    namespace: String,
+    view: Arc<SessionGraph>,
+    max_bytes: u64,
+}
+
+struct Compactor {
+    jobs: Option<SyncSender<CompactJob>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+type FlightResult = Result<Arc<SessionGraph>, EhError>;
+
+/// One in-progress synchronous rebuild that other callers can wait for.
+#[derive(Default)]
+struct Flight {
+    done: Mutex<Option<FlightResult>>,
+    cv: Condvar,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl Flight {
+    /// The leader's result, or `None` after `timeout`.
+    fn wait(&self, timeout: Duration) -> Option<FlightResult> {
+        let deadline = Instant::now() + timeout;
+        let mut done = lock(&self.done);
+        loop {
+            if let Some(result) = done.as_ref() {
+                return Some(result.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            done = match self.cv.wait_timeout(done, deadline - now) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+}
+
+/// Completes a flight on every exit path: a leader that returns early or panics
+/// still wakes its waiters (with an error) and frees the namespace for a new
+/// leader.
+struct FlightGuard<'a> {
+    inner: &'a HeadInner,
+    namespace: &'a str,
+    flight: Arc<Flight>,
+    finished: bool,
+}
+
+impl FlightGuard<'_> {
+    fn complete(mut self, result: FlightResult) {
+        self.finish(result);
+    }
+
+    fn finish(&mut self, result: FlightResult) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        *lock(&self.flight.done) = Some(result);
+        {
+            let mut flights = lock(&self.inner.flights);
+            if flights
+                .get(self.namespace)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                flights.remove(self.namespace);
+            }
+        }
+        self.flight.cv.notify_all();
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.finish(Err(EhError::unavailable(
+            "head view rebuild did not complete",
+        )));
+    }
+}
+
+enum FlightRole<'a> {
+    Leader(FlightGuard<'a>),
+    Waiter(Arc<Flight>),
+}
+
+/// Lock, recovering from poisoning: every critical section below leaves the
+/// protected state consistent, so a panic elsewhere never invalidates it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl HeadInner {
+    /// See [`HeadViews::publish`].
+    fn publish(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) -> bool {
+        let mut slots = lock(&self.slots);
+        if slots
+            .get(namespace)
+            .and_then(|slot| slot.view.as_ref())
+            .is_some_and(|cached| cached.version > view.version)
+        {
+            return false;
+        }
+        let slot = slots.entry(namespace.to_string()).or_default();
+        if slot
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.version <= view.base_version())
+        {
+            // The new view's base is at least as fresh: nothing to catch up.
+            slot.parked = None;
+        }
+        if view.resident_bytes <= max_bytes {
+            slot.view = Some(view.clone());
+            false
+        } else {
+            slot.view = None;
+            slot.parked = None;
+            if slot.is_empty() {
+                slots.remove(namespace);
+            }
+            true
+        }
+    }
+
+    /// Publish a background-compacted view, newest wins; the cache never moves
+    /// backwards. No newer than the cached base: discarded. At the cached version
+    /// (or newer): replaces it if it fits. Older: parked for the next read to
+    /// catch up.
+    fn offer_compacted(&self, namespace: &str, view: Arc<SessionGraph>, max_bytes: u64) {
+        if view.resident_bytes > max_bytes {
+            return;
+        }
+        let mut slots = lock(&self.slots);
+        let Some(slot) = slots.get_mut(namespace) else {
+            return;
+        };
+        let Some(cached) = slot.view.as_ref() else {
+            return;
+        };
+        if view.version <= cached.base_version() {
+            return;
+        }
+        if view.version >= cached.version {
+            slot.view = Some(view);
+            slot.parked = None;
+        } else if slot
+            .parked
+            .as_ref()
+            .is_none_or(|parked| parked.version < view.version)
+        {
+            slot.parked = Some(view);
+        }
+    }
+
+    /// Clear the namespace's compaction flag (and drop an empty slot).
+    fn end_compaction(&self, namespace: &str) {
+        let mut slots = lock(&self.slots);
+        if let Some(slot) = slots.get_mut(namespace) {
+            slot.compacting = false;
+            if slot.is_empty() {
+                slots.remove(namespace);
+            }
+        }
+    }
+
+    fn run_job(&self, job: CompactJob) {
+        /// Clears the flag and the pending count however the job ends.
+        struct Done<'a>(&'a HeadInner, &'a str);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.end_compaction(self.1);
+                self.0.pending.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(self, &job.namespace);
+        if self.stop.load(Ordering::SeqCst) {
+            self.compactions_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.view.compacted()));
+        match built {
+            Ok(Ok(view)) => {
+                self.compactions.fetch_add(1, Ordering::Relaxed);
+                self.offer_compacted(&job.namespace, Arc::new(view), job.max_bytes);
+            }
+            Ok(Err(err)) => {
+                self.compaction_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(namespace = %job.namespace, error = %err, "head view compaction failed");
+            }
+            Err(_) => {
+                self.compaction_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(namespace = %job.namespace, "head view compaction panicked");
+            }
+        }
+    }
 }
 
 impl HeadViews {
-    /// Resident bytes of the cached views.
+    /// Resident bytes of the cached views (parked compacted views included).
     pub fn bytes(&self) -> u64 {
-        self.views
-            .lock()
-            .map(|views| views.values().map(|v| v.resident_bytes).sum())
-            .unwrap_or(0)
+        lock(&self.inner.slots)
+            .values()
+            .flat_map(|slot| slot.view.iter().chain(slot.parked.iter()))
+            .map(|v| v.resident_bytes)
+            .sum()
     }
 
-    /// Head views built from scratch (O(namespace) each).
+    /// Head views built from scratch on the request path (O(namespace) each).
     pub fn rebuilds(&self) -> u64 {
-        self.rebuilds.load(Ordering::Relaxed)
+        self.inner.rebuilds.load(Ordering::Relaxed)
     }
 
     /// Head views derived from the cached one by applying later commits.
     pub fn advances(&self) -> u64 {
-        self.advances.load(Ordering::Relaxed)
+        self.inner.advances.load(Ordering::Relaxed)
+    }
+
+    /// Views rebuilt in the background from a cached view with a large delta.
+    pub fn compactions(&self) -> u64 {
+        self.inner.compactions.load(Ordering::Relaxed)
+    }
+
+    /// Background compactions that failed (error or panic).
+    pub fn compaction_failures(&self) -> u64 {
+        self.inner.compaction_failures.load(Ordering::Relaxed)
+    }
+
+    /// Background compactions not run: queue full, worker unavailable, or shutdown.
+    pub fn compactions_skipped(&self) -> u64 {
+        self.inner.compactions_skipped.load(Ordering::Relaxed)
+    }
+
+    /// Callers served by another caller's concurrent rebuild instead of their own.
+    pub fn rebuilds_coalesced(&self) -> u64 {
+        self.inner.rebuilds_coalesced.load(Ordering::Relaxed)
     }
 
     /// The cached view of `namespace`, if any.
     pub fn cached(&self, namespace: &str) -> Option<Arc<SessionGraph>> {
-        self.views.lock().ok()?.get(namespace).cloned()
+        lock(&self.inner.slots)
+            .get(namespace)
+            .and_then(|slot| slot.view.clone())
+    }
+
+    /// Wait (up to 30 s) until no background compaction is queued or running.
+    /// For tests: makes compaction deterministic. `false` on timeout.
+    #[doc(hidden)]
+    pub fn wait_idle(&self) -> bool {
+        let deadline = Instant::now() + FLIGHT_WAIT;
+        while self.inner.pending.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Offer `view` for the cache. Versions only move forward: a view older than
@@ -100,21 +395,180 @@ impl HeadViews {
     /// older than the cached one replaces it if it fits, and removes it if it
     /// does not. `true` when this left the namespace with no cached view.
     fn publish(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) -> bool {
-        let Ok(mut views) = self.views.lock() else {
-            return false;
-        };
-        if views
-            .get(namespace)
-            .is_some_and(|cached| cached.version > view.version)
+        self.inner.publish(namespace, view, max_bytes)
+    }
+
+    /// Take the parked compacted view of `namespace`, for the caller to catch up.
+    fn take_parked(&self, namespace: &str) -> Option<Arc<SessionGraph>> {
+        lock(&self.inner.slots)
+            .get_mut(namespace)
+            .and_then(|slot| slot.parked.take())
+    }
+
+    /// Queue a background compaction of `view` if its delta is large enough, it
+    /// fits `max_bytes`, and none is queued or running for `namespace` yet.
+    fn maybe_compact(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) {
+        let threshold = (view.delta_limit() / 2).max(COMPACT_MIN_DELTA);
+        if view.delta_len() < threshold
+            || view.resident_bytes > max_bytes
+            || self.inner.stop.load(Ordering::SeqCst)
         {
-            return false;
+            return;
         }
-        if view.resident_bytes <= max_bytes {
-            views.insert(namespace.to_string(), view.clone());
-            false
-        } else {
-            views.remove(namespace);
-            true
+        {
+            let mut slots = lock(&self.inner.slots);
+            let Some(slot) = slots.get_mut(namespace) else {
+                return; // not cached: nothing to publish a compaction into
+            };
+            // Skip if one is in flight, or the cached view already sits on a newer
+            // base (a compaction of `view` would only be discarded).
+            let stale = slot
+                .view
+                .as_ref()
+                .is_none_or(|cached| cached.base_version() > view.base_version());
+            if slot.compacting || stale {
+                return;
+            }
+            slot.compacting = true;
+        }
+        self.inner.pending.fetch_add(1, Ordering::SeqCst);
+        let job = CompactJob {
+            namespace: namespace.to_string(),
+            view: view.clone(),
+            max_bytes,
+        };
+        if !self.enqueue(job) {
+            self.inner
+                .compactions_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.end_compaction(namespace);
+            self.inner.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Hand `job` to the worker, starting it on first use. `false` when the queue
+    /// is full or the worker cannot run.
+    fn enqueue(&self, job: CompactJob) -> bool {
+        let mut worker = lock(&self.worker);
+        if worker.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<CompactJob>(COMPACT_QUEUE);
+            let inner = self.inner.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ehgraph-head-compact".into())
+                .spawn(move || {
+                    for job in rx {
+                        inner.run_job(job);
+                    }
+                });
+            match spawned {
+                Ok(thread) => {
+                    *worker = Some(Compactor {
+                        jobs: Some(tx),
+                        thread: Some(thread),
+                    })
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "head view compaction worker did not start");
+                    return false;
+                }
+            }
+        }
+        match worker.as_ref().and_then(|w| w.jobs.as_ref()) {
+            Some(jobs) => jobs.try_send(job).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Become the rebuild leader for `namespace`, or join the rebuild in flight.
+    fn join_or_lead<'a>(&'a self, namespace: &'a str) -> FlightRole<'a> {
+        let mut flights = lock(&self.inner.flights);
+        if let Some(flight) = flights.get(namespace) {
+            #[cfg(test)]
+            flight.waiters.fetch_add(1, Ordering::SeqCst);
+            return FlightRole::Waiter(flight.clone());
+        }
+        let flight = Arc::new(Flight::default());
+        flights.insert(namespace.to_string(), flight.clone());
+        FlightRole::Leader(FlightGuard {
+            inner: &self.inner,
+            namespace,
+            flight,
+            finished: false,
+        })
+    }
+
+    /// The head view of `namespace` through a single-flight rebuild.
+    ///
+    /// The leader runs `build` and shares its result. A waiter reads `need` (the
+    /// head when it joined) and uses the shared result if it is at least that
+    /// version (a newer result is fine for an older target); otherwise a write
+    /// landed after the leader read, so it advances from the cache (`catch_up`) or
+    /// takes another turn, so a client always sees its own writes. A failed or
+    /// timed-out flight is retried once (possibly as the leader), then its error
+    /// is returned.
+    fn coalesce(
+        &self,
+        namespace: &str,
+        need: &dyn Fn() -> Result<u64, EhError>,
+        catch_up: &dyn Fn() -> Result<Option<Arc<SessionGraph>>, EhError>,
+        build: &dyn Fn() -> FlightResult,
+    ) -> FlightResult {
+        let mut required: Option<u64> = None;
+        let mut failures = 0;
+        loop {
+            match self.join_or_lead(namespace) {
+                FlightRole::Leader(guard) => {
+                    let result = build();
+                    guard.complete(result.clone());
+                    return result;
+                }
+                FlightRole::Waiter(flight) => {
+                    let required = match required {
+                        Some(v) => v,
+                        None => *required.insert(need()?),
+                    };
+                    let err = match flight.wait(FLIGHT_WAIT) {
+                        Some(Ok(view)) => {
+                            self.inner
+                                .rebuilds_coalesced
+                                .fetch_add(1, Ordering::Relaxed);
+                            if view.version >= required {
+                                return Ok(view);
+                            }
+                            if let Some(view) = catch_up()? {
+                                if view.version >= required {
+                                    return Ok(view);
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Err(err)) => err,
+                        None => EhError::unavailable(format!(
+                            "head view rebuild of {namespace} took over {}s",
+                            FLIGHT_WAIT.as_secs()
+                        )),
+                    };
+                    failures += 1;
+                    if failures > 1 {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeadViews {
+    /// Stop the worker: queued jobs are skipped, a running compaction finishes,
+    /// then the thread is joined, so no thread outlives the cache.
+    fn drop(&mut self) {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        let worker = lock(&self.worker).take();
+        if let Some(mut worker) = worker {
+            drop(worker.jobs.take());
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -933,28 +1387,76 @@ impl Engine {
     /// the commits it missed when it can, and rebuilds otherwise. Every view this
     /// returns is one complete version, and a published view is never changed.
     pub(crate) fn head_view(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
-        if let Some(cached) = self.head_views.cached(namespace) {
-            // Head and the batches up to it are read together under the store lock,
-            // so the advanced view is exactly that head, whatever commits race us.
-            if let Some((_, batches)) = self.store.changes_since(namespace, cached.version)? {
-                if batches.is_empty() {
-                    return Ok(cached);
-                }
-                if let Some(view) = cached.advance(&batches, cached.delta_limit()) {
-                    self.head_views.advances.fetch_add(1, Ordering::Relaxed);
-                    return Ok(self.publish_view(namespace, Arc::new(view)));
+        if let Some(view) = self.advance_cached(namespace)? {
+            return Ok(view);
+        }
+        // Concurrent misses share one rebuild.
+        self.head_views.coalesce(
+            namespace,
+            &|| self.store.head(namespace),
+            &|| self.advance_cached(namespace),
+            &|| self.rebuild_head_view(namespace),
+        )
+    }
+
+    /// The head view from the cache, without a rebuild: a parked compacted view
+    /// caught up to head, else the cached view as is or advanced. `None` when
+    /// there is no cached view or it cannot be advanced (a ring gap, a change the
+    /// delta does not patch, or a delta over the limit).
+    fn advance_cached(&self, namespace: &str) -> Result<Option<Arc<SessionGraph>>, EhError> {
+        // A background compaction finished behind head: catch it up and prefer
+        // it (a small delta over a fresh base). On a ring gap, use the cached view.
+        if let Some(parked) = self.head_views.take_parked(namespace) {
+            if let Some((_, batches)) = self.store.changes_since(namespace, parked.version)? {
+                if let Some(view) = parked.advance(&batches, parked.delta_limit()) {
+                    if !batches.is_empty() {
+                        self.head_views
+                            .inner
+                            .advances
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(Some(self.publish_view(namespace, Arc::new(view))));
                 }
             }
         }
+        let Some(cached) = self.head_views.cached(namespace) else {
+            return Ok(None);
+        };
+        // Head and the batches up to it are read together under the store lock,
+        // so the advanced view is exactly that head, whatever commits race us.
+        let Some((_, batches)) = self.store.changes_since(namespace, cached.version)? else {
+            return Ok(None);
+        };
+        if batches.is_empty() {
+            return Ok(Some(cached));
+        }
+        let Some(view) = cached.advance(&batches, cached.delta_limit()) else {
+            return Ok(None);
+        };
+        self.head_views
+            .inner
+            .advances
+            .fetch_add(1, Ordering::Relaxed);
+        let view = self.publish_view(namespace, Arc::new(view));
+        // A large delta: compact it in the background before it hits the limit.
+        self.head_views
+            .maybe_compact(namespace, &view, self.per_session_bytes);
+        Ok(Some(view))
+    }
+
+    /// Build the head view from the store (the single-flight leader's work).
+    fn rebuild_head_view(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
         // Keep this namespace's commits from here on, so the view built below can
         // advance; on before the read, so no commit after its version is missed.
         // `publish_view` turns it off again if the view is not cached.
         self.store.track_recent_commits(namespace, true)?;
-        // Follow-up: rebuild off the request path and keep serving the overlay.
         let view = Arc::new(SessionGraph::from_materialized(
             &self.store.graph_at(namespace, None)?,
         )?);
-        self.head_views.rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.head_views
+            .inner
+            .rebuilds
+            .fetch_add(1, Ordering::Relaxed);
         Ok(self.publish_view(namespace, view))
     }
 
@@ -1348,13 +1850,15 @@ pub fn ensure_primary(role: Role) -> Result<(), EhError> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
 
-    use ehgraph_core::Node;
+    use ehgraph_core::{ChangeBatch, EhError, Node, StoredOp};
     use ehgraph_memory::SessionGraph;
     use ehgraph_store::MaterializedGraph;
 
-    use super::HeadViews;
+    use super::{lock, HeadViews};
 
     /// A view at `version` with `nodes` nodes (more nodes, more bytes).
     fn view(version: u64, nodes: usize) -> Arc<SessionGraph> {
@@ -1440,5 +1944,241 @@ mod tests {
             assert_eq!(cached_version(&views), Some(10), "round {round}");
             assert!(!uncached[0], "round {round}: the fitting view is cached");
         }
+    }
+
+    fn new_node(id: String, version: u64) -> Node {
+        Node {
+            id,
+            type_name: "T".into(),
+            props: BTreeMap::new(),
+            origin: None,
+            source: "t".into(),
+            execution_id: "x".into(),
+            first_seen: 1,
+            last_seen: 1,
+            active: true,
+            version_created: version,
+            version_updated: version,
+        }
+    }
+
+    /// `view` advanced by `commits` batches, each creating `per` new nodes.
+    fn advanced(view: &SessionGraph, commits: u64, per: usize) -> Arc<SessionGraph> {
+        let batches: Vec<Arc<ChangeBatch>> = (1..=commits)
+            .map(|i| {
+                let version = view.version + i;
+                Arc::new(ChangeBatch {
+                    namespace: "lab".into(),
+                    graph_version: version,
+                    idempotency_key: None,
+                    body_hash: String::new(),
+                    source: "t".into(),
+                    execution_id: "t".into(),
+                    ts_ms: 1,
+                    ops: (0..per)
+                        .map(|j| StoredOp::UpsertNode {
+                            node: new_node(format!("v{version}-{j}"), version),
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+        Arc::new(view.advance(&batches, usize::MAX).unwrap())
+    }
+
+    const NEED_ZERO: &dyn Fn() -> Result<u64, EhError> = &|| Ok(0);
+    const NO_CATCH_UP: &dyn Fn() -> Result<Option<Arc<SessionGraph>>, EhError> = &|| Ok(None);
+
+    fn waiters(views: &HeadViews, namespace: &str) -> usize {
+        lock(&views.inner.flights)
+            .get(namespace)
+            .map_or(0, |f| f.waiters.load(Ordering::SeqCst))
+    }
+
+    /// Spin until `n` callers wait on the flight of "lab" (10 s cap).
+    fn until_waiters(views: &HeadViews, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waiters(views, "lab") < n {
+            assert!(
+                Instant::now() < deadline,
+                "only {} waiters",
+                waiters(views, "lab")
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn concurrent_misses_share_one_rebuild() {
+        let views = Arc::new(HeadViews::default());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let (views, builds, barrier) = (views.clone(), builds.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let build = || {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        // Hold the flight until every other caller has joined it.
+                        until_waiters(&views, 15);
+                        Ok(view(3, 4))
+                    };
+                    views.coalesce("lab", NEED_ZERO, NO_CATCH_UP, &build)
+                })
+            })
+            .collect();
+        let results: Vec<Arc<SessionGraph>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "exactly one rebuild");
+        assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
+        assert_eq!(views.rebuilds_coalesced(), 15);
+        assert!(lock(&views.inner.flights).is_empty(), "the flight is gone");
+    }
+
+    #[test]
+    fn a_panicking_leader_releases_its_waiters() {
+        let views = Arc::new(HeadViews::default());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let (views, builds, barrier) = (views.clone(), builds.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let build = || {
+                        if builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                            until_waiters(&views, 15);
+                            panic!("leader dies mid-rebuild");
+                        }
+                        Ok(view(3, 4))
+                    };
+                    views.coalesce("lab", NEED_ZERO, NO_CATCH_UP, &build)
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        let panicked = outcomes.iter().filter(|o| o.is_err()).count();
+        assert_eq!(panicked, 1, "only the leader panics");
+        for outcome in outcomes.into_iter().flatten() {
+            let view = outcome.expect("a waiter retries and gets a view");
+            assert_eq!(view.version, 3);
+        }
+        assert!(lock(&views.inner.flights).is_empty());
+        // A later call leads a fresh flight and succeeds.
+        let later = views
+            .coalesce("lab", NEED_ZERO, NO_CATCH_UP, &|| Ok(view(4, 1)))
+            .unwrap();
+        assert_eq!(later.version, 4);
+    }
+
+    #[test]
+    fn a_waiter_needing_a_newer_version_does_not_take_an_older_result() {
+        let views = Arc::new(HeadViews::default());
+        let leader = {
+            let views = views.clone();
+            std::thread::spawn(move || {
+                views.coalesce("lab", NEED_ZERO, NO_CATCH_UP, &|| {
+                    until_waiters(&views, 1);
+                    Ok(view(5, 1))
+                })
+            })
+        };
+        // Wait for the leader's flight, then join it needing version 6.
+        while lock(&views.inner.flights).is_empty() {
+            std::thread::yield_now();
+        }
+        let got = views
+            .coalesce("lab", &|| Ok(6), &|| Ok(Some(view(6, 1))), &|| {
+                Ok(view(7, 1))
+            })
+            .unwrap();
+        assert!(got.version >= 6, "got {}", got.version);
+        assert_eq!(leader.join().unwrap().unwrap().version, 5);
+    }
+
+    #[test]
+    fn compacted_views_publish_newest_wins() {
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        let v3 = advanced(&v2, 1, 2);
+        views.publish("lab", &v3, max);
+        // Older than the cached view but newer than its base: parked, not served.
+        let c2 = Arc::new(v2.compacted().unwrap());
+        views.inner.offer_compacted("lab", c2.clone(), max);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &v3));
+        assert_eq!(views.bytes(), v3.resident_bytes + c2.resident_bytes);
+        let parked = views.take_parked("lab").expect("parked");
+        assert!(Arc::ptr_eq(&parked, &c2));
+        assert!(views.take_parked("lab").is_none(), "taken once");
+        // At the cached version: replaces it.
+        let c3 = Arc::new(v3.compacted().unwrap());
+        views.inner.offer_compacted("lab", c3.clone(), max);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &c3));
+        assert_eq!(c3.delta_len(), 0);
+        // No newer than the cached base: discarded (cache never moves back).
+        views.inner.offer_compacted("lab", c2.clone(), max);
+        views
+            .inner
+            .offer_compacted("lab", Arc::new(v3.compacted().unwrap()), max);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &c3));
+        assert!(views.take_parked("lab").is_none());
+        // Over max bytes: discarded.
+        let v4 = advanced(&c3, 1, 2);
+        views.publish("lab", &v4, max);
+        views
+            .inner
+            .offer_compacted("lab", Arc::new(v4.compacted().unwrap()), 1);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &v4));
+        // A parked view is dropped once a newer base is published.
+        let v5 = advanced(&v4, 1, 2);
+        views.publish("lab", &v5, max);
+        views
+            .inner
+            .offer_compacted("lab", Arc::new(v4.compacted().unwrap()), max);
+        assert!(views.take_parked("lab").is_some());
+        views
+            .inner
+            .offer_compacted("lab", Arc::new(v4.compacted().unwrap()), max);
+        views.publish("lab", &Arc::new(v5.compacted().unwrap()), max);
+        assert!(views.take_parked("lab").is_none());
+        // No cached view: nothing to publish into.
+        let other = HeadViews::default();
+        other.inner.offer_compacted("lab", c3, max);
+        assert!(other.cached("lab").is_none());
+    }
+
+    #[test]
+    fn a_large_delta_is_compacted_in_the_background() {
+        let views = HeadViews::default();
+        let base = view(1, 4);
+        let small = advanced(&base, 10, 1);
+        views.publish("lab", &small, u64::MAX);
+        views.maybe_compact("lab", &small, u64::MAX);
+        assert!(views.wait_idle());
+        assert_eq!(views.compactions(), 0, "below the low-water mark");
+
+        let big = advanced(&small, 1, 130);
+        views.publish("lab", &big, u64::MAX);
+        views.maybe_compact("lab", &big, u64::MAX);
+        // Already queued or running for this namespace: not queued twice.
+        views.maybe_compact("lab", &big, u64::MAX);
+        assert!(views.wait_idle());
+        assert_eq!(views.compactions(), 1);
+        assert_eq!(views.compaction_failures(), 0);
+        let cached = views.cached("lab").unwrap();
+        assert_eq!(cached.version, big.version);
+        assert_eq!(cached.delta_len(), 0, "the compacted base replaced it");
+        assert_eq!(
+            cached.nodes().cloned().collect::<Vec<_>>(),
+            big.nodes().cloned().collect::<Vec<_>>()
+        );
+        assert!(!lock(&views.inner.slots)["lab"].compacting);
+        // Dropping joins the worker.
+        drop(views);
     }
 }

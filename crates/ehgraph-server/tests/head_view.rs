@@ -136,6 +136,16 @@ fn counters(graph: &EhGraph) -> (u64, u64, u64) {
     )
 }
 
+/// One sample (by its `name{` prefix) from the metrics text.
+fn metric(graph: &EhGraph, prefix: &str) -> u64 {
+    let text = graph.metrics_text();
+    text.lines()
+        .find(|l| l.starts_with(prefix))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("{prefix} missing from metrics:\n{text}"))
+}
+
 /// `ehgraph_recent_commits_bytes` from the metrics text.
 fn ring_bytes(graph: &EhGraph) -> u64 {
     let text = graph.metrics_text();
@@ -179,8 +189,10 @@ async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
         "a cached namespace keeps its commits"
     );
 
-    // Many distinct new elements cross the delta limit (256 for a small graph)
-    // once: exactly one rebuild, then advancing resumes on the new base.
+    // Many distinct new elements: at half the delta limit (128 of 256 for a small
+    // graph) the view is compacted in the background. Without waiting for it,
+    // the limit may still be crossed once (at most one rebuild), then advancing
+    // resumes on the new base.
     for i in 0..300 {
         cypher(
             app,
@@ -194,7 +206,111 @@ async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
         vec![json!([300])]
     );
     let (rebuilds_end, _, _) = counters(&h.graph);
-    assert_eq!(rebuilds_end, rebuilds + 1);
+    assert!(rebuilds_end <= rebuilds + 1, "{rebuilds} -> {rebuilds_end}");
+    assert!(h.graph.wait_head_views_idle());
+    assert!(metric(&h.graph, "ehgraph_head_view_compactions_total{") >= 1);
+}
+
+/// Background compaction keeps a namespace under steady distinct writes off the
+/// synchronous rebuild path: well over the delta limit's worth of new elements,
+/// no rebuild, and every read still equals a fresh build.
+#[tokio::test]
+async fn background_compaction_keeps_distinct_writes_off_the_rebuild_path() {
+    let h = harness().await;
+    let app = &h.app;
+    cypher(app, "CREATE (:Item {id: 'seed', i: -1})", json!({})).await;
+    rows(app, "MATCH (x:Item) RETURN count(x)", json!({})).await; // cache a view
+    let (rebuilds, _, _) = counters(&h.graph);
+    let compactions = metric(&h.graph, "ehgraph_head_view_compactions_total{");
+    for i in 0..1200 {
+        cypher(
+            app,
+            "CREATE (:Item {id: $id, i: $i})",
+            json!({"id": format!("i{i:04}"), "i": i}),
+        )
+        .await;
+        if i % 10 == 9 {
+            assert_eq!(
+                rows(app, "MATCH (x:Item) RETURN count(x)", json!({})).await,
+                vec![json!([i + 2])],
+                "read after write #{i}"
+            );
+        }
+        // Let a queued compaction land before the next write (deterministic).
+        assert!(h.graph.wait_head_views_idle());
+    }
+    let (rebuilds_after, _, bytes) = counters(&h.graph);
+    assert_eq!(rebuilds_after, rebuilds, "no synchronous rebuild");
+    assert!(bytes > 0, "the compacted view is cached");
+    let compactions_after = metric(&h.graph, "ehgraph_head_view_compactions_total{");
+    assert!(
+        compactions_after > compactions,
+        "{compactions} -> {compactions_after}"
+    );
+    assert_eq!(
+        metric(&h.graph, "ehgraph_head_view_compaction_failures_total{"),
+        0
+    );
+
+    let session = ok(
+        app,
+        "graph.session.open",
+        json!({"namespace": "lab", "owner": "t"}),
+    )
+    .await;
+    let sid = session["data"]["graph_session_id"].as_str().unwrap();
+    for query in [
+        "MATCH (x:Item) RETURN count(x)",
+        "MATCH (x:Item) RETURN x.id, x.i",
+        "MATCH (x:Item) WHERE x.i >= 1190 RETURN x.id",
+    ] {
+        let head = cypher(app, query, json!({})).await;
+        let fresh = ok(
+            app,
+            "graph.cypher",
+            json!({"namespace": "lab", "query": query, "graph_session_id": sid}),
+        )
+        .await;
+        assert_eq!(head["graph_version"], fresh["graph_version"], "{query}");
+        assert_eq!(head["data"]["rows"], fresh["data"]["rows"], "{query}");
+    }
+    for args in [
+        json!({"limit": 1000}),
+        json!({"limit": 1000, "cursor": "i0999"}),
+    ] {
+        let mut head_args = args.clone();
+        head_args["namespace"] = json!("lab");
+        let mut session_args = head_args.clone();
+        session_args["graph_session_id"] = json!(sid);
+        let head = ok(app, "graph.query", head_args).await;
+        let fresh = ok(app, "graph.query", session_args).await;
+        assert_eq!(head["data"], fresh["data"], "graph.query {args}");
+    }
+    assert_eq!(counters(&h.graph).0, rebuilds, "still no rebuild");
+}
+
+/// Concurrent reads of a namespace with no cached view share one rebuild.
+#[tokio::test]
+async fn concurrent_cold_reads_share_one_rebuild() {
+    let h = harness().await;
+    let nodes: Vec<Value> = (0..3000)
+        .map(|i| json!({"id": format!("n{i:05}"), "type": "N", "props": {"i": i}}))
+        .collect();
+    upsert(&h.app, json!(nodes), json!([])).await;
+    let (rebuilds, _, _) = counters(&h.graph);
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let app = h.app.clone();
+            tokio::spawn(async move { rows(&app, "MATCH (n:N) RETURN count(n)", json!({})).await })
+        })
+        .collect();
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), vec![json!([3000])]);
+    }
+    let (rebuilds_after, _, _) = counters(&h.graph);
+    assert_eq!(rebuilds_after, rebuilds + 1, "one shared rebuild");
+    let coalesced = metric(&h.graph, "ehgraph_head_view_rebuilds_coalesced_total{");
+    assert!(coalesced <= 15, "coalesced {coalesced}");
 }
 
 #[tokio::test]

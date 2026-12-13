@@ -108,8 +108,27 @@ impl Base {
 
 impl SessionGraph {
     pub fn from_materialized(graph: &MaterializedGraph) -> Result<Self, EhError> {
-        let nodes = graph.node_list();
-        let edges = graph.edge_list();
+        Self::from_sorted(graph.version, graph.node_list(), graph.edge_list())
+    }
+
+    /// This view rebuilt as a flat base with an empty delta, at the same version.
+    /// Reads equal a fresh [`SessionGraph::from_materialized`] at `version`
+    /// (`nodes()` / `edges()` already yield the merged elements in id order), but
+    /// this needs no store access: background head-view compaction builds from the
+    /// cached view, so it holds the store lock for no time at all.
+    pub fn compacted(&self) -> Result<Self, EhError> {
+        if self.delta.is_empty() && self.base_version == self.version {
+            return Ok(self.clone());
+        }
+        Self::from_sorted(
+            self.version,
+            self.nodes().cloned().collect(),
+            self.edges().cloned().collect(),
+        )
+    }
+
+    /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.
+    fn from_sorted(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
         let node_batch = nodes_to_batch(&nodes)?;
         let edge_batch = edges_to_batch(&edges)?;
         let mut node_index = HashMap::with_capacity(nodes.len());
@@ -154,9 +173,9 @@ impl SessionGraph {
         let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
         let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
         Ok(Self {
-            version: graph.version,
+            version,
             resident_bytes,
-            base_version: graph.version,
+            base_version: version,
             base: Arc::new(Base {
                 nodes,
                 edges,

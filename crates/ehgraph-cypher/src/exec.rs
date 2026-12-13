@@ -9,6 +9,7 @@ use ehgraph_core::{
     default_edge_id, validate_id, ActiveFilter, Edge, EdgeInput, Node, NodeInput, PropValue,
 };
 use ehgraph_memory::SessionGraph;
+use ehgraph_store::MaterializedGraph;
 use serde_json::{json, Value as Json};
 
 use crate::ast::*;
@@ -426,9 +427,12 @@ pub struct Overlay {
 /// after the snapshot intersects the footprint:
 ///
 /// - `nodes` / `edges`: element ids looked up (present or not) or written;
-/// - `labels`: labels scanned (catches nodes created or relabelled into a scan);
+/// - `labels`: labels scanned (catches nodes created or relabelled into or out
+///   of a scan);
 /// - `out_of` / `in_of`: nodes whose outgoing / incoming adjacency was read
-///   (catches edges created, changed or removed at those nodes);
+///   (catches edges created, changed or removed at those nodes, edges moved onto
+///   or away from them, and edges made (un)traversable by their other endpoint
+///   becoming active or inactive);
 /// - `all_nodes`: a label-less node scan (any node change conflicts).
 #[derive(Debug, Clone, Default)]
 pub struct Footprint {
@@ -452,33 +456,112 @@ impl Footprint {
 
     /// The first element changed after `since` (its `version_updated > since`)
     /// that this footprint depends on, described for an error message.
-    pub fn conflict<'a>(
+    ///
+    /// `snapshot` is the view the transaction read (at `since`); `head` is the
+    /// committed graph it is validated against.
+    ///
+    /// - A changed edge is checked by its head image **and** its snapshot image: an
+    ///   explicit-id upsert can move an edge's `src` / `dst`, and an edge moved away
+    ///   from a node whose adjacency was read conflicts though its head image no
+    ///   longer names that node. The snapshot image is only considered when it was
+    ///   traversable there (edge and both endpoints active), i.e. when it was part
+    ///   of a snapshot adjacency at all.
+    /// - Adjacency hides edges whose other endpoint is not an active node, so a node
+    ///   whose activity changed after `since` (reactivated, created at a dangling
+    ///   endpoint, or deactivated) can change a read adjacency without any of its
+    ///   edges changing: such a node's active `head` edges (both directions) whose
+    ///   far endpoint is active are checked against `out_of` / `in_of`. This is
+    ///   fused into the single pass over `head.edges` (no per-node adjacency
+    ///   lookups under the store lock). Nodes with no edge into a read adjacency
+    ///   do not conflict.
+    /// - A node relabelled out of a scanned label is caught by its id (a scan
+    ///   records the ids it binds) and by its old label being scanned.
+    pub fn conflict(
         &self,
         since: u64,
-        nodes: impl IntoIterator<Item = &'a Node>,
-        edges: impl IntoIterator<Item = &'a Edge>,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
     ) -> Option<String> {
-        for n in nodes {
-            if n.version_updated > since
-                && (self.all_nodes
-                    || self.nodes.contains(&n.id)
-                    || self.labels.contains(&n.type_name))
+        let adjacency = !self.out_of.is_empty() || !self.in_of.is_empty();
+        // Nodes whose active flag changed after `since` and whose own adjacency
+        // was not read: their incident edges are checked in the single edge pass.
+        let mut toggled: HashMap<&str, &Node> = HashMap::new();
+        for n in head.nodes.values() {
+            if n.version_updated <= since {
+                continue;
+            }
+            let old = snapshot.node(&n.id);
+            if self.all_nodes
+                || self.nodes.contains(&n.id)
+                || self.labels.contains(&n.type_name)
+                || old.is_some_and(|o| self.labels.contains(&o.type_name))
             {
                 return Some(format!(
                     "node {} ({}) changed at version {} after this transaction's snapshot {}",
                     n.id, n.type_name, n.version_updated, since
                 ));
             }
+            let was_active = old.is_some_and(|o| o.active);
+            if !adjacency || was_active == n.active {
+                continue;
+            }
+            if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
+                return Some(format!(
+                    "node {} ({}) became {} at version {} after this transaction's snapshot {}",
+                    n.id,
+                    n.type_name,
+                    if n.active { "active" } else { "inactive" },
+                    n.version_updated,
+                    since
+                ));
+            }
+            toggled.insert(n.id.as_str(), n);
         }
-        for e in edges {
+        // Whether `id` is an active node in the snapshot (so an edge at it can be
+        // in a snapshot adjacency) / in head.
+        let snap_active = |id: &str| snapshot.node(id).is_some_and(|n| n.active);
+        let head_active = |id: &str| head.nodes.get(id).is_some_and(|n| n.active);
+        for e in head.edges.values() {
             if e.version_updated > since
                 && (self.edges.contains(&e.id)
                     || self.out_of.contains(&e.src)
-                    || self.in_of.contains(&e.dst))
+                    || self.in_of.contains(&e.dst)
+                    // The snapshot image only matters if it was traversable,
+                    // i.e. actually part of a snapshot adjacency.
+                    || (adjacency
+                        && snapshot.edge(&e.id).is_some_and(|old| {
+                            old.active
+                                && (self.out_of.contains(&old.src)
+                                    || self.in_of.contains(&old.dst))
+                                && snap_active(&old.src)
+                                && snap_active(&old.dst)
+                        })))
             {
                 return Some(format!(
                     "relationship {} changed at version {} after this transaction's snapshot {}",
                     e.id, e.version_updated, since
+                ));
+            }
+            // An unchanged active edge made (un)traversable by an endpoint whose
+            // activity changed. The far endpoint must be active (if its activity
+            // changed too, it is caught above by its own id).
+            if toggled.is_empty() || !e.active {
+                continue;
+            }
+            let hit = match (toggled.get(e.src.as_str()), toggled.get(e.dst.as_str())) {
+                (Some(n), _) if self.in_of.contains(&e.dst) && head_active(&e.dst) => Some(*n),
+                (_, Some(n)) if self.out_of.contains(&e.src) && head_active(&e.src) => Some(*n),
+                _ => None,
+            };
+            if let Some(n) = hit {
+                return Some(format!(
+                    "relationship {} became {} at version {} (node {} became {}) after this transaction's snapshot {}",
+                    e.id,
+                    if n.active { "traversable" } else { "untraversable" },
+                    n.version_updated,
+                    n.id,
+                    if n.active { "active" } else { "inactive" },
+                    since
                 ));
             }
         }

@@ -518,7 +518,9 @@ impl Footprint {
     /// id order, nodes first, like the full scan.
     ///
     /// `Err` when the history is not provably that: wrong length, a version gap,
-    /// or an op naming an element missing from `head`. Use [`Self::conflict`] then
+    /// or an op naming an element missing from `head`; also when the candidate
+    /// edges (changed, plus the raw degree of toggled nodes) exceed the indexed
+    /// budget, where the scan is cheaper. Use [`Self::conflict`] then
     /// ([`Self::conflict_with`] does).
     pub fn conflict_indexed(
         &self,
@@ -564,6 +566,13 @@ impl Footprint {
                 }
             }
         }
+        // Speed only: a hub toggle can pull in far more candidate edges than the
+        // ops named; past the same budget `conflict_checked` uses for ops, one
+        // plain scan is cheaper than collecting them (under the store lock).
+        let toggled_degree: usize = toggled.keys().map(|id| head.adjacent_degree(id)).sum();
+        if candidate_edges.len() + toggled_degree > indexed_budget(head) {
+            return Err(Fallback::Budget);
+        }
         // Unchanged active edges made (un)traversable by a toggled endpoint.
         for id in toggled.keys() {
             candidate_edges.extend(head.adjacent_edge_ids(id));
@@ -605,8 +614,7 @@ impl Footprint {
             let ops: usize = batches.iter().map(|b| b.ops.len()).sum();
             // Speed only (either path gives the same answer): a delta touching
             // a large part of a large graph is cheaper to check by one plain scan.
-            let size = head.nodes.len() + head.edges.len();
-            if ops <= (size / 8).max(INDEXED_MIN_OPS) {
+            if ops <= indexed_budget(head) {
                 if let Ok(found) = self.conflict_indexed(since, snapshot, head, batches) {
                     return (found, ConflictPath::Indexed);
                 }
@@ -722,6 +730,12 @@ impl Footprint {
 /// up to this many ops (and up to an eighth of the graph's elements beyond it).
 const INDEXED_MIN_OPS: usize = 64;
 
+/// How much work (history ops, or candidate edges) the indexed check may take
+/// on before the full scan of `head` is the cheaper exact answer.
+fn indexed_budget(head: &MaterializedGraph) -> usize {
+    ((head.nodes.len() + head.edges.len()) / 8).max(INDEXED_MIN_OPS)
+}
+
 /// Outcome of the shared node predicate for one head node.
 enum NodeCheck {
     /// Not changed after the snapshot, or changed in no way the footprint saw.
@@ -741,6 +755,9 @@ pub enum Fallback {
     History,
     /// An op names an element `head` does not have.
     Missing(String),
+    /// Changed edges plus the degree of nodes whose activity changed exceed the
+    /// indexed budget (e.g. a hub toggled): the full scan is cheaper.
+    Budget,
 }
 
 /// Which check [`Footprint::conflict_checked`] used.

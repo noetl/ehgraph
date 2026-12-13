@@ -709,6 +709,49 @@ fn an_endpoint_activity_change_behind_an_untraversable_edge_is_not_a_conflict() 
     assert_eq!(fp(&["a"], &["b"]).checked(1, &snapshot, &head), None);
 }
 
+/// Review finding: toggling a hub would pull all its edges into the indexed
+/// check's candidate set from a one-op history; past the budget it falls back to
+/// the exact full scan, with the identical answer.
+#[test]
+fn a_hub_toggle_over_the_indexed_budget_falls_back_to_the_full_scan() {
+    let leaves: Vec<String> = (0..500).map(|i| format!("l{i:03}")).collect();
+    let nodes = |hub: Node| {
+        let mut v: Vec<Node> = leaves.iter().map(|id| node(id, "N", &[])).collect();
+        v.push(hub);
+        v.push(node("z", "N", &[]));
+        v
+    };
+    let edges: Vec<Edge> = leaves.iter().map(|l| edge("h", "R", l)).collect();
+    let snapshot = SessionGraph::from_materialized(&MaterializedGraph::from_elements(
+        1,
+        nodes(node("h", "N", &[])),
+        edges.clone(),
+    ))
+    .unwrap();
+    let mut inactive_h = at(node("h", "N", &[]), 2);
+    inactive_h.active = false;
+    let head = MaterializedGraph::from_elements(2, nodes(inactive_h), edges);
+    let batches = history(1, &head);
+    assert_eq!(batches[0].ops.len(), 1, "one op: the hub");
+    let refs: Vec<&ChangeBatch> = batches.iter().collect();
+    for f in [fp(&[], &["l250"]), fp(&["z"], &["z"])] {
+        let full = f.conflict(1, &snapshot, &head);
+        assert_eq!(
+            f.conflict_indexed(1, &snapshot, &head, &refs),
+            Err(ehgraph_cypher::Fallback::Budget)
+        );
+        assert_eq!(
+            f.conflict_checked(1, &snapshot, &head, Some(&refs)),
+            (full, ehgraph_cypher::ConflictPath::FullScan)
+        );
+    }
+    let why = fp(&[], &["l250"])
+        .conflict(1, &snapshot, &head)
+        .expect("conflict");
+    assert!(why.contains("untraversable"), "{why}");
+    assert_eq!(fp(&["z"], &["z"]).conflict(1, &snapshot, &head), None);
+}
+
 /// The indexed check reports an op naming an element missing from head (it can
 /// not prove the delta complete) instead of guessing.
 #[test]

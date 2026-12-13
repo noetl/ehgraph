@@ -66,6 +66,11 @@ impl MaterializedGraph {
         out.iter().chain(inc.iter()).map(String::as_str)
     }
 
+    /// The number of ids [`Self::adjacent_edge_ids`] yields, in O(log N).
+    pub fn adjacent_degree(&self, id: &str) -> usize {
+        self.out_adj.get(id).map_or(0, Vec::len) + self.in_adj.get(id).map_or(0, Vec::len)
+    }
+
     fn edge_refs<'a>(&'a self, index: &BTreeMap<String, Vec<String>>, id: &str) -> Vec<&'a Edge> {
         index
             .get(id)

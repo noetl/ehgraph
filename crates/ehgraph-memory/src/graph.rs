@@ -1037,7 +1037,9 @@ fn csr_unless(lists: &[Vec<u32>], cancelled: &dyn Fn() -> bool) -> Option<(Vec<u
         false
     };
     let mut offsets = Vec::with_capacity(lists.len() + 1);
-    let mut edges = Vec::new();
+    // Sized up front (one pass over the list lengths, no poll), so the chunked
+    // copy below never regrows it: exact capacity even for a hub list.
+    let mut edges = Vec::with_capacity(lists.iter().map(Vec::len).sum());
     offsets.push(0);
     for list in lists {
         for chunk in list.chunks(CANCEL_CHECK_EVERY) {
@@ -1235,5 +1237,17 @@ mod tests {
         .expect("not cancelled");
         assert_eq!(built, csr_reference(&empty));
         assert_eq!(calls.get(), 2);
+    }
+
+    /// The flattened entries are sized once from the list lengths, so a hub
+    /// list just past one chunk does not leave doubled capacity behind.
+    #[test]
+    fn csr_edges_are_exactly_sized() {
+        let hub = CANCEL_CHECK_EVERY + 1;
+        let lists: Vec<Vec<u32>> = vec![(0..hub as u32).collect(), vec![7]];
+        let (offsets, edges) = csr_unless(&lists, &|| false).expect("not cancelled");
+        assert_eq!(edges.len(), hub + 1);
+        assert_eq!(edges.capacity(), edges.len());
+        assert_eq!(offsets, vec![0, hub as u32, hub as u32 + 1]);
     }
 }

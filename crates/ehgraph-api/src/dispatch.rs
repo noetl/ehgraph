@@ -553,7 +553,8 @@ impl HeadViews {
 
     /// Drop `views` off the request path: those on `keep`'s base free only a
     /// delta and are dropped here; the rest are handed to the background thread
-    /// (dropped here only if it cannot take them). Call with no lock held.
+    /// or, while it is busy, to a short-lived retire thread (dropped here only if
+    /// neither can take them). Call with no lock held.
     ///
     /// While the worker has work (`busy > 0`, e.g. a compaction building for
     /// minutes) a retire queued behind it would keep a replaced base, possibly

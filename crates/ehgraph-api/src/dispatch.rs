@@ -89,6 +89,9 @@ pub struct HeadViews {
 const COMPACT_MIN_DELTA: usize = 128;
 /// Compaction jobs waiting for the worker, store-wide.
 const COMPACT_QUEUE: usize = 64;
+/// Short-lived threads dropping retired views while the worker is busy, at
+/// most (beyond that, retires queue for the worker as when it is idle).
+const RETIRE_THREADS: u64 = 2;
 /// How long a caller waits for another caller's rebuild before rebuilding itself.
 const FLIGHT_WAIT: Duration = Duration::from_secs(30);
 
@@ -112,7 +115,15 @@ struct HeadInner {
     /// by the worker only after the item (and every view it holds) is dropped,
     /// so `0` means the worker is idle with an empty queue.
     busy: AtomicU64,
+    /// Retire threads alive (see [`HeadViews::retire`]); lowered by each thread
+    /// after its views are dropped. Independent of `busy`: these threads are not
+    /// the worker, hold only view `Arc`s and are never joined.
+    retire_threads: AtomicU64,
     stop: AtomicBool,
+    /// Test hook: run once, on the worker, at the first cancellation check of a
+    /// running compaction (i.e. after it has started building).
+    #[cfg(test)]
+    cancel_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// One namespace in the cache. A slot outlives its view (it is never removed),
@@ -411,8 +422,23 @@ impl HeadInner {
             return;
         }
         let stopped = || self.stop.load(Ordering::SeqCst);
+        // Checked by `compacted_unless` every few thousand elements while it
+        // builds (it takes the slots lock, so never per element): shutdown, or a
+        // newer / different base was cached meanwhile (a synchronous rebuild, an
+        // eviction). Gives up at once instead of building a base that would only
+        // be discarded while keeping the old view alive (noetl/ehgraph#43).
+        let cancelled = || {
+            #[cfg(test)]
+            {
+                let hook = lock(&self.cancel_hook).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            stopped() || !self.still_wanted(&job.namespace, &job.view)
+        };
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.view.compacted_unless(&stopped)
+            job.view.compacted_unless(&cancelled)
         }));
         match built {
             Ok(Ok(Some(view))) if !stopped() => {
@@ -464,7 +490,9 @@ impl HeadViews {
         self.inner.compaction_failures.load(Ordering::Relaxed)
     }
 
-    /// Background compactions not run: queue full, worker unavailable, or shutdown.
+    /// Background compactions not run or given up: queue full, worker
+    /// unavailable, shutdown, or stale (a newer or different base was cached
+    /// before or while it ran).
     pub fn compactions_skipped(&self) -> u64 {
         self.inner.compactions_skipped.load(Ordering::Relaxed)
     }
@@ -519,13 +547,68 @@ impl HeadViews {
     /// Drop `views` off the request path: those on `keep`'s base free only a
     /// delta and are dropped here; the rest are handed to the background thread
     /// (dropped here only if it cannot take them). Call with no lock held.
+    ///
+    /// While the worker has work (`busy > 0`, e.g. a compaction building for
+    /// minutes) a retire queued behind it would keep a replaced base, possibly
+    /// gigabytes, alive beside the new one (noetl/ehgraph#43). Then the views go
+    /// to a short-lived retire thread instead (at most `RETIRE_THREADS` at once;
+    /// beyond that, or if one cannot start, they queue for the worker as before).
     fn retire(&self, mut views: Vec<Arc<SessionGraph>>, keep: Option<&SessionGraph>) {
         if let Some(keep) = keep {
             views.retain(|old| !old.shares_base(keep));
         }
-        if !views.is_empty() {
-            let _ = self.send(Work::Retire(views));
+        if views.is_empty() {
+            return;
         }
+        if self.inner.busy.load(Ordering::SeqCst) > 0 {
+            views = match self.retire_on_thread(views) {
+                Ok(()) => return,
+                Err(views) => views,
+            };
+        }
+        let _ = self.send(Work::Retire(views));
+    }
+
+    /// Drop `views` on a new short-lived thread. Gives them back when
+    /// `RETIRE_THREADS` are already running or the thread cannot start (never
+    /// dropping them on the calling thread).
+    fn retire_on_thread(
+        &self,
+        views: Vec<Arc<SessionGraph>>,
+    ) -> Result<(), Vec<Arc<SessionGraph>>> {
+        let running = &self.inner.retire_threads;
+        if running.fetch_add(1, Ordering::SeqCst) >= RETIRE_THREADS {
+            running.fetch_sub(1, Ordering::SeqCst);
+            return Err(views);
+        }
+        /// Lowers `retire_threads` however the thread ends, or with the closure
+        /// if the thread never starts.
+        struct Running(Arc<HeadInner>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.retire_threads.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let running = Running(self.inner.clone());
+        // The views travel by channel, so a failed spawn hands them back.
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Arc<SessionGraph>>>();
+        let spawned = std::thread::Builder::new()
+            .name("ehgraph-head-retire".into())
+            .spawn(move || {
+                let _running = running;
+                if let Ok(views) = rx.recv() {
+                    let dropped =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(views)));
+                    if dropped.is_err() {
+                        tracing::warn!("head view retire panicked");
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "head view retire thread did not start");
+            return Err(views);
+        }
+        tx.send(views).map_err(|err| err.0)
     }
 
     /// Take the parked compacted view of `namespace`, for the caller to catch up.
@@ -1630,9 +1713,13 @@ impl Engine {
         // advance; on before the read, so no commit after its version is missed.
         // `publish_view` turns it off again if the view is not cached.
         self.store.track_recent_commits(namespace, true)?;
-        let view = Arc::new(SessionGraph::from_materialized(
-            &self.store.graph_at(namespace, None)?,
-        )?);
+        // Copy only the element lists out of the live graph, under the store lock,
+        // with the version they belong to; build the view after the lock is
+        // released. No intermediate clone of the whole graph (noetl/ehgraph#43).
+        let (version, nodes, edges) = self.store.with_head(namespace, |graph| {
+            (graph.version, graph.node_list(), graph.edge_list())
+        })?;
+        let view = Arc::new(SessionGraph::from_lists(version, nodes, edges)?);
         self.head_views
             .inner
             .rebuilds
@@ -2575,6 +2662,84 @@ mod tests {
         eventually("worker idle", || inner.busy.load(Ordering::SeqCst) == 0);
     }
 
+    /// noetl/ehgraph#43: a base replaced while the worker is busy (a long
+    /// compaction) is dropped at once, not queued behind the worker.
+    #[test]
+    fn a_replaced_base_is_not_queued_behind_a_busy_worker() {
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        let old = view(1, 50);
+        views.publish("lab", &old, max);
+        let old_base = Arc::downgrade(&old);
+        drop(old);
+        // Stands in for a long compaction: holds the worker until released (or
+        // until the test fails and drops `release`).
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let slow = Work::Run(Box::new(move || {
+            let _ = started.send(());
+            let _ = released.recv();
+        }));
+        assert!(views.send(slow).is_ok());
+        running
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker blocked");
+        // A rebuild publishes a view on a new base while the worker is blocked.
+        let rebuilt = view(2, 2);
+        views.publish("lab", &rebuilt, max);
+        // The old base is freed with the worker still blocked, nothing queued
+        // behind it.
+        eventually("old base dropped while the worker is blocked", || {
+            old_base.strong_count() == 0
+        });
+        assert_eq!(
+            views.inner.busy.load(Ordering::SeqCst),
+            1,
+            "only the blocker"
+        );
+        eventually("retire thread done", || {
+            views.inner.retire_threads.load(Ordering::SeqCst) == 0
+        });
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &rebuilt));
+        release.send(()).unwrap();
+        eventually("worker idle", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        // Idle again: a retire goes back to the worker (no retire thread).
+        let newer = view(3, 2);
+        views.publish("lab", &newer, max);
+        let rebuilt_base = Arc::downgrade(&rebuilt);
+        drop(rebuilt);
+        eventually("retired by the worker", || rebuilt_base.strong_count() == 0);
+        assert_eq!(views.inner.retire_threads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn retire_threads_are_capped() {
+        let views = HeadViews::default();
+        views
+            .inner
+            .retire_threads
+            .store(super::RETIRE_THREADS, Ordering::SeqCst);
+        let retired = view(1, 2);
+        let back = views.retire_on_thread(vec![retired.clone()]);
+        assert!(
+            back.is_err_and(|v| Arc::ptr_eq(&v[0], &retired)),
+            "handed back"
+        );
+        assert_eq!(
+            views.inner.retire_threads.load(Ordering::SeqCst),
+            super::RETIRE_THREADS
+        );
+        views.inner.retire_threads.store(0, Ordering::SeqCst);
+        let weak = Arc::downgrade(&retired);
+        assert!(views.retire_on_thread(vec![retired]).is_ok());
+        eventually("dropped on the retire thread", || weak.strong_count() == 0);
+        eventually("retire thread done", || {
+            views.inner.retire_threads.load(Ordering::SeqCst) == 0
+        });
+    }
+
     #[test]
     fn a_panicking_job_neither_kills_the_worker_nor_sticks_its_flags() {
         let max = u64::MAX;
@@ -2602,6 +2767,87 @@ mod tests {
         assert!(views.wait_idle());
         assert_eq!(views.compactions(), 1);
         assert!(!lock(&views.inner.slots)["lab"].compacting);
+    }
+
+    #[test]
+    fn a_running_compaction_gives_up_once_a_newer_base_is_cached() {
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        views.publish("lab", &v2, max);
+        // Blocks the compaction at its first cancellation check inside
+        // `compacted_unless`: past the dequeue `still_wanted` check, building.
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        *lock(&views.inner.cancel_hook) = Some(Box::new(move || {
+            let _ = started.send(());
+            let _ = released.recv();
+        }));
+        lock(&views.inner.slots).get_mut("lab").unwrap().compacting = true;
+        views.inner.pending.fetch_add(1, Ordering::SeqCst);
+        let job = super::CompactJob {
+            namespace: "lab".into(),
+            view: v2.clone(),
+            max_bytes: max,
+        };
+        assert!(views.send(Work::Compact(job)).is_ok());
+        running
+            .recv_timeout(Duration::from_secs(30))
+            .expect("compaction started building");
+        assert_eq!(Arc::strong_count(&v2), 3, "test, cache and job");
+        // A synchronous rebuild publishes a newer flat base meanwhile (the
+        // worker being busy, the replaced v2 is dropped on a retire thread).
+        let rebuilt = view(3, 2);
+        views.publish("lab", &rebuilt, max);
+        release.send(()).unwrap();
+        eventually("worker idle", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        eventually("retire thread done", || {
+            views.inner.retire_threads.load(Ordering::SeqCst) == 0
+        });
+        // Cancelled mid-build: counted as skipped, nothing published or parked.
+        assert_eq!(
+            (
+                views.compactions(),
+                views.compactions_skipped(),
+                views.compaction_failures()
+            ),
+            (0, 1, 0)
+        );
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &rebuilt));
+        assert!(views.take_parked("lab").is_none());
+        assert_eq!(views.bytes(), rebuilt.resident_bytes);
+        // The job let go of the old view (only the test's handle is left).
+        assert_eq!(Arc::strong_count(&v2), 1);
+        assert!(!lock(&views.inner.slots)["lab"].compacting);
+        assert_eq!(views.compactions_pending(), 0);
+    }
+
+    #[test]
+    fn still_wanted_only_while_the_cached_base_is_not_newer() {
+        let max = u64::MAX;
+        let views = HeadViews::default();
+        let v1 = view(1, 2);
+        let v2 = advanced(&v1, 1, 2);
+        let v3 = advanced(&v2, 1, 2);
+        // Nothing cached: not wanted.
+        assert!(!views.inner.still_wanted("lab", &v2));
+        // Cached on the same base (even a later version): wanted.
+        views.publish("lab", &v3, max);
+        assert!(views.inner.still_wanted("lab", &v2));
+        assert!(views.inner.still_wanted("lab", &v3));
+        assert!(!views.inner.still_wanted("other", &v2));
+        // A newer flat base cached (a rebuild): no longer wanted.
+        views.publish("lab", &view(4, 2), max);
+        assert!(!views.inner.still_wanted("lab", &v3));
+        // Evicted (a newer view too large to cache): not wanted.
+        let views = HeadViews::default();
+        views.publish("lab", &v3, max);
+        views.publish("lab", &view(5, 200), v3.resident_bytes);
+        assert!(views.cached("lab").is_none());
+        assert!(!views.inner.still_wanted("lab", &v3));
     }
 
     #[test]

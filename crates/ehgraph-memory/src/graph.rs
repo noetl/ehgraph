@@ -106,9 +106,49 @@ impl Base {
     }
 }
 
+/// Elements copied between two cancellation checks in
+/// [`SessionGraph::compacted_unless`].
+const CANCEL_CHECK_EVERY: usize = 4096;
+
+/// Clone `items` into a vector (of expected length `capacity`), checking
+/// `cancelled` before the first item and then every [`CANCEL_CHECK_EVERY`]
+/// items; `None` (the partial copy dropped) as soon as it returns `true`.
+fn cloned_unless<'a, T: Clone + 'a>(
+    items: impl Iterator<Item = &'a T>,
+    capacity: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(capacity);
+    for item in items {
+        if out.len() % CANCEL_CHECK_EVERY == 0 && cancelled() {
+            return None;
+        }
+        out.push(item.clone());
+    }
+    Some(out)
+}
+
 impl SessionGraph {
     pub fn from_materialized(graph: &MaterializedGraph) -> Result<Self, EhError> {
-        Self::from_sorted(graph.version, graph.node_list(), graph.edge_list())
+        Self::from_lists(graph.version, graph.node_list(), graph.edge_list())
+    }
+
+    /// The view of `version` built from its element lists, as
+    /// [`MaterializedGraph::node_list`] / [`MaterializedGraph::edge_list`] return
+    /// them: each sorted by id with unique ids (rejected otherwise). Equals
+    /// [`SessionGraph::from_materialized`] of the graph the lists came from.
+    ///
+    /// Lets a caller copy the lists out of the store's live graph under its lock
+    /// ([`ehgraph_store::Store::with_head`]) and build the view after releasing
+    /// it, instead of cloning the whole graph first (noetl/ehgraph#43).
+    pub fn from_lists(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
+        if !nodes.windows(2).all(|w| w[0].id < w[1].id) {
+            return Err(EhError::invalid("node list is not sorted by unique id"));
+        }
+        if !edges.windows(2).all(|w| w[0].id < w[1].id) {
+            return Err(EhError::invalid("edge list is not sorted by unique id"));
+        }
+        Self::from_sorted(version, nodes, edges)
     }
 
     /// This view rebuilt as a flat base with an empty delta, at the same version.
@@ -123,17 +163,26 @@ impl SessionGraph {
         Ok(self.compacted_unless(&|| false)?.expect("never cancelled"))
     }
 
-    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) if `cancelled` returns
-    /// `true` when checked between the node and edge phases or before the build.
+    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) as soon as `cancelled`
+    /// returns `true`. It is checked at the start of the node and edge copies and
+    /// every `CANCEL_CHECK_EVERY` (4096) elements within them, after each copy, and
+    /// so before the base is built: a stale compaction stops (and drops what it
+    /// copied) within a few thousand elements instead of building a whole base.
+    /// `cancelled` may take a lock; it is called O(elements / CANCEL_CHECK_EVERY)
+    /// times, never per element.
     pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
         if self.delta.is_empty() && self.base_version == self.version {
             return Ok(Some(self.clone()));
         }
-        let nodes: Vec<Node> = self.nodes().cloned().collect();
+        let Some(nodes) = cloned_unless(self.nodes(), self.node_count(), cancelled) else {
+            return Ok(None);
+        };
         if cancelled() {
             return Ok(None);
         }
-        let edges: Vec<Edge> = self.edges().cloned().collect();
+        let Some(edges) = cloned_unless(self.edges(), self.edge_count(), cancelled) else {
+            return Ok(None);
+        };
         if cancelled() {
             return Ok(None);
         }

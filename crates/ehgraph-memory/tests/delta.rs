@@ -472,6 +472,143 @@ fn compacted_views_equal_fresh_rebuilds() {
     }
 }
 
+/// The head-view rebuild path (noetl/ehgraph#43): lists copied out of the live
+/// graph through `Store::with_head`, then `SessionGraph::from_lists`, equals
+/// `SessionGraph::from_materialized` of a cloned head graph in every read.
+#[test]
+fn views_from_head_lists_equal_from_materialized() {
+    for seed in [0x9E37_79B9_7F4A_7C15u64, 5, 4244] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut rng = Rng(seed);
+        let nodes = (0..12)
+            .map(|i| node_input(&mut rng, &format!("n{i:02}")))
+            .collect();
+        store.upsert(write(nodes, vec![], 1)).unwrap();
+        for step in 0..120i64 {
+            random_commit(&store, &mut rng, 1000 + step, step % 5 == 0);
+        }
+        let (version, nodes, edges) = store
+            .with_head(NS, |g| (g.version, g.node_list(), g.edge_list()))
+            .unwrap();
+        let from_lists = SessionGraph::from_lists(version, nodes, edges).unwrap();
+        let old = rebuild(&store);
+        assert_eq!(from_lists.version, store.head(NS).unwrap(), "seed {seed}");
+        assert!(old.edge_count() > 0, "seed {seed}: no edges to compare");
+        assert_eq!(from_lists.resident_bytes, old.resident_bytes, "seed {seed}");
+        assert_eq!(from_lists.delta_len(), 0);
+        assert_eq!(from_lists.base_version(), version);
+        assert_same(&from_lists, &old, &format!("from_lists seed {seed}"));
+    }
+    // Lists that are not sorted by unique id are rejected, not built wrong.
+    let graph = rebuild_lists_fixture();
+    let mut nodes = graph.node_list();
+    nodes.reverse();
+    assert!(SessionGraph::from_lists(graph.version, nodes, graph.edge_list()).is_err());
+    let mut edges = graph.edge_list();
+    edges.push(edges[0].clone());
+    assert!(SessionGraph::from_lists(graph.version, graph.node_list(), edges).is_err());
+}
+
+/// A stale background compaction gives up mid-build (noetl/ehgraph#43):
+/// `compacted_unless` checks its cancel closure periodically inside the node and
+/// edge copies, not only between phases, and returns `None` from whichever check
+/// first sees `true`.
+#[test]
+fn compacted_unless_gives_up_when_cancelled_mid_build() {
+    use std::cell::Cell;
+    const N: usize = 10_000;
+    let node = |i: usize| Node {
+        id: format!("n{i:05}"),
+        type_name: "T".into(),
+        props: BTreeMap::new(),
+        first_seen: 1,
+        last_seen: 1,
+        active: true,
+        origin: None,
+        source: "t".into(),
+        execution_id: "x".into(),
+        version_created: 1,
+        version_updated: 1,
+    };
+    let nodes: Vec<Node> = (0..N).map(node).collect();
+    let edges: Vec<Edge> = (0..N)
+        .map(|i| Edge {
+            id: format!("e{i:05}"),
+            src: format!("n{i:05}"),
+            dst: format!("n{:05}", (i + 1) % N),
+            type_name: "R".into(),
+            props: BTreeMap::new(),
+            first_seen: 1,
+            last_seen: 1,
+            active: true,
+            origin: None,
+            source: "t".into(),
+            execution_id: "x".into(),
+            version_created: 1,
+            version_updated: 1,
+        })
+        .collect();
+    let base = SessionGraph::from_lists(1, nodes, edges).unwrap();
+    // A delta, so compaction really rebuilds (an empty delta is a cheap clone).
+    let mut extra = node(N);
+    extra.version_created = 2;
+    extra.version_updated = 2;
+    let view = base
+        .advance(
+            &[batch(2, vec![StoredOp::UpsertNode { node: extra }])],
+            usize::MAX,
+        )
+        .unwrap();
+    assert!(view.delta_len() > 0);
+
+    // Never cancelled: builds, and counts the checks.
+    let calls = Cell::new(0usize);
+    let built = view
+        .compacted_unless(&|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .unwrap()
+        .expect("not cancelled");
+    assert_eq!(built.delta_len(), 0);
+    assert_eq!(built.node_count(), N + 1);
+    let total = calls.get();
+    // Two boundary checks (after the node copy, after the edge copy) plus at
+    // least two inside each copy of 10k elements: periodic, not per element.
+    assert!(total >= 6, "only {total} cancellation checks");
+    assert!(
+        total < N / 100,
+        "{total} checks: too many for the closure's lock"
+    );
+
+    // Cancelled at any check (the first is inside the node copy, others inside
+    // the edge copy): gives up, never a partial view.
+    for cancel_at in 1..=total {
+        let calls = Cell::new(0usize);
+        let got = view
+            .compacted_unless(&|| {
+                calls.set(calls.get() + 1);
+                calls.get() >= cancel_at
+            })
+            .unwrap();
+        assert!(got.is_none(), "cancel at check {cancel_at} of {total}");
+        assert_eq!(calls.get(), cancel_at, "stops at the first `true`");
+    }
+}
+
+/// A small graph with at least two nodes and one edge.
+fn rebuild_lists_fixture() -> MaterializedGraph {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut rng = Rng(3);
+    let nodes = vec![node_input(&mut rng, "a"), node_input(&mut rng, "b")];
+    store.upsert(write(nodes, vec![], 1)).unwrap();
+    let edges = vec![edge_input(&mut rng, Some("e1".into()), "a", "b")];
+    store.upsert(write(vec![], edges, 2)).unwrap();
+    store.graph_at(NS, None).unwrap()
+}
+
 fn batch(version: u64, ops: Vec<StoredOp>) -> Arc<ChangeBatch> {
     Arc::new(ChangeBatch {
         namespace: NS.into(),

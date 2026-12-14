@@ -106,21 +106,32 @@ impl Base {
     }
 }
 
-/// Elements copied between two cancellation checks in
-/// [`SessionGraph::compacted_unless`].
+/// Elements processed between two cancellation checks in
+/// [`SessionGraph::compacted_unless`] (the copies and the per-element loops of
+/// the base build).
 const CANCEL_CHECK_EVERY: usize = 4096;
 
+/// Whether `cancelled` says to stop at element `i` of a long loop: checked at
+/// every nonzero multiple of [`CANCEL_CHECK_EVERY`] (the caller checks before
+/// the loop), so never per element.
+fn cancelled_at(i: usize, cancelled: &dyn Fn() -> bool) -> bool {
+    i != 0 && i % CANCEL_CHECK_EVERY == 0 && cancelled()
+}
+
 /// Clone `items` into a vector (of expected length `capacity`), checking
-/// `cancelled` before the first item and then every [`CANCEL_CHECK_EVERY`]
+/// `cancelled` before allocating it and then every [`CANCEL_CHECK_EVERY`]
 /// items; `None` (the partial copy dropped) as soon as it returns `true`.
 fn cloned_unless<'a, T: Clone + 'a>(
     items: impl Iterator<Item = &'a T>,
     capacity: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<T>> {
+    if cancelled() {
+        return None;
+    }
     let mut out = Vec::with_capacity(capacity);
     for item in items {
-        if out.len() % CANCEL_CHECK_EVERY == 0 && cancelled() {
+        if cancelled_at(out.len(), cancelled) {
             return None;
         }
         out.push(item.clone());
@@ -164,12 +175,14 @@ impl SessionGraph {
     }
 
     /// [`SessionGraph::compacted`], giving up (`Ok(None)`) as soon as `cancelled`
-    /// returns `true`. It is checked at the start of the node and edge copies and
-    /// every `CANCEL_CHECK_EVERY` (4096) elements within them, after each copy, and
-    /// so before the base is built: a stale compaction stops (and drops what it
-    /// copied) within a few thousand elements instead of building a whole base.
-    /// `cancelled` may take a lock; it is called O(elements / CANCEL_CHECK_EVERY)
-    /// times, never per element.
+    /// returns `true`. It is checked before each of the node and edge copies
+    /// allocates, every `CANCEL_CHECK_EVERY` (4096) elements within them, after
+    /// the edge copy, and then throughout the base build: between its phases (Arrow
+    /// batches, id indexes, adjacency, CSR) and every `CANCEL_CHECK_EVERY`
+    /// elements of its per-element loops. A stale compaction stops (and drops
+    /// whatever it copied or built) within a few thousand elements instead of
+    /// building a whole base. `cancelled` may take a lock; it is called
+    /// O(elements / CANCEL_CHECK_EVERY) times, never per element.
     pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
         if self.delta.is_empty() && self.base_version == self.version {
             return Ok(Some(self.clone()));
@@ -177,34 +190,67 @@ impl SessionGraph {
         let Some(nodes) = cloned_unless(self.nodes(), self.node_count(), cancelled) else {
             return Ok(None);
         };
-        if cancelled() {
-            return Ok(None);
-        }
+        // The edge copy checks before it allocates: no separate check here.
         let Some(edges) = cloned_unless(self.edges(), self.edge_count(), cancelled) else {
             return Ok(None);
         };
         if cancelled() {
             return Ok(None);
         }
-        Self::from_sorted(self.version, nodes, edges).map(Some)
+        Self::from_sorted_unless(self.version, nodes, edges, cancelled)
     }
 
     /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.
     fn from_sorted(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
+        Ok(Self::from_sorted_unless(version, nodes, edges, &|| false)?.expect("never cancelled"))
+    }
+
+    /// [`SessionGraph::from_sorted`], giving up (`Ok(None)`, everything built so
+    /// far dropped) as soon as `cancelled` returns `true`. It is checked after
+    /// each phase (each Arrow batch, each id index, the adjacency lists, the
+    /// outgoing CSR) and every [`CANCEL_CHECK_EVERY`] elements of the
+    /// per-element loops.
+    fn from_sorted_unless(
+        version: u64,
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, EhError> {
         let node_batch = nodes_to_batch(&nodes)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let edge_batch = edges_to_batch(&edges)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let mut node_index = HashMap::with_capacity(nodes.len());
         for (ordinal, node) in nodes.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             node_index.insert(node.id.clone(), ordinal as u32);
+        }
+        if cancelled() {
+            return Ok(None);
         }
         let mut edge_index = HashMap::with_capacity(edges.len());
         for (ordinal, edge) in edges.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             edge_index.insert(edge.id.clone(), ordinal as u32);
+        }
+        if cancelled() {
+            return Ok(None);
         }
         let mut dangling = HashSet::new();
         let mut out_lists = vec![Vec::new(); nodes.len()];
         let mut in_lists = vec![Vec::new(); nodes.len()];
         for (ordinal, edge) in edges.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             for end in [&edge.src, &edge.dst] {
                 if !node_index.contains_key(end) {
                     dangling.insert(end.clone());
@@ -225,7 +271,14 @@ impl SessionGraph {
             out_lists[src as usize].push(ordinal as u32);
             in_lists[dst as usize].push(ordinal as u32);
         }
+        if cancelled() {
+            return Ok(None);
+        }
         let (out_offsets, out_edges) = csr(&out_lists);
+        drop(out_lists);
+        if cancelled() {
+            return Ok(None);
+        }
         let (in_offsets, in_edges) = csr(&in_lists);
         let arrow_bytes = batch_memory_size(&node_batch) + batch_memory_size(&edge_batch);
         let id_bytes = nodes.iter().map(|n| n.id.len() as u64).sum::<u64>()
@@ -234,7 +287,7 @@ impl SessionGraph {
             * std::mem::size_of::<u32>()) as u64;
         let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
         let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
-        Ok(Self {
+        Ok(Some(Self {
             version,
             resident_bytes,
             base_version: version,
@@ -253,7 +306,7 @@ impl SessionGraph {
                 bytes: resident_bytes,
             }),
             delta: Arc::new(Delta::default()),
-        })
+        }))
     }
 
     /// The version of the flat base under the delta. An empty delta means the

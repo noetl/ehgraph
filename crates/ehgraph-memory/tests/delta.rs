@@ -517,7 +517,6 @@ fn views_from_head_lists_equal_from_materialized() {
 #[test]
 fn compacted_unless_gives_up_when_cancelled_mid_build() {
     use std::cell::Cell;
-    const N: usize = 10_000;
     let node = |i: usize| Node {
         id: format!("n{i:05}"),
         type_name: "T".into(),
@@ -531,60 +530,62 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
         version_created: 1,
         version_updated: 1,
     };
-    let nodes: Vec<Node> = (0..N).map(node).collect();
-    let edges: Vec<Edge> = (0..N)
-        .map(|i| Edge {
-            id: format!("e{i:05}"),
-            src: format!("n{i:05}"),
-            dst: format!("n{:05}", (i + 1) % N),
-            type_name: "R".into(),
-            props: BTreeMap::new(),
-            first_seen: 1,
-            last_seen: 1,
-            active: true,
-            origin: None,
-            source: "t".into(),
-            execution_id: "x".into(),
-            version_created: 1,
-            version_updated: 1,
-        })
-        .collect();
-    let base = SessionGraph::from_lists(1, nodes, edges).unwrap();
-    // A delta, so compaction really rebuilds (an empty delta is a cheap clone).
-    let mut extra = node(N);
-    extra.version_created = 2;
-    extra.version_updated = 2;
-    let view = base
-        .advance(
-            &[batch(2, vec![StoredOp::UpsertNode { node: extra }])],
-            usize::MAX,
-        )
-        .unwrap();
-    assert!(view.delta_len() > 0);
+    // A ring of `n` nodes and `n` edges at version 1, advanced by one new node at
+    // version 2: a delta, so compaction really rebuilds (an empty delta is a
+    // cheap clone).
+    let ring = |n: usize| {
+        let nodes: Vec<Node> = (0..n).map(node).collect();
+        let edges: Vec<Edge> = (0..n)
+            .map(|i| Edge {
+                id: format!("e{i:05}"),
+                src: format!("n{i:05}"),
+                dst: format!("n{:05}", (i + 1) % n),
+                type_name: "R".into(),
+                props: BTreeMap::new(),
+                first_seen: 1,
+                last_seen: 1,
+                active: true,
+                origin: None,
+                source: "t".into(),
+                execution_id: "x".into(),
+                version_created: 1,
+                version_updated: 1,
+            })
+            .collect();
+        let base = SessionGraph::from_lists(1, nodes, edges).unwrap();
+        let mut extra = node(n);
+        extra.version_created = 2;
+        extra.version_updated = 2;
+        let view = base
+            .advance(
+                &[batch(2, vec![StoredOp::UpsertNode { node: extra }])],
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(view.delta_len() > 0);
+        view
+    };
 
-    // Never cancelled: builds, and counts the checks.
-    let calls = Cell::new(0usize);
-    let built = view
-        .compacted_unless(&|| {
-            calls.set(calls.get() + 1);
-            false
-        })
-        .unwrap()
-        .expect("not cancelled");
-    assert_eq!(built.delta_len(), 0);
-    assert_eq!(built.node_count(), N + 1);
-    let total = calls.get();
-    // Two boundary checks (after the node copy, after the edge copy) plus at
-    // least two inside each copy of 10k elements: periodic, not per element.
-    assert!(total >= 6, "only {total} cancellation checks");
-    assert!(
-        total < N / 100,
-        "{total} checks: too many for the closure's lock"
-    );
-
-    // Cancelled at any check (the first is inside the node copy, others inside
-    // the edge copy): gives up, never a partial view.
-    for cancel_at in 1..=total {
+    // Never cancelled: builds a flat view (empty delta, same counts) and returns
+    // it with how many checks it made.
+    let build_counting = |view: &SessionGraph, n: usize| -> (SessionGraph, usize) {
+        let calls = Cell::new(0usize);
+        let built = view
+            .compacted_unless(&|| {
+                calls.set(calls.get() + 1);
+                false
+            })
+            .unwrap()
+            .expect("not cancelled");
+        assert_eq!(built.version, view.version, "ring of {n}: version");
+        assert_eq!(built.delta_len(), 0, "ring of {n}: delta");
+        assert_eq!(built.node_count(), n + 1, "ring of {n}: node count");
+        assert_eq!(built.edge_count(), n, "ring of {n}: edge count");
+        (built, calls.get())
+    };
+    // Cancelled at check `cancel_at`: gives up, never a partial view, and stops
+    // at the first `true`.
+    let cancel_at_check = |view: &SessionGraph, n: usize, cancel_at: usize, total: usize| {
         let calls = Cell::new(0usize);
         let got = view
             .compacted_unless(&|| {
@@ -592,8 +593,70 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
                 calls.get() >= cancel_at
             })
             .unwrap();
-        assert!(got.is_none(), "cancel at check {cancel_at} of {total}");
-        assert_eq!(calls.get(), cancel_at, "stops at the first `true`");
+        assert!(
+            got.is_none(),
+            "ring of {n}: cancel at check {cancel_at} of {total}"
+        );
+        assert_eq!(
+            calls.get(),
+            cancel_at,
+            "ring of {n}: stops at the first `true`"
+        );
+    };
+
+    // Small: far below CANCEL_CHECK_EVERY (4096), so no periodic check inside a
+    // loop fires; the build still passes every phase check point: one before
+    // each copy and one after the edge copy (3), then the base build's six phase
+    // checks. Built view equals the source and a fresh build on every read, and
+    // cancelling at each of those checks in turn gives up.
+    const SMALL: usize = 48;
+    let view = ring(SMALL);
+    let (built, total) = build_counting(&view, SMALL);
+    assert!(
+        total >= 3 + 6,
+        "only {total} checks: base build not checked"
+    );
+    assert!(
+        total < SMALL,
+        "{total} checks on a ring of {SMALL}: per element?"
+    );
+    assert_same(&built, &view, &format!("compacted ring of {SMALL}"));
+    let fresh = SessionGraph::from_lists(
+        view.version,
+        view.nodes().cloned().collect(),
+        view.edges().cloned().collect(),
+    )
+    .unwrap();
+    assert_same(&built, &fresh, &format!("fresh ring of {SMALL}"));
+    for cancel_at in 1..=total {
+        cancel_at_check(&view, SMALL, cancel_at, total);
+    }
+
+    // Large: 10k nodes and edges, so every copy and per-element build loop runs
+    // past CANCEL_CHECK_EVERY. At least: one check before each copy and one after
+    // the edge copy (3), the base build's six phase checks, and two periodic
+    // checks inside each copy (2 x 2) and each of the build's three per-element
+    // loops (3 x 2). The checks are periodic, not per element. Only cheap checks
+    // here (the full read comparison is the small ring's job): the scans match
+    // the source, and cancelling at the first check, one inside the node copy
+    // (check 2: the first periodic one, after the pre-copy check) and the last
+    // gives up.
+    const N: usize = 10_000;
+    let view = ring(N);
+    let (built, total) = build_counting(&view, N);
+    assert!(total >= 3 + 6 + 4 + 6, "only {total} cancellation checks");
+    assert!(
+        total < N / 100,
+        "{total} checks: too many for the closure's lock"
+    );
+    assert_eq!(
+        cloned_nodes(&built),
+        cloned_nodes(&view),
+        "ring of {N}: node scan"
+    );
+    assert!(built.edges().eq(view.edges()), "ring of {N}: edge scan");
+    for cancel_at in [1, 2, total / 2, total] {
+        cancel_at_check(&view, N, cancel_at, total);
     }
 }
 

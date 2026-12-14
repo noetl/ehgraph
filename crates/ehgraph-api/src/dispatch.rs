@@ -124,6 +124,9 @@ struct HeadInner {
     /// running compaction (i.e. after it has started building).
     #[cfg(test)]
     cancel_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test counter: `Work::Retire` items the worker has dropped.
+    #[cfg(test)]
+    worker_retires: AtomicU64,
 }
 
 /// One namespace in the cache. A slot outlives its view (it is never removed),
@@ -396,7 +399,11 @@ impl HeadInner {
         let _busy = Busy(&self.busy);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
             Work::Compact(job) => self.run_job(job),
-            Work::Retire(views) => drop(views),
+            Work::Retire(views) => {
+                drop(views);
+                #[cfg(test)]
+                self.worker_retires.fetch_add(1, Ordering::SeqCst);
+            }
             #[cfg(test)]
             Work::Run(job) => job(),
         }));
@@ -553,6 +560,9 @@ impl HeadViews {
     /// gigabytes, alive beside the new one (noetl/ehgraph#43). Then the views go
     /// to a short-lived retire thread instead (at most `RETIRE_THREADS` at once;
     /// beyond that, or if one cannot start, they queue for the worker as before).
+    /// The "idle?" check and the enqueue happen under one worker lock
+    /// ([`HeadViews::send_retire_if_idle`]), so a retire handed to the worker
+    /// never lands behind work queued between the check and the send.
     fn retire(&self, mut views: Vec<Arc<SessionGraph>>, keep: Option<&SessionGraph>) {
         if let Some(keep) = keep {
             views.retain(|old| !old.shares_base(keep));
@@ -560,13 +570,36 @@ impl HeadViews {
         if views.is_empty() {
             return;
         }
-        if self.inner.busy.load(Ordering::SeqCst) > 0 {
-            views = match self.retire_on_thread(views) {
-                Ok(()) => return,
-                Err(views) => views,
-            };
-        }
+        // Busy (or the worker cannot take them): try a retire thread.
+        let Err(views) = self.send_retire_if_idle(views) else {
+            return;
+        };
+        let Err(views) = self.retire_on_thread(views) else {
+            return;
+        };
+        // Last resort: queue for the worker even though it is busy.
         let _ = self.send(Work::Retire(views));
+    }
+
+    /// Queue `views` for the worker only if it is idle with an empty queue
+    /// (`busy == 0`), deciding and enqueuing under the worker lock. Every sender
+    /// raises `busy` under that lock, so while it is held `busy` can only fall:
+    /// `0` here means nothing is queued or running and nothing can be queued
+    /// ahead of this retire. Gives the views back when the worker has work, or
+    /// cannot take them (queue full, worker not running).
+    fn send_retire_if_idle(
+        &self,
+        views: Vec<Arc<SessionGraph>>,
+    ) -> Result<(), Vec<Arc<SessionGraph>>> {
+        let mut worker = lock(&self.worker);
+        if self.inner.busy.load(Ordering::SeqCst) > 0 {
+            return Err(views);
+        }
+        self.send_locked(&mut worker, Work::Retire(views))
+            .map_err(|work| match work {
+                Work::Retire(views) => views,
+                _ => unreachable!("only a retire was sent"),
+            })
     }
 
     /// Drop `views` on a new short-lived thread. Gives them back when
@@ -665,6 +698,12 @@ impl HeadViews {
     /// worker lock is held).
     fn send(&self, work: Work) -> Result<(), Work> {
         let mut worker = lock(&self.worker);
+        self.send_locked(&mut worker, work)
+    }
+
+    /// [`HeadViews::send`] with the worker lock already held (`worker` is its
+    /// guarded value). `busy` is raised here, under that lock.
+    fn send_locked(&self, worker: &mut Option<Compactor>, work: Work) -> Result<(), Work> {
         if worker.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(COMPACT_QUEUE);
             let inner = self.inner.clone();
@@ -2697,6 +2736,11 @@ mod tests {
             1,
             "only the blocker"
         );
+        assert_eq!(
+            views.inner.worker_retires.load(Ordering::SeqCst),
+            0,
+            "not retired by the worker"
+        );
         eventually("retire thread done", || {
             views.inner.retire_threads.load(Ordering::SeqCst) == 0
         });
@@ -2710,8 +2754,184 @@ mod tests {
         views.publish("lab", &newer, max);
         let rebuilt_base = Arc::downgrade(&rebuilt);
         drop(rebuilt);
-        eventually("retired by the worker", || rebuilt_base.strong_count() == 0);
+        eventually("retired by the worker", || {
+            views.inner.worker_retires.load(Ordering::SeqCst) == 1
+        });
+        eventually("rebuilt base dropped", || rebuilt_base.strong_count() == 0);
         assert_eq!(views.inner.retire_threads.load(Ordering::SeqCst), 0);
+    }
+
+    /// The idle check and the enqueue of a retire are one decision under the
+    /// worker lock: with work already queued or running at that moment (here a
+    /// running blocker and a queued probe, standing in for a compaction another
+    /// namespace queued after a caller's first look), the views are handed back
+    /// rather than queued behind it; with the worker idle, the worker takes them.
+    #[test]
+    fn a_retire_is_queued_for_the_worker_only_when_it_is_idle_at_enqueue() {
+        let views = HeadViews::default();
+        // Idle (worker not even started): queued, and the worker drops it.
+        let first = view(1, 2);
+        let first_weak = Arc::downgrade(&first);
+        assert!(views.send_retire_if_idle(vec![first]).is_ok());
+        eventually("retired by the worker", || {
+            views.inner.worker_retires.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(first_weak.strong_count(), 0);
+        eventually("worker idle", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        // A running blocker plus a queued item behind it.
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        assert!(views
+            .send(Work::Run(Box::new(move || {
+                let _ = started.send(());
+                let _ = released.recv();
+            })))
+            .is_ok());
+        running
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker blocked");
+        let (probed, probe) = std::sync::mpsc::channel::<()>();
+        assert!(views
+            .send(Work::Run(Box::new(move || {
+                let _ = probed.send(());
+            })))
+            .is_ok());
+        assert_eq!(views.inner.busy.load(Ordering::SeqCst), 2);
+        let second = view(2, 2);
+        let back = views.send_retire_if_idle(vec![second.clone()]);
+        assert!(
+            back.is_err_and(|v| v.len() == 1 && Arc::ptr_eq(&v[0], &second)),
+            "handed back, not queued behind the worker's work"
+        );
+        assert_eq!(views.inner.busy.load(Ordering::SeqCst), 2, "nothing queued");
+        release.send(()).unwrap();
+        probe
+            .recv_timeout(Duration::from_secs(30))
+            .expect("queued item ran");
+        eventually("worker idle", || {
+            views.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        assert_eq!(views.inner.worker_retires.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&second), 1, "only the test's handle");
+    }
+
+    /// noetl/ehgraph#43: `Engine::rebuild_head_view` builds the view from the
+    /// head lists read under `store.with_head` (no `graph_at` clone). The view is
+    /// exactly the store head, and recent-commit tracking is on before the read,
+    /// so the next commit advances it instead of forcing another rebuild.
+    #[test]
+    fn rebuild_head_view_is_the_store_head_and_then_advances() {
+        use ehgraph_core::{EdgeInput, InstanceIdentity, NodeInput, WriteRequest};
+        use ehgraph_memory::{Limits, SessionRegistry};
+        use ehgraph_store::{Store, StoreConfig};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ehgraph-api-head-view-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let engine = super::Engine {
+            store: Arc::new(Store::open(StoreConfig::for_tests(dir.join("data"))).unwrap()),
+            sessions: Arc::new(SessionRegistry::new(Limits::default())),
+            identity: InstanceIdentity::primary("ehgraph-test", "test"),
+            backup: Arc::new(ehgraph_backup::Backup::new(Arc::new(
+                ehgraph_backup::FsStore::new(dir.join("backup")),
+            ))),
+            build: "test".into(),
+            global_bytes: 256 << 20,
+            per_session_bytes: 64 << 20,
+            resident_graph_bytes: 0,
+            head_views: HeadViews::default(),
+            txs: Default::default(),
+        };
+        let write = |nodes: &[&str], edges: &[(&str, &str)], ts: i64| {
+            engine
+                .store
+                .upsert(WriteRequest {
+                    namespace: "lab".into(),
+                    nodes: nodes
+                        .iter()
+                        .map(|id| NodeInput {
+                            id: (*id).into(),
+                            type_name: "Device".into(),
+                            props: Default::default(),
+                            origin: None,
+                            first_seen: Some(ts),
+                            last_seen: Some(ts),
+                        })
+                        .collect(),
+                    edges: edges
+                        .iter()
+                        .map(|(src, dst)| EdgeInput {
+                            id: None,
+                            src: (*src).into(),
+                            dst: (*dst).into(),
+                            type_name: "UPLINK".into(),
+                            props: Default::default(),
+                            origin: None,
+                            first_seen: Some(ts),
+                            last_seen: Some(ts),
+                        })
+                        .collect(),
+                    idempotency_key: None,
+                    source: "head-view-test".into(),
+                    execution_id: "x".into(),
+                    ts_ms: ts,
+                })
+                .unwrap();
+        };
+        let store_head = || {
+            engine
+                .store
+                .with_head("lab", |g| {
+                    (g.version, g.node_list().len(), g.edge_list().len())
+                })
+                .unwrap()
+        };
+        write(&["a", "b"], &[("a", "b")], 1);
+        write(&["c"], &[("b", "c")], 2);
+
+        let view = engine.rebuild_head_view("lab").unwrap();
+        let (version, nodes, edges) = store_head();
+        assert_eq!((nodes, edges), (3, 2));
+        assert_eq!(view.version, version);
+        assert_eq!(view.version, engine.store.head("lab").unwrap());
+        assert_eq!((view.node_count(), view.edge_count()), (nodes, edges));
+        assert!(Arc::ptr_eq(
+            &engine.head_views.cached("lab").unwrap(),
+            &view
+        ));
+        assert_eq!(
+            (engine.head_views.rebuilds(), engine.head_views.advances()),
+            (1, 0)
+        );
+
+        // One more commit: the cached view advances (tracking was on), no rebuild.
+        write(&["d"], &[("c", "d")], 3);
+        let next = engine.head_view("lab").unwrap();
+        let (version, nodes, edges) = store_head();
+        assert!(next.version > view.version);
+        assert_eq!(next.version, version);
+        assert_eq!((next.node_count(), next.edge_count()), (nodes, edges));
+        assert_eq!((nodes, edges), (4, 3));
+        assert!(next.shares_base(&view), "advanced from the rebuilt view");
+        assert!(Arc::ptr_eq(
+            &engine.head_views.cached("lab").unwrap(),
+            &next
+        ));
+        assert_eq!(
+            (engine.head_views.rebuilds(), engine.head_views.advances()),
+            (1, 1)
+        );
+
+        drop((view, next, engine));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

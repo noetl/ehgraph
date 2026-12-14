@@ -440,3 +440,7 @@ target/
 *.profdata
 .env
 .env.*
+
+# Benchmark results for the arm64 host live in a directory named arm64, which the
+# Visual Studio rule above ignores; keep them trackable.
+!bench/**/[Aa][Rr][Mm]64/

@@ -1,0 +1,462 @@
+{
+  "schema": 2,
+  "db": "ehgraph-bolt",
+  "size": "M",
+  "host_tag": "amd64",
+  "dataset": {
+    "size": "M",
+    "nodes": 100009,
+    "edges": 999954,
+    "main_nodes": 100000,
+    "main_edges": 999945,
+    "probe_chain": {
+      "anchor": 89037,
+      "first": 100000,
+      "last": 100008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 678,
+      "median_out_degree": 7,
+      "zero_out_degree": 32,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "3": 5,
+        "4": 34,
+        "5": 29,
+        "6": 12,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 5896.09
+    },
+    "generated_utc": "2026-12-14T06:52:08Z"
+  },
+  "adapter": {
+    "name": "ehgraph-bolt",
+    "protocol": "Cypher over Bolt 5 (neo4j Python driver); bulk load via graph.upsert",
+    "id_scheme": "element id 'p<id>', node type Person, edge type KNOWS, namespace bench",
+    "queries": {
+      "load_nodes": "graph.upsert {nodes: [1000 x Person]} (HTTP)",
+      "load_edges": "graph.upsert {edges: [2000 x KNOWS]} (HTTP)",
+      "write": "MATCH (b:Person {id: $dst}) CREATE (a:Person {id: $id, name: $name, age: $age, city: $city})-[:KNOWS {since: $since}]->(b)",
+      "point": "MATCH (p:Person {id: $id}) RETURN p.name, p.age, p.city",
+      "hop1": "MATCH (:Person {id: $id})-[:KNOWS]->(b) RETURN b.id",
+      "khop": "MATCH (a:Person {id: $id})-[:KNOWS*1..%(k)d]->(b) WHERE b <> a WITH DISTINCT b RETURN count(b)",
+      "sp": "MATCH (a:Person {id: $a}), (b:Person {id: $b}) MATCH p = shortestPath((a)-[:KNOWS*..%(d)d]->(b)) RETURN length(p)",
+      "count_nodes": "MATCH (n:Person) RETURN count(n)",
+      "count_edges": "MATCH (:Person)-[r:KNOWS]->() RETURN count(r)"
+    },
+    "timeout_enforcement": "server (Bolt tx_timeout, per ehgraph docs; not verified by this harness)",
+    "notes": [
+      "Cypher text is identical to Neo4j's; ids are the strings 'p<id>'"
+    ]
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "http_port": 17080,
+      "bolt_port": 17687
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 32,
+    "packages": {
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2",
+      "aiohttp": "3.14.5",
+      "FalkorDB": "1.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T06:54:20Z",
+    "load_end_utc": "2026-12-14T06:54:35Z",
+    "bench_start_utc": "2026-12-14T06:54:40Z",
+    "bench_end_utc": "2026-12-14T06:54:54Z",
+    "finalized_utc": "2026-12-14T06:54:54Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 7.409835234284401e-07,
+      "nodes": 100009,
+      "edges": 999954,
+      "nodes_wall_s": 0.9112520079361275,
+      "edges_wall_s": 11.173417609999888,
+      "wall_s": 12.084669617936015,
+      "nodes_per_s": 109749.00371029958,
+      "edges_per_s": 89494.0147144478,
+      "elements_per_s": 91021.35472263467,
+      "node_batch": {
+        "n": 101,
+        "mean_ms": 9.021765937438548,
+        "p50_ms": 6.8107719998806715,
+        "p95_ms": 11.016124044544995,
+        "p99_ms": 66.27237901557237,
+        "min_ms": 1.8970100209116936,
+        "max_ms": 66.31135195493698
+      },
+      "edge_batch": {
+        "n": 500,
+        "mean_ms": 22.34526443690993,
+        "p50_ms": 18.507531960494816,
+        "p95_ms": 68.06855046306737,
+        "p99_ms": 72.23785412148573,
+        "min_ms": 11.489141033962369,
+        "max_ms": 87.74633705615997
+      },
+      "count_after_load": {
+        "nodes": 100009,
+        "edges": 999954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          100009,
+          999954
+        ],
+        "got": [
+          100009,
+          999954
+        ]
+      }
+    },
+    "write": {
+      "n": 590,
+      "mean_ms": 6.458844280785929,
+      "p50_ms": 1.8197099561803043,
+      "p95_ms": 2.435400220565498,
+      "p99_ms": 3.5205914056859915,
+      "min_ms": 1.4384499518200755,
+      "max_ms": 2678.9134580176324,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 590,
+        "mean_ms": 6.458844280785929,
+        "p50_ms": 1.8197099561803043,
+        "p95_ms": 2.435400220565498,
+        "p99_ms": 3.5205914056859915,
+        "min_ms": 1.4384499518200755,
+        "max_ms": 2678.9134580176324
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 590,
+      "errors": 410,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)",
+        "ServiceUnavailable: Failed to read from defunct connection IPv4Address(('127.0.0.1', 17687)) (ResolvedIPv4Address(('127.0.0.1', 17687)))"
+      ],
+      "timeouts": 0,
+      "wall_s": 4.027631405042484,
+      "throughput_ops_s": 146.4880821172802,
+      "complete": false,
+      "correct": {
+        "checked": 590,
+        "pass": false,
+        "error": "ConnectionError: HTTPConnectionPool(host='127.0.0.1', port=17080): Max retries exceeded with url: /v1/tools/graph.snapshot.info (Caused by NewConnectionError(\"HTTPConnection(host='127.0.0.1', port=17080): Failed to establish a new connection: [Errno 111] Connection refused\"))"
+      },
+      "started_utc": "2026-12-14T06:54:40Z"
+    },
+    "point": {
+      "n": 0,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 0
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 0,
+      "errors": 1000,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+      ],
+      "timeouts": 0,
+      "wall_s": 0.04033558501396328,
+      "throughput_ops_s": 0.0,
+      "complete": false,
+      "correct": {
+        "checked": 0,
+        "mismatches": 0,
+        "answers_ok": false,
+        "pass": false,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:54:46Z"
+    },
+    "hop1": {
+      "n": 0,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 0
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 0,
+      "errors": 1000,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+      ],
+      "timeouts": 0,
+      "wall_s": 0.03854347299784422,
+      "throughput_ops_s": 0.0,
+      "complete": false,
+      "correct": {
+        "checked": 0,
+        "mismatches": 0,
+        "answers_ok": false,
+        "pass": false,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:54:46Z"
+    },
+    "hop2": {
+      "n": 0,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 0
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 0,
+      "errors": 500,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+      ],
+      "timeouts": 0,
+      "wall_s": 0.019983551930636168,
+      "throughput_ops_s": 0.0,
+      "complete": false,
+      "correct": {
+        "checked": 0,
+        "mismatches": 0,
+        "answers_ok": false,
+        "pass": false,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:54:46Z"
+    },
+    "hop3": {
+      "n": 0,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 0
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 0,
+      "errors": 100,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+      ],
+      "timeouts": 0,
+      "wall_s": 0.004053937969729304,
+      "throughput_ops_s": 0.0,
+      "complete": false,
+      "correct": {
+        "checked": 0,
+        "mismatches": 0,
+        "answers_ok": false,
+        "pass": false,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:54:46Z"
+    },
+    "sp": {
+      "n": 0,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 0
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 0,
+      "errors": 100,
+      "error_examples": [
+        "ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+      ],
+      "timeouts": 0,
+      "wall_s": 0.004059717990458012,
+      "throughput_ops_s": 0.0,
+      "complete": false,
+      "correct": {
+        "checked": 0,
+        "mismatches": 0,
+        "answers_ok": false,
+        "pass": false,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:54:46Z"
+    },
+    "pagerank": {
+      "status": "n/a",
+      "reason": "ehgraph has no built-in PageRank"
+    },
+    "conc1": {
+      "status": "error",
+      "error": "RuntimeError: 1 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+    },
+    "conc8": {
+      "status": "error",
+      "error": "RuntimeError: 8 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+    },
+    "conc32": {
+      "status": "error",
+      "error": "RuntimeError: 32 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)"
+    },
+    "footprint": {
+      "rss_bytes": 4300050432,
+      "mem_current_bytes": 4629643264,
+      "volume_bytes": 311352671,
+      "mem_peak_bytes": 4893360128
+    }
+  },
+  "errors": [
+    {
+      "phase": "conc1",
+      "error": "RuntimeError: 1 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)",
+      "trace": "Traceback (most recent call last):\n  File \"/bench/bench.py\", line 536, in record\n    s, smp = fn()\n             ^^^^\n  File \"/bench/bench.py\", line 643, in <lambda>\n    record(f\"conc{lvl}\", lambda lvl=lvl: run_concurrency(a, cfg, conc, lvl))\n                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/bench/bench.py\", line 425, in run_concurrency\n    raise RuntimeError(f\"{len(errs)} workers failed to start: {errs[0]}\")\nRuntimeError: 1 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)\n"
+    },
+    {
+      "phase": "conc8",
+      "error": "RuntimeError: 8 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)",
+      "trace": "Traceback (most recent call last):\n  File \"/bench/bench.py\", line 536, in record\n    s, smp = fn()\n             ^^^^\n  File \"/bench/bench.py\", line 643, in <lambda>\n    record(f\"conc{lvl}\", lambda lvl=lvl: run_concurrency(a, cfg, conc, lvl))\n                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/bench/bench.py\", line 425, in run_concurrency\n    raise RuntimeError(f\"{len(errs)} workers failed to start: {errs[0]}\")\nRuntimeError: 8 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)\n"
+    },
+    {
+      "phase": "conc32",
+      "error": "RuntimeError: 32 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)",
+      "trace": "Traceback (most recent call last):\n  File \"/bench/bench.py\", line 536, in record\n    s, smp = fn()\n             ^^^^\n  File \"/bench/bench.py\", line 643, in <lambda>\n    record(f\"conc{lvl}\", lambda lvl=lvl: run_concurrency(a, cfg, conc, lvl))\n                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/bench/bench.py\", line 425, in run_concurrency\n    raise RuntimeError(f\"{len(errs)} workers failed to start: {errs[0]}\")\nRuntimeError: 32 workers failed to start: ServiceUnavailable: Couldn't connect to 127.0.0.1:17687 (resolved to ('127.0.0.1:17687',)):\nFailed to establish connection to ResolvedIPv4Address(('127.0.0.1', 17687)) (reason [Errno 111] Connection refused)\n"
+    },
+    {
+      "phase": "run.sh",
+      "error": "container gdbe-ehgraph-bolt is not running at the end (crash or OOM: false exit=137)"
+    }
+  ],
+  "db_version": "ehgraph (ehgraph-gdbe) / bolt agent: Neo4j/5.0.0 compatible graph database server - ehgraph (build ehgraph 0.1.0)",
+  "run": {
+    "errors": [
+      "container gdbe-ehgraph-bolt is not running at the end (crash or OOM: false exit=137)"
+    ],
+    "host": {
+      "date_utc": "2026-12-14T06:54:18Z",
+      "hostname_hash": "820b1f59",
+      "arch": "x86_64",
+      "kernel": "7.0.0-44-generic",
+      "os": "Linux Mint 22.3",
+      "cpu_model": "AMD Ryzen 9 9955HX 16-Core Processor",
+      "nproc": "32",
+      "mem_total_bytes": "64950525952",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "1"
+    },
+    "images": [
+      {
+        "image": "ghcr.io/noetl/ehgraph:e53f879",
+        "digest": "sha256:8c3eefab311802f3f2f6445af15ecbde43267cd706f3fc9cfe179a1bb6b6bec7",
+        "id": "783ab624435fb5b927698e4fa3cc16629822bad043e6363344f21a4406804564"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:754b305cf1f51df771b7415fadf6d6fd00f02177acbfdf01e2e47fa0ca6cc04f",
+        "id": "client"
+      }
+    ],
+    "db_version_cmd": "ehgraph 0.1.0",
+    "start_log_tail": "4f1c527cc2e1804e72891e699d00bd55e3b011e6721df9701841b8288df5baa4\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph-bolt",
+            "podman_mem_usage": "0B/0B",
+            "anon_bytes": 1137995776,
+            "file_bytes": 44721401856,
+            "peak_bytes": null,
+            "current_bytes": null
+          }
+        ],
+        "volume_bytes": 311838499,
+        "rss_bytes": 1137995776,
+        "mem_current_bytes": null,
+        "mem_peak_bytes": null
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph-bolt",
+            "podman_mem_usage": "4.3GB/8.59GB",
+            "anon_bytes": 4300050432,
+            "file_bytes": 311508992,
+            "peak_bytes": 4893360128,
+            "current_bytes": 4629643264
+          }
+        ],
+        "volume_bytes": 311352671,
+        "rss_bytes": 4300050432,
+        "mem_current_bytes": 4629643264,
+        "mem_peak_bytes": 4893360128
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph-bolt",
+            "podman_mem_usage": "0B/8.59GB",
+            "anon_bytes": 0,
+            "file_bytes": 0,
+            "peak_bytes": 3375104,
+            "current_bytes": 1396736
+          }
+        ],
+        "volume_bytes": 4623,
+        "rss_bytes": null,
+        "mem_current_bytes": 1396736,
+        "mem_peak_bytes": 3375104
+      }
+    }
+  },
+  "status": "partial",
+  "failed_workloads": [
+    "conc1",
+    "conc8",
+    "conc32"
+  ],
+  "incorrect_workloads": [
+    "write",
+    "point",
+    "hop1",
+    "hop2",
+    "hop3",
+    "sp"
+  ],
+  "incomplete_workloads": [
+    "write",
+    "point",
+    "hop1",
+    "hop2",
+    "hop3",
+    "sp"
+  ]
+}

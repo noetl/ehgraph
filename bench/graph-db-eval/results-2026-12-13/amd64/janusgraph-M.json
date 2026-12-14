@@ -1,0 +1,581 @@
+{
+  "schema": 2,
+  "db": "janusgraph",
+  "size": "M",
+  "host_tag": "amd64",
+  "dataset": {
+    "size": "M",
+    "nodes": 100009,
+    "edges": 999954,
+    "main_nodes": 100000,
+    "main_edges": 999945,
+    "probe_chain": {
+      "anchor": 89037,
+      "first": 100000,
+      "last": 100008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 678,
+      "median_out_degree": 7,
+      "zero_out_degree": 32,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "3": 5,
+        "4": 34,
+        "5": 29,
+        "6": 12,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 5896.09
+    },
+    "generated_utc": "2026-12-14T06:52:08Z"
+  },
+  "adapter": {
+    "name": "janusgraph",
+    "protocol": "Gremlin (Groovy script requests with bindings) over WebSocket, GraphBinary",
+    "id_scheme": "auto vertex ids; property pid (Long) with a unique composite index byPid on label Person",
+    "queries": {
+      "load_nodes": "rows.each { r -> graph.addVertex(T.label, 'Person', 'pid', (long) r[0], 'name', r[1], 'age', (int) r[2], 'city', r[3]) }\ngraph.tx().commit()\nrows.size()",
+      "load_edges": "rows.each { r ->\n  a = g.V().has('Person', 'pid', (long) r[0]).next()\n  b = g.V().has('Person', 'pid', (long) r[1]).next()\n  a.addEdge('KNOWS', b, 'since', (int) r[2])\n}\ngraph.tx().commit()\nrows.size()",
+      "write": "b = g.V().has('Person', 'pid', (long) dst).next()\na = graph.addVertex(T.label, 'Person', 'pid', (long) vid, 'name', name, 'age', (int) age, 'city', city)\na.addEdge('KNOWS', b, 'since', (int) since)\ngraph.tx().commit()\n1",
+      "point": "g.V().has('Person', 'pid', (long) vid).project('name', 'age', 'city').by('name').by('age').by('city')",
+      "hop1": "g.V().has('Person', 'pid', (long) vid).out('KNOWS').values('pid')",
+      "khop": "g.V().has('Person', 'pid', (long) vid).as('s').repeat(out('KNOWS').dedup().barrier()).emit().times(k).where(neq('s')).dedup().count()",
+      "sp": "g.V().has('Person', 'pid', (long) a).repeat(out('KNOWS').dedup().barrier()).emit(has('pid', (long) b)).times(d).has('pid', (long) b).limit(1).path().count(local)",
+      "pagerank": "g.withComputer().V().hasLabel('Person').pageRank(alpha).with('~tinkerpop.pageRank.propertyName', 'gdbe_pr').with('~tinkerpop.pageRank.times', iters).project('i', 'r').by('pid').by('gdbe_pr')"
+    },
+    "timeout_enforcement": "server (Gremlin Server evaluationTimeout)",
+    "notes": [
+      "PageRank uses TinkerPop's pageRank() step on JanusGraph's FulgoraGraphComputer (OLAP, in-server); the scores are returned to the client for the correctness check",
+      "write: one Gremlin script per op, committed with graph.tx().commit()"
+    ]
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "port": 17182
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 32,
+    "packages": {
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2",
+      "aiohttp": "3.14.5",
+      "FalkorDB": "1.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T07:15:11Z",
+    "load_end_utc": "2026-12-14T07:15:57Z",
+    "bench_start_utc": "2026-12-14T07:16:03Z",
+    "bench_end_utc": "2026-12-14T07:25:30Z",
+    "finalized_utc": "2026-12-14T07:25:30Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 0.15204283001367003,
+      "nodes": 100009,
+      "edges": 999954,
+      "nodes_wall_s": 4.496568160946481,
+      "edges_wall_s": 34.89266035205219,
+      "wall_s": 39.38922851299867,
+      "nodes_per_s": 22241.18403643839,
+      "edges_per_s": 28658.004001726636,
+      "elements_per_s": 27925.477129794657,
+      "node_batch": {
+        "n": 101,
+        "mean_ms": 44.519451612809505,
+        "p50_ms": 37.967215990647674,
+        "p95_ms": 65.01481507439166,
+        "p99_ms": 118.07292699813843,
+        "min_ms": 2.4583250051364303,
+        "max_ms": 365.82177004311234
+      },
+      "edge_batch": {
+        "n": 500,
+        "mean_ms": 69.78227527346462,
+        "p50_ms": 67.24675447912887,
+        "p95_ms": 79.90057129063644,
+        "p99_ms": 112.72783719003195,
+        "min_ms": 63.5434229625389,
+        "max_ms": 332.93021097779274
+      },
+      "count_after_load": {
+        "nodes": 100009,
+        "edges": 999954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          100009,
+          999954
+        ],
+        "got": [
+          100009,
+          999954
+        ]
+      }
+    },
+    "write": {
+      "n": 1000,
+      "mean_ms": 1.0750968941720203,
+      "p50_ms": 0.9704064577817917,
+      "p95_ms": 1.7134543915744869,
+      "p99_ms": 2.0706153695937246,
+      "min_ms": 0.6917089922353625,
+      "max_ms": 18.54631199967116,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.0750968941720203,
+        "p50_ms": 0.9704064577817917,
+        "p95_ms": 1.7134543915744869,
+        "p99_ms": 2.0706153695937246,
+        "min_ms": 0.6917089922353625,
+        "max_ms": 18.54631199967116
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.0757535099983215,
+      "throughput_ops_s": 929.5809780825723,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "pass": true,
+        "counts_before": [
+          100009,
+          999954
+        ],
+        "counts_after": [
+          101009,
+          1000954
+        ],
+        "expected_after": [
+          101009,
+          1000954
+        ],
+        "mismatches": 0,
+        "spot_check": {
+          "node": {
+            "name": "person-100009",
+            "age": 64,
+            "city": "city-00"
+          },
+          "out": [
+            31490
+          ]
+        }
+      },
+      "started_utc": "2026-12-14T07:16:03Z"
+    },
+    "point": {
+      "n": 1000,
+      "mean_ms": 0.3985418772790581,
+      "p50_ms": 0.3481785533949733,
+      "p95_ms": 0.7032561581581828,
+      "p99_ms": 0.9729253640398379,
+      "min_ms": 0.2384380204603076,
+      "max_ms": 10.216886992566288,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 0.3985418772790581,
+        "p50_ms": 0.3481785533949733,
+        "p95_ms": 0.7032561581581828,
+        "p99_ms": 0.9729253640398379,
+        "min_ms": 0.2384380204603076,
+        "max_ms": 10.216886992566288
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.3999527869746089,
+      "throughput_ops_s": 2500.295116242021,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:16:16Z"
+    },
+    "hop1": {
+      "n": 1000,
+      "mean_ms": 0.5502299467334524,
+      "p50_ms": 0.506826036144048,
+      "p95_ms": 0.8946300717070699,
+      "p99_ms": 1.1906181927770376,
+      "min_ms": 0.28957403264939785,
+      "max_ms": 2.7365159476175904,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 0.5502299467334524,
+        "p50_ms": 0.506826036144048,
+        "p95_ms": 0.8946300717070699,
+        "p99_ms": 1.1906181927770376,
+        "min_ms": 0.28957403264939785,
+        "max_ms": 2.7365159476175904
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.551810710108839,
+      "throughput_ops_s": 1812.2156414882927,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:16:16Z"
+    },
+    "hop2": {
+      "n": 500,
+      "mean_ms": 1.457134835422039,
+      "p50_ms": 1.197446952573955,
+      "p95_ms": 2.924502239329742,
+      "p99_ms": 4.890556978061795,
+      "min_ms": 0.5710219265893102,
+      "max_ms": 29.16818903759122,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 500,
+        "mean_ms": 1.457134835422039,
+        "p50_ms": 1.197446952573955,
+        "p95_ms": 2.924502239329742,
+        "p99_ms": 4.890556978061795,
+        "min_ms": 0.5710219265893102,
+        "max_ms": 29.16818903759122
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 500,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.7290509570157155,
+      "throughput_ops_s": 685.8231172848209,
+      "complete": true,
+      "correct": {
+        "checked": 500,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:16:17Z"
+    },
+    "hop3": {
+      "n": 100,
+      "mean_ms": 15.624372467864305,
+      "p50_ms": 10.38740697549656,
+      "p95_ms": 44.21117872116156,
+      "p99_ms": 53.059575307415805,
+      "min_ms": 1.8535390263423324,
+      "max_ms": 54.56024198792875,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 15.624372467864305,
+        "p50_ms": 10.38740697549656,
+        "p95_ms": 44.21117872116156,
+        "p99_ms": 53.059575307415805,
+        "min_ms": 1.8535390263423324,
+        "max_ms": 54.56024198792875
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.562917196075432,
+      "throughput_ops_s": 63.98291621021594,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:16:18Z"
+    },
+    "sp": {
+      "n": 100,
+      "mean_ms": 2639.706557294121,
+      "p50_ms": 2913.4360340540297,
+      "p95_ms": 3144.029564113589,
+      "p99_ms": 3188.1030314182863,
+      "min_ms": 1.301549025811255,
+      "max_ms": 3192.5058040069416,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 2639.706557294121,
+        "p50_ms": 2913.4360340540297,
+        "p95_ms": 3144.029564113589,
+        "p99_ms": 3188.1030314182863,
+        "min_ms": 1.301549025811255,
+        "max_ms": 3192.5058040069416
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 263.9715298090596,
+      "throughput_ops_s": 0.3788287322967508,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:16:20Z"
+    },
+    "pagerank": {
+      "wall_s": 86.2148141770158,
+      "scored_nodes": 101009,
+      "params_requested": {
+        "damping": 0.85,
+        "max_iterations": 50,
+        "tolerance": 1e-06
+      },
+      "params_used": {
+        "damping": 0.85,
+        "iterations": 50,
+        "tolerance": "n/a (fixed iteration count)"
+      },
+      "correct": {
+        "pass": true,
+        "scored_nodes": 101009,
+        "reference_graph": "after_writes",
+        "expected_nodes": 101009,
+        "variant": "dangling_uniform",
+        "l1_error": 9.4569566990726e-10,
+        "top_overlap": 10,
+        "top_k": 10,
+        "thresholds": {
+          "min_top_overlap": 8,
+          "max_l1": 0.05
+        },
+        "reference_damping": 0.85
+      },
+      "started_utc": "2026-12-14T07:22:46Z"
+    },
+    "conc1": {
+      "n": 59964,
+      "mean_ms": 0.33271899708237873,
+      "p50_ms": 0.3052579704672098,
+      "p95_ms": 0.5500997242052108,
+      "p99_ms": 0.7608565723057839,
+      "min_ms": 0.14166394248604774,
+      "max_ms": 7.956658955663443,
+      "clients": 1,
+      "duration_s": 20.0,
+      "ops": 59964,
+      "ops_per_s": 2998.2,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 9.537946228,
+      "client_cpu_cores": 0.47689731139999997,
+      "client_host_cpus": 32,
+      "complete": true,
+      "correct": {
+        "checked": 59964,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:24:12Z"
+    },
+    "conc8": {
+      "n": 306163,
+      "mean_ms": 0.520652519772335,
+      "p50_ms": 0.493478961288929,
+      "p95_ms": 0.7392278872430325,
+      "p99_ms": 1.0200551874004307,
+      "min_ms": 0.208758981898427,
+      "max_ms": 9.865888976491988,
+      "clients": 8,
+      "duration_s": 20.0,
+      "ops": 306163,
+      "ops_per_s": 15308.15,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 86.661845778,
+      "client_cpu_cores": 4.3330922889,
+      "client_host_cpus": 32,
+      "complete": true,
+      "correct": {
+        "checked": 306163,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:24:36Z"
+    },
+    "conc32": {
+      "n": 455375,
+      "mean_ms": 1.402620225758252,
+      "p50_ms": 1.230322988703847,
+      "p95_ms": 1.9297690014354882,
+      "p99_ms": 6.643890601117165,
+      "min_ms": 0.4604780115187168,
+      "max_ms": 44.95385498739779,
+      "clients": 32,
+      "duration_s": 20.0,
+      "ops": 455375,
+      "ops_per_s": 22768.75,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 157.484869672,
+      "client_cpu_cores": 7.8742434836,
+      "client_host_cpus": 32,
+      "complete": true,
+      "correct": {
+        "checked": 455375,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:25:01Z"
+    },
+    "footprint": {
+      "rss_bytes": 5796122624,
+      "mem_current_bytes": 5934960640,
+      "volume_bytes": 118462437,
+      "mem_peak_bytes": 5937647616
+    }
+  },
+  "errors": [],
+  "db_version": "JanusGraph 1.2.0 / TinkerPop 3.8.2",
+  "run": {
+    "errors": [],
+    "host": {
+      "date_utc": "2026-12-14T07:15:00Z",
+      "hostname_hash": "820b1f59",
+      "arch": "x86_64",
+      "kernel": "7.0.0-44-generic",
+      "os": "Linux Mint 22.3",
+      "cpu_model": "AMD Ryzen 9 9955HX 16-Core Processor",
+      "nproc": "32",
+      "mem_total_bytes": "64950525952",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "11"
+    },
+    "images": [
+      {
+        "image": "docker.io/janusgraph/janusgraph:1.2.0",
+        "digest": "sha256:de20eecf766f639ed31c5c3d6c18e0f82669b83d9ec91f477935643eb7ea2b65",
+        "id": "edd2ab007f7aa3883f2a6ad34b1f40b238f0c77ebbb1a4e12127c26e6d802bfe"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:754b305cf1f51df771b7415fadf6d6fd00f02177acbfdf01e2e47fa0ca6cc04f",
+        "id": "client"
+      }
+    ],
+    "start_log_tail": "9f2a06839c9018c68bbbf173f98499fb50173ddeec7aa7abf0b3ecc075876813\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-janusgraph",
+            "podman_mem_usage": "5.946GB/8.59GB",
+            "anon_bytes": 5946396672,
+            "file_bytes": 229527552,
+            "peak_bytes": 6205239296,
+            "current_bytes": 6198411264
+          }
+        ],
+        "volume_bytes": 229042635,
+        "rss_bytes": 5946396672,
+        "mem_current_bytes": 6198411264,
+        "mem_peak_bytes": 6205239296
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-janusgraph",
+            "podman_mem_usage": "5.796GB/8.59GB",
+            "anon_bytes": 5796122624,
+            "file_bytes": 118792192,
+            "peak_bytes": 5937647616,
+            "current_bytes": 5934960640
+          }
+        ],
+        "volume_bytes": 118462437,
+        "rss_bytes": 5796122624,
+        "mem_current_bytes": 5934960640,
+        "mem_peak_bytes": 5937647616
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-janusgraph",
+            "podman_mem_usage": "5.558GB/8.59GB",
+            "anon_bytes": 5558075392,
+            "file_bytes": 114688,
+            "peak_bytes": 5579698176,
+            "current_bytes": 5573017600
+          }
+        ],
+        "volume_bytes": 26899,
+        "rss_bytes": 5558075392,
+        "mem_current_bytes": 5573017600,
+        "mem_peak_bytes": 5579698176
+      }
+    }
+  },
+  "status": "ok",
+  "failed_workloads": [],
+  "incorrect_workloads": [],
+  "incomplete_workloads": []
+}

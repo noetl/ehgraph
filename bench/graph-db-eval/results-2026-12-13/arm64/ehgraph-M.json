@@ -1,0 +1,557 @@
+{
+  "schema": 2,
+  "db": "ehgraph",
+  "size": "M",
+  "host_tag": "arm64",
+  "dataset": {
+    "size": "M",
+    "nodes": 100009,
+    "edges": 999954,
+    "main_nodes": 100000,
+    "main_edges": 999945,
+    "probe_chain": {
+      "anchor": 89037,
+      "first": 100000,
+      "last": 100008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 678,
+      "median_out_degree": 7,
+      "zero_out_degree": 32,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "3": 5,
+        "4": 34,
+        "5": 29,
+        "6": 12,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 5896.09
+    },
+    "generated_utc": "2026-12-14T06:54:29Z"
+  },
+  "adapter": {
+    "name": "ehgraph",
+    "protocol": "HTTP JSON tools (POST /v1/tools/{tool})",
+    "id_scheme": "element id 'p<id>', node type Person, edge type KNOWS, namespace bench",
+    "queries": {
+      "load_nodes": "graph.upsert {nodes: [1000 x Person]}",
+      "load_edges": "graph.upsert {edges: [2000 x KNOWS]}",
+      "write": "graph.upsert {nodes: [new Person], edges: [new -> existing]} (one commit)",
+      "point": "graph.node {id}",
+      "hop1": "graph.cypher MATCH (:Person {id: $id})-[:KNOWS]->(b) RETURN b.id",
+      "khop": "graph.cypher MATCH (a:Person {id: $id})-[:KNOWS*1..%(k)d]->(b) WHERE b <> a WITH DISTINCT b RETURN count(b)  (max_rows 1000000)",
+      "sp": "graph.path {src, dst, edge_types: [KNOWS], max_hops: 6}"
+    },
+    "timeout_enforcement": "client",
+    "notes": [
+      "1-hop via graph.cypher (ids only)",
+      "k-hop via graph.cypher (one count)",
+      "no server-side query timeout: a timed-out request keeps running on the server"
+    ]
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "http_port": 17080,
+      "bolt_port": 17687
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 20,
+    "packages": {
+      "aiohttp": "3.14.5",
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "FalkorDB": "1.8.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T06:54:32Z",
+    "load_end_utc": "2026-12-14T06:54:59Z",
+    "bench_start_utc": "2026-12-14T06:55:05Z",
+    "bench_end_utc": "2026-12-14T06:56:54Z",
+    "finalized_utc": "2026-12-14T06:56:55Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 7.359776645898819e-07,
+      "nodes": 100009,
+      "edges": 999954,
+      "nodes_wall_s": 2.7414524650666863,
+      "edges_wall_s": 21.605298802023754,
+      "wall_s": 24.34675126709044,
+      "nodes_per_s": 36480.296950021075,
+      "edges_per_s": 46282.81280267853,
+      "elements_per_s": 45179.046187029584,
+      "node_batch": {
+        "n": 101,
+        "mean_ms": 27.142708285453516,
+        "p50_ms": 23.00256898161024,
+        "p95_ms": 29.880376998335123,
+        "p99_ms": 119.33904397301376,
+        "min_ms": 15.315067023038864,
+        "max_ms": 144.3600229686126
+      },
+      "edge_batch": {
+        "n": 500,
+        "mean_ms": 43.20950032421388,
+        "p50_ms": 37.46090253116563,
+        "p95_ms": 118.75540954060855,
+        "p99_ms": 129.6610317134764,
+        "min_ms": 28.881147038191557,
+        "max_ms": 140.89158305432647
+      },
+      "count_after_load": {
+        "nodes": 100009,
+        "edges": 999954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          100009,
+          999954
+        ],
+        "got": [
+          100009,
+          999954
+        ]
+      }
+    },
+    "write": {
+      "n": 1000,
+      "mean_ms": 12.216854474390857,
+      "p50_ms": 12.0400270097889,
+      "p95_ms": 14.78157043457031,
+      "p99_ms": 15.885214002337307,
+      "min_ms": 10.413062991574407,
+      "max_ms": 53.43744100537151,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 12.216854474390857,
+        "p50_ms": 12.0400270097889,
+        "p95_ms": 14.78157043457031,
+        "p99_ms": 15.885214002337307,
+        "min_ms": 10.413062991574407,
+        "max_ms": 53.43744100537151
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 12.218337815022096,
+      "throughput_ops_s": 81.84419314143767,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "pass": true,
+        "counts_before": [
+          100009,
+          999954
+        ],
+        "counts_after": [
+          101009,
+          1000954
+        ],
+        "expected_after": [
+          101009,
+          1000954
+        ],
+        "mismatches": 0,
+        "spot_check": {
+          "node": {
+            "name": "person-100009",
+            "age": 64,
+            "city": "city-00"
+          },
+          "out": [
+            31490
+          ]
+        }
+      },
+      "started_utc": "2026-12-14T06:55:05Z"
+    },
+    "point": {
+      "n": 1000,
+      "mean_ms": 0.9334376559127122,
+      "p50_ms": 0.9022299782373011,
+      "p95_ms": 1.4282544492743905,
+      "p99_ms": 1.8174487713258711,
+      "min_ms": 0.17620809376239777,
+      "max_ms": 2.277210936881602,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 0.9334376559127122,
+        "p50_ms": 0.9022299782373011,
+        "p95_ms": 1.4282544492743905,
+        "p99_ms": 1.8174487713258711,
+        "min_ms": 0.17620809376239777,
+        "max_ms": 2.277210936881602
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.9347175098955631,
+      "throughput_ops_s": 1069.8419462707304,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:55:24Z"
+    },
+    "hop1": {
+      "n": 1000,
+      "mean_ms": 1.002206230070442,
+      "p50_ms": 0.9586215019226074,
+      "p95_ms": 1.501907146302983,
+      "p99_ms": 1.8516581633593885,
+      "min_ms": 0.27687905821949244,
+      "max_ms": 2.510890015400946,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.002206230070442,
+        "p50_ms": 0.9586215019226074,
+        "p95_ms": 1.501907146302983,
+        "p99_ms": 1.8516581633593885,
+        "min_ms": 0.27687905821949244,
+        "max_ms": 2.510890015400946
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.0039304649690166,
+      "throughput_ops_s": 996.0849231035758,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:55:25Z"
+    },
+    "hop2": {
+      "n": 500,
+      "mean_ms": 2.0357373715378344,
+      "p50_ms": 1.730331510771066,
+      "p95_ms": 3.664761543041095,
+      "p99_ms": 5.400982717983421,
+      "min_ms": 0.4820949397981167,
+      "max_ms": 35.93953000381589,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 500,
+        "mean_ms": 2.0357373715378344,
+        "p50_ms": 1.730331510771066,
+        "p95_ms": 3.664761543041095,
+        "p99_ms": 5.400982717983421,
+        "min_ms": 0.4820949397981167,
+        "max_ms": 35.93953000381589
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 500,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.0184565900126472,
+      "throughput_ops_s": 490.938941240285,
+      "complete": true,
+      "correct": {
+        "checked": 500,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:55:26Z"
+    },
+    "hop3": {
+      "n": 100,
+      "mean_ms": 18.50214792531915,
+      "p50_ms": 12.624258000869304,
+      "p95_ms": 51.19892583461478,
+      "p99_ms": 60.18100842251447,
+      "min_ms": 2.8094490990042686,
+      "max_ms": 69.7056419448927,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 18.50214792531915,
+        "p50_ms": 12.624258000869304,
+        "p95_ms": 51.19892583461478,
+        "p99_ms": 60.18100842251447,
+        "min_ms": 2.8094490990042686,
+        "max_ms": 69.7056419448927
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.8505319289397448,
+      "throughput_ops_s": 54.03851640500719,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:55:27Z"
+    },
+    "sp": {
+      "n": 100,
+      "mean_ms": 45.84491374902427,
+      "p50_ms": 23.86201499029994,
+      "p95_ms": 158.6898337234743,
+      "p99_ms": 161.0841505730059,
+      "min_ms": 0.7123179966583848,
+      "max_ms": 161.74066998064518,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 45.84491374902427,
+        "p50_ms": 23.86201499029994,
+        "p95_ms": 158.6898337234743,
+        "p99_ms": 161.0841505730059,
+        "min_ms": 0.7123179966583848,
+        "max_ms": 161.74066998064518
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 4.584780415054411,
+      "throughput_ops_s": 21.811295405041385,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T06:55:30Z"
+    },
+    "pagerank": {
+      "status": "n/a",
+      "reason": "ehgraph has no built-in PageRank"
+    },
+    "conc1": {
+      "n": 17475,
+      "mean_ms": 1.1426682530426673,
+      "p50_ms": 1.1293418938294053,
+      "p95_ms": 1.6959447413682933,
+      "p99_ms": 2.2489005117677134,
+      "min_ms": 0.24539092555642128,
+      "max_ms": 3.214903990738094,
+      "clients": 1,
+      "duration_s": 20.0,
+      "ops": 17475,
+      "ops_per_s": 873.75,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 9.307436272,
+      "client_cpu_cores": 0.4653718136,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 17475,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T06:55:36Z"
+    },
+    "conc8": {
+      "n": 202457,
+      "mean_ms": 0.7885969712279937,
+      "p50_ms": 0.8079499239102006,
+      "p95_ms": 1.0900449706241488,
+      "p99_ms": 1.3004315551370387,
+      "min_ms": 0.17118395771831274,
+      "max_ms": 2.73058598395437,
+      "clients": 8,
+      "duration_s": 20.0,
+      "ops": 202457,
+      "ops_per_s": 10122.85,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 97.461760048,
+      "client_cpu_cores": 4.8730880024,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 202457,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T06:56:00Z"
+    },
+    "conc32": {
+      "n": 664419,
+      "mean_ms": 0.961194268340108,
+      "p50_ms": 0.8904619608074427,
+      "p95_ms": 1.6840760363265872,
+      "p99_ms": 2.10459722438827,
+      "min_ms": 0.2433760091662407,
+      "max_ms": 4.994979943148792,
+      "clients": 32,
+      "duration_s": 20.0,
+      "ops": 664419,
+      "ops_per_s": 33220.95,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 299.481779056,
+      "client_cpu_cores": 14.974088952799999,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 664419,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T06:56:25Z"
+    },
+    "footprint": {
+      "rss_bytes": 4325560320,
+      "mem_current_bytes": 4655095808,
+      "volume_bytes": 311352671,
+      "mem_peak_bytes": 4887732224
+    }
+  },
+  "errors": [],
+  "db_version": "ehgraph (ehgraph-gdbe) [ehgraph 0.1.0]",
+  "run": {
+    "errors": [],
+    "host": {
+      "date_utc": "2026-12-14T06:54:29Z",
+      "hostname_hash": "d59ccbb1",
+      "arch": "aarch64",
+      "kernel": "7.0.0-1025-nvidia",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cpu_model": "Cortex-X925",
+      "nproc": "20",
+      "mem_total_bytes": "130661068800",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "1"
+    },
+    "images": [
+      {
+        "image": "ghcr.io/noetl/ehgraph:e53f879",
+        "digest": "sha256:33e78283cea10eea26c48a91f8aaa2baea303ed7911f00cc4ff33fa41ce95195",
+        "id": "5cf7bad92883d31b69376d4036c31e3371b13576ec5b710b86abb4c205924fa4"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:027cacb9dac3c51386a2034a01c31090c03fa7fa00e73ac7d00e0f554427fda0",
+        "id": "client"
+      }
+    ],
+    "db_version_cmd": "ehgraph 0.1.0",
+    "start_log_tail": "cf190deb4a0f902a3bcd6022817b56b62a0429d60b1b197c8667a2ad3247cb2e\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph",
+            "podman_mem_usage": "7.499GB/8.59GB",
+            "anon_bytes": 7498649600,
+            "file_bytes": 312225792,
+            "peak_bytes": 7840505856,
+            "current_bytes": 7836336128
+          }
+        ],
+        "volume_bytes": 312126143,
+        "rss_bytes": 7498649600,
+        "mem_current_bytes": 7836336128,
+        "mem_peak_bytes": 7840505856
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph",
+            "podman_mem_usage": "4.326GB/8.59GB",
+            "anon_bytes": 4325560320,
+            "file_bytes": 311451648,
+            "peak_bytes": 4887732224,
+            "current_bytes": 4655095808
+          }
+        ],
+        "volume_bytes": 311352671,
+        "rss_bytes": 4325560320,
+        "mem_current_bytes": 4655095808,
+        "mem_peak_bytes": 4887732224
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-ehgraph",
+            "podman_mem_usage": "712.7kB/8.59GB",
+            "anon_bytes": 712704,
+            "file_bytes": 4096,
+            "peak_bytes": 5484544,
+            "current_bytes": 1314816
+          }
+        ],
+        "volume_bytes": 4623,
+        "rss_bytes": 712704,
+        "mem_current_bytes": 1314816,
+        "mem_peak_bytes": 5484544
+      }
+    }
+  },
+  "status": "ok",
+  "failed_workloads": [],
+  "incorrect_workloads": [],
+  "incomplete_workloads": []
+}

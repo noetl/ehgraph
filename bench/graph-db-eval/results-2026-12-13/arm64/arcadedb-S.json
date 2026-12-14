@@ -1,0 +1,553 @@
+{
+  "schema": 2,
+  "db": "arcadedb",
+  "size": "S",
+  "host_tag": "arm64",
+  "dataset": {
+    "size": "S",
+    "nodes": 10009,
+    "edges": 99954,
+    "main_nodes": 10000,
+    "main_edges": 99945,
+    "probe_chain": {
+      "anchor": 1576,
+      "first": 10000,
+      "last": 10008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 240,
+      "median_out_degree": 7,
+      "zero_out_degree": 1,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "2": 1,
+        "3": 18,
+        "4": 44,
+        "5": 7,
+        "6": 10,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 2731.91
+    },
+    "generated_utc": "2026-12-14T06:50:10Z"
+  },
+  "adapter": {
+    "name": "arcadedb",
+    "protocol": "HTTP JSON (/api/v1/command, /api/v1/query); Cypher for writes, SQL for reads",
+    "id_scheme": "Person.id LONG property, unique index; edge type KNOWS",
+    "queries": {
+      "load_nodes": "cypher: UNWIND $rows AS r CREATE (:Person {id: r.id, name: r.name, age: r.age, city: r.city})",
+      "load_edges": "cypher: UNWIND $rows AS r MATCH (a:Person {id: r.s}), (b:Person {id: r.d}) CREATE (a)-[:KNOWS {since: r.since}]->(b)",
+      "write": "cypher: MATCH (b:Person {id: $dst}) CREATE (a:Person {...})-[:KNOWS {since: $since}]->(b)",
+      "point": "sql: SELECT name, age, city FROM Person WHERE id = :id",
+      "hop1": "sql: SELECT id FROM (SELECT expand(out('KNOWS')) FROM Person WHERE id = :id)",
+      "khop": "sql: SELECT count(*) AS c FROM (TRAVERSE out('KNOWS') FROM (SELECT FROM Person WHERE id = :id) MAXDEPTH k STRATEGY BREADTH_FIRST) (minus the start vertex)",
+      "sp": "sql: SELECT shortestPath((SELECT FROM Person WHERE id = :a), (SELECT FROM Person WHERE id = :b), 'OUT', 'KNOWS', {'maxDepth': 6})"
+    },
+    "timeout_enforcement": "client (HTTP read timeout); server arcadedb.command.timeout set, not verified",
+    "notes": []
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "http_port": 17480,
+      "password": "<redacted>"
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 20,
+    "packages": {
+      "aiohttp": "3.14.5",
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "FalkorDB": "1.8.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T07:03:23Z",
+    "load_end_utc": "2026-12-14T07:03:26Z",
+    "bench_start_utc": "2026-12-14T07:03:31Z",
+    "bench_end_utc": "2026-12-14T07:04:54Z",
+    "finalized_utc": "2026-12-14T07:04:55Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 0.38086400798056275,
+      "nodes": 10009,
+      "edges": 99954,
+      "nodes_wall_s": 0.41370309807825834,
+      "edges_wall_s": 1.62936094799079,
+      "wall_s": 2.0430640460690483,
+      "nodes_per_s": 24193.679105846684,
+      "edges_per_s": 61345.52330056519,
+      "elements_per_s": 53822.59073648426,
+      "node_batch": {
+        "n": 11,
+        "mean_ms": 37.60849402963438,
+        "p50_ms": 13.383448007516563,
+        "p95_ms": 142.93682255083695,
+        "p99_ms": 210.43873896123847,
+        "min_ms": 3.134993021376431,
+        "max_ms": 227.31421806383878
+      },
+      "edge_batch": {
+        "n": 50,
+        "mean_ms": 32.58626312715933,
+        "p50_ms": 30.842946958728135,
+        "p95_ms": 51.731098734308034,
+        "p99_ms": 80.7930483610834,
+        "min_ms": 18.78774003125727,
+        "max_ms": 106.42435296904296
+      },
+      "count_after_load": {
+        "nodes": 10009,
+        "edges": 99954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          10009,
+          99954
+        ],
+        "got": [
+          10009,
+          99954
+        ]
+      }
+    },
+    "write": {
+      "n": 1000,
+      "mean_ms": 1.59275174618233,
+      "p50_ms": 1.5739444643259048,
+      "p95_ms": 2.2313171299174424,
+      "p99_ms": 2.6098161027766764,
+      "min_ms": 0.5494720535352826,
+      "max_ms": 28.51740806363523,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.59275174618233,
+        "p50_ms": 1.5739444643259048,
+        "p95_ms": 2.2313171299174424,
+        "p99_ms": 2.6098161027766764,
+        "min_ms": 0.5494720535352826,
+        "max_ms": 28.51740806363523
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.593833377934061,
+      "throughput_ops_s": 627.4181566558781,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "pass": true,
+        "counts_before": [
+          10009,
+          99954
+        ],
+        "counts_after": [
+          11009,
+          100954
+        ],
+        "expected_after": [
+          11009,
+          100954
+        ],
+        "mismatches": 0,
+        "spot_check": {
+          "node": {
+            "name": "person-10009",
+            "age": 58,
+            "city": "city-31"
+          },
+          "out": [
+            3962
+          ]
+        }
+      },
+      "started_utc": "2026-12-14T07:03:31Z"
+    },
+    "point": {
+      "n": 1000,
+      "mean_ms": 0.8658228535205126,
+      "p50_ms": 0.8882965194061399,
+      "p95_ms": 1.4987834554631263,
+      "p99_ms": 1.6520875797141341,
+      "min_ms": 0.21768000442534685,
+      "max_ms": 1.9086889224126935,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 0.8658228535205126,
+        "p50_ms": 0.8882965194061399,
+        "p95_ms": 1.4987834554631263,
+        "p99_ms": 1.6520875797141341,
+        "min_ms": 0.21768000442534685,
+        "max_ms": 1.9086889224126935
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.8672689639497548,
+      "throughput_ops_s": 1153.044835647935,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:03:33Z"
+    },
+    "hop1": {
+      "n": 1000,
+      "mean_ms": 1.1250227643176913,
+      "p50_ms": 1.0846160585060716,
+      "p95_ms": 1.7176018038298935,
+      "p99_ms": 2.0260885334573686,
+      "min_ms": 0.3362720599398017,
+      "max_ms": 2.182337106205523,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.1250227643176913,
+        "p50_ms": 1.0846160585060716,
+        "p95_ms": 1.7176018038298935,
+        "p99_ms": 2.0260885334573686,
+        "min_ms": 0.3362720599398017,
+        "max_ms": 2.182337106205523
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.1271957260323688,
+      "throughput_ops_s": 887.1573737419261,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:03:34Z"
+    },
+    "hop2": {
+      "n": 500,
+      "mean_ms": 1.2558016788680106,
+      "p50_ms": 1.2319764937274158,
+      "p95_ms": 1.8521329562645406,
+      "p99_ms": 2.1655522589571774,
+      "min_ms": 0.4161120159551501,
+      "max_ms": 2.6819849153980613,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 500,
+        "mean_ms": 1.2558016788680106,
+        "p50_ms": 1.2319764937274158,
+        "p95_ms": 1.8521329562645406,
+        "p99_ms": 2.1655522589571774,
+        "min_ms": 0.4161120159551501,
+        "max_ms": 2.6819849153980613
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 500,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.628516630968079,
+      "throughput_ops_s": 795.5238976411333,
+      "complete": true,
+      "correct": {
+        "checked": 500,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:03:35Z"
+    },
+    "hop3": {
+      "n": 100,
+      "mean_ms": 3.399434327147901,
+      "p50_ms": 3.0261700158007443,
+      "p95_ms": 5.835472629405558,
+      "p99_ms": 7.639690104406329,
+      "min_ms": 1.135057071223855,
+      "max_ms": 8.029957069084048,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 3.399434327147901,
+        "p50_ms": 3.0261700158007443,
+        "p95_ms": 5.835472629405558,
+        "p99_ms": 7.639690104406329,
+        "min_ms": 1.135057071223855,
+        "max_ms": 8.029957069084048
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.3401964890072122,
+      "throughput_ops_s": 293.9477720414686,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:03:36Z"
+    },
+    "sp": {
+      "n": 100,
+      "mean_ms": 1.4760126383043826,
+      "p50_ms": 1.3094249879941344,
+      "p95_ms": 2.892682614037767,
+      "p99_ms": 3.9991013321559956,
+      "min_ms": 0.3626889083534479,
+      "max_ms": 5.577891017310321,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 1.4760126383043826,
+        "p50_ms": 1.3094249879941344,
+        "p95_ms": 2.892682614037767,
+        "p99_ms": 3.9991013321559956,
+        "min_ms": 0.3626889083534479,
+        "max_ms": 5.577891017310321
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.1478221279103309,
+      "throughput_ops_s": 676.4887058090527,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:03:36Z"
+    },
+    "pagerank": {
+      "status": "n/a",
+      "reason": "ArcadeDB ships no PageRank function"
+    },
+    "conc1": {
+      "n": 25320,
+      "mean_ms": 0.7885984847596869,
+      "p50_ms": 0.7846965454518795,
+      "p95_ms": 1.3741297589149322,
+      "p99_ms": 1.8099618365522485,
+      "min_ms": 0.15651201829314232,
+      "max_ms": 9.646916994825006,
+      "clients": 1,
+      "duration_s": 20.0,
+      "ops": 25320,
+      "ops_per_s": 1266.0,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 8.2235504,
+      "client_cpu_cores": 0.41117752,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 25320,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:03:37Z"
+    },
+    "conc8": {
+      "n": 218267,
+      "mean_ms": 0.7313833915341446,
+      "p50_ms": 0.7740809815004468,
+      "p95_ms": 1.0679520200937986,
+      "p99_ms": 1.1565014626830816,
+      "min_ms": 0.16078399494290352,
+      "max_ms": 16.866039019078016,
+      "clients": 8,
+      "duration_s": 20.0,
+      "ops": 218267,
+      "ops_per_s": 10913.35,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 97.55101959999999,
+      "client_cpu_cores": 4.87755098,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 218267,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:04:01Z"
+    },
+    "conc32": {
+      "n": 601523,
+      "mean_ms": 1.0617954515252424,
+      "p50_ms": 0.9763039415702224,
+      "p95_ms": 1.884480006992817,
+      "p99_ms": 2.584532871842392,
+      "min_ms": 0.22684806026518345,
+      "max_ms": 12.62229005806148,
+      "clients": 32,
+      "duration_s": 20.0,
+      "ops": 601523,
+      "ops_per_s": 30076.15,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 274.148060208,
+      "client_cpu_cores": 13.7074030104,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 601523,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:04:26Z"
+    },
+    "footprint": {
+      "rss_bytes": 129683456,
+      "mem_current_bytes": 1642184704,
+      "volume_bytes": 70733065,
+      "mem_peak_bytes": 1655230464
+    }
+  },
+  "errors": [],
+  "db_version": "ArcadeDB 26.12.1 (build c55540759ba455cde88f8232567779a6142e9984/1796770409715/UNKNOWN)",
+  "run": {
+    "errors": [],
+    "host": {
+      "date_utc": "2026-12-14T07:03:19Z",
+      "hostname_hash": "d59ccbb1",
+      "arch": "aarch64",
+      "kernel": "7.0.0-1025-nvidia",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cpu_model": "Cortex-X925",
+      "nproc": "20",
+      "mem_total_bytes": "130661068800",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "3"
+    },
+    "images": [
+      {
+        "image": "docker.io/arcadedata/arcadedb:26.12.1",
+        "digest": "sha256:6d1f66511614d59c8d696963eefb6be176bc65d23986df2c66d99871c02f4892",
+        "id": "22389e76b97f72b5a6e3aaf3710c4f0fe98ca76cb487c53abdc9cb4a5398b631"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:027cacb9dac3c51386a2034a01c31090c03fa7fa00e73ac7d00e0f554427fda0",
+        "id": "client"
+      }
+    ],
+    "start_log_tail": "9b70bc5d848d4f18bbccb2dec4d5ee93b6d43042b088550a803741d0224e0f2e\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-arcadedb",
+            "podman_mem_usage": "242.4MB/8.59GB",
+            "anon_bytes": 242442240,
+            "file_bytes": 6251216896,
+            "peak_bytes": 6581686272,
+            "current_bytes": 6524203008
+          }
+        ],
+        "volume_bytes": 8455527,
+        "rss_bytes": 242442240,
+        "mem_current_bytes": 6524203008,
+        "mem_peak_bytes": 6581686272
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-arcadedb",
+            "podman_mem_usage": "129.7MB/8.59GB",
+            "anon_bytes": 129683456,
+            "file_bytes": 1502007296,
+            "peak_bytes": 1655230464,
+            "current_bytes": 1642184704
+          }
+        ],
+        "volume_bytes": 70733065,
+        "rss_bytes": 129683456,
+        "mem_current_bytes": 1642184704,
+        "mem_peak_bytes": 1655230464
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-arcadedb",
+            "podman_mem_usage": "88.81MB/8.59GB",
+            "anon_bytes": 88805376,
+            "file_bytes": 256552960,
+            "peak_bytes": 351473664,
+            "current_bytes": 348622848
+          }
+        ],
+        "volume_bytes": 59,
+        "rss_bytes": 88805376,
+        "mem_current_bytes": 348622848,
+        "mem_peak_bytes": 351473664
+      }
+    }
+  },
+  "status": "ok",
+  "failed_workloads": [],
+  "incorrect_workloads": [],
+  "incomplete_workloads": []
+}

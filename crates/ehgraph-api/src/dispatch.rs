@@ -2766,6 +2766,17 @@ mod tests {
     /// running blocker and a queued probe, standing in for a compaction another
     /// namespace queued after a caller's first look), the views are handed back
     /// rather than queued behind it; with the worker idle, the worker takes them.
+    ///
+    /// The atomicity itself (no compaction slipping in between the idle check and
+    /// the send) comes from `send_retire_if_idle` reading `busy` and enqueueing in
+    /// one hold of the worker lock, which every enqueue also takes, and from
+    /// `busy` being raised before an item is visible to the worker. A test cannot
+    /// force that interleaving, so this one does not try to reproduce the
+    /// check-then-send race; it pins the decision function's outcome in each
+    /// state the race could leave behind: idle (queued for the worker), a
+    /// compaction already queued behind running work (handed back), and a `Run`
+    /// just queued on a fresh worker that may not have picked it up yet (handed
+    /// back too: `busy` already counts it).
     #[test]
     fn a_retire_is_queued_for_the_worker_only_when_it_is_idle_at_enqueue() {
         let views = HeadViews::default();
@@ -2815,6 +2826,36 @@ mod tests {
         });
         assert_eq!(views.inner.worker_retires.load(Ordering::SeqCst), 1);
         assert_eq!(Arc::strong_count(&second), 1, "only the test's handle");
+
+        // A `Run` queued on a fresh worker (its first send starts the thread), the
+        // retire decided right after: the worker may or may not have picked the
+        // item up yet, but `busy` counted it before it became visible, and the
+        // item blocks until released, so either way the retire is handed back.
+        let fresh = HeadViews::default();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ran, run_done) = std::sync::mpsc::channel::<()>();
+        assert!(fresh
+            .send(Work::Run(Box::new(move || {
+                let _ = released.recv();
+                let _ = ran.send(());
+            })))
+            .is_ok());
+        let third = view(3, 2);
+        let back = fresh.send_retire_if_idle(vec![third.clone()]);
+        assert!(
+            back.is_err_and(|v| v.len() == 1 && Arc::ptr_eq(&v[0], &third)),
+            "handed back while a queued Run is pending"
+        );
+        assert_eq!(fresh.inner.busy.load(Ordering::SeqCst), 1, "only the Run");
+        release.send(()).unwrap();
+        run_done
+            .recv_timeout(Duration::from_secs(30))
+            .expect("queued Run ran");
+        eventually("fresh worker idle", || {
+            fresh.inner.busy.load(Ordering::SeqCst) == 0
+        });
+        assert_eq!(fresh.inner.worker_retires.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&third), 1, "only the test's handle");
     }
 
     /// noetl/ehgraph#43: `Engine::rebuild_head_view` builds the view from the

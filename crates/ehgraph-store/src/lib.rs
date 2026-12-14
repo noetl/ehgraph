@@ -16,7 +16,10 @@ pub use lock::{DirLock, IdentityClaim};
 mod state;
 mod store;
 
-pub use arrow_batch::{batch_memory_size, edges_to_batch, nodes_to_batch};
+pub use arrow_batch::{
+    batch_memory_size, edges_to_batch, edges_to_batch_unless, nodes_to_batch,
+    nodes_to_batch_unless, CANCEL_CHECK_EVERY,
+};
 pub use state::{KeyLimits, KeyWindow, MaterializedGraph};
 pub use store::{
     BackupNamespace, BackupPlan, CommitsSince, CompactCrash, CompactionReport, DeactivateRequest,

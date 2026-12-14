@@ -8,6 +8,10 @@ use std::sync::Arc;
 use ehgraph_core::{ActiveFilter, Edge, EdgeInput, Node, NodeInput, PropPredicate, PropValue};
 use ehgraph_core::{ChangeBatch, StoredOp, WriteRequest};
 use ehgraph_memory::{Direction, NeighborQuery, NodeQuery, PathQuery, SessionGraph, SubgraphQuery};
+use ehgraph_store::{
+    edges_to_batch, edges_to_batch_unless, nodes_to_batch, nodes_to_batch_unless,
+    CANCEL_CHECK_EVERY,
+};
 use ehgraph_store::{DeactivateRequest, MaterializedGraph, Store, StoreConfig, TxRequest};
 
 const NS: &str = "lab";
@@ -608,14 +612,19 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
     // Small: far below CANCEL_CHECK_EVERY (4096), so no periodic check inside a
     // loop fires; the build still passes every fixed check point: one before
     // each copy and one after the edge copy (3), the base build's six phase
-    // checks, and one after the build (so a compaction gone stale during the
-    // last step, the incoming CSR, is not returned). Built view equals the
-    // source and a fresh build on every read, and cancelling at each of those
-    // checks in turn, the post-build one (`total`) included, gives up.
+    // checks, one before each of the 11 node and 13 edge Arrow columns, and one
+    // after the build (so a compaction gone stale during the last step, the
+    // incoming CSR, is not returned): 34. Built view equals the source and a
+    // fresh build on every read, and cancelling at each of those checks in
+    // turn, the post-build one (`total`) included, gives up.
     const SMALL: usize = 48;
     let view = ring(SMALL);
     let (built, total) = build_counting(&view, SMALL);
-    assert!(total > 3 + 6, "only {total} checks: base build not checked");
+    assert_eq!(
+        total,
+        3 + 6 + 11 + 13 + 1,
+        "fixed checks of a ring of {SMALL}"
+    );
     assert!(
         total < SMALL,
         "{total} checks on a ring of {SMALL}: per element?"
@@ -633,24 +642,36 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
     }
 
     // Large: 10k nodes and edges, so every copy and per-element build loop runs
-    // past CANCEL_CHECK_EVERY. At least: the 10 fixed checks above, and two
-    // periodic checks inside each copy (2 x 2), each Arrow batch build (2 x 2),
-    // each id index (2 x 2), the adjacency loop (2) and each CSR (2 x 2): 28.
-    // The checks are periodic, not per element. Only cheap checks here (the full
-    // read comparison is the small ring's job): the scans match the source, and
-    // cancelling at the first check, one inside the node copy (check 2: the
-    // first periodic one, after the pre-copy check), one inside the incoming CSR
-    // (`total - 1`: its last periodic check, just before the post-build check)
-    // and the last (post-build) gives up.
+    // past CANCEL_CHECK_EVERY. Exactly `compacted_unless`'s count: the 34 fixed
+    // checks above; `p(k)` (the nonzero multiples of CANCEL_CHECK_EVERY below
+    // `k`) periodic checks in each of the 13 passes over the `n` nodes (copy, 11
+    // Arrow columns, id index) and the 16 over the `m` edges (copy, 13 Arrow
+    // columns, id index, adjacency); and `(n + a) / CANCEL_CHECK_EVERY` in each
+    // CSR, which counts its `n` lists plus its `a` entries (every ring edge is
+    // active between active nodes). Here n = N + 1, m = a = N: 34 + 26 + 32 + 8
+    // = 100. The checks are periodic, not per element (well under one per 50
+    // elements). Only cheap checks here (the full read comparison is the small
+    // ring's job): the scans match the source, and cancelling at the first
+    // check, one inside the node copy (check 2: the first periodic one, after
+    // the pre-copy check), one inside the incoming CSR (`total - 1`: its last
+    // periodic check, just before the post-build check) and the last
+    // (post-build) gives up.
     const N: usize = 10_000;
     let view = ring(N);
     let (built, total) = build_counting(&view, N);
-    assert!(
-        total >= 10 + 2 * 2 + 2 * 2 + 2 * 2 + 2 + 2 * 2,
-        "only {total} cancellation checks"
+    let p = |k: usize| k.saturating_sub(1) / CANCEL_CHECK_EVERY;
+    let (n, m, a) = (N + 1, N, N);
+    assert_eq!(
+        total,
+        34 + 13 * p(n) + 16 * p(m) + 2 * ((n + a) / CANCEL_CHECK_EVERY),
+        "cancellation checks on a ring of {N}"
     );
     assert!(
-        total < N / 100,
+        total >= 34 + 2 * (13 + 16) + 2 * 4,
+        "only {total} cancellation checks: some loop is not polled"
+    );
+    assert!(
+        total < N / 50,
         "{total} checks: too many for the closure's lock"
     );
     assert_eq!(
@@ -661,6 +682,200 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
     assert!(built.edges().eq(view.edges()), "ring of {N}: edge scan");
     for cancel_at in [1, 2, total / 2, total - 1, total] {
         cancel_at_check(&view, N, cancel_at, total);
+    }
+}
+
+/// Runs `build` with a cancel closure that counts its calls and returns `true`
+/// from call `cancel_at` on (never for 0): the result and the number of calls.
+fn polled<B>(
+    build: impl Fn(&dyn Fn() -> bool) -> Option<B>,
+    cancel_at: usize,
+) -> (Option<B>, usize) {
+    let calls = std::cell::Cell::new(0usize);
+    let got = build(&|| {
+        calls.set(calls.get() + 1);
+        cancel_at != 0 && calls.get() >= cancel_at
+    });
+    (got, calls.get())
+}
+
+/// Node `n{i:05}` with mixed props (none for every third) and an origin on
+/// even `i`.
+fn prop_node(i: usize) -> Node {
+    let mut props = BTreeMap::new();
+    if i % 3 != 0 {
+        props.insert("i".to_string(), PropValue::Int(i as i64));
+        props.insert("s".to_string(), PropValue::String(format!("v{i}")));
+        props.insert("f".to_string(), PropValue::Float(i as f64 / 2.0));
+    }
+    Node {
+        id: format!("n{i:05}"),
+        type_name: if i % 2 == 0 { "A" } else { "B" }.into(),
+        props,
+        first_seen: i as i64,
+        last_seen: i as i64 + 1,
+        active: i % 5 != 0,
+        origin: (i % 2 == 0).then(|| format!("o{}", i % 7)),
+        source: "t".into(),
+        execution_id: format!("x{}", i % 3),
+        version_created: 1,
+        version_updated: 1 + (i % 2) as u64,
+    }
+}
+
+/// Edge `e{i:05}` from node `src` to node `dst`, props and origin as
+/// [`prop_node`].
+fn prop_edge(i: usize, src: usize, dst: usize) -> Edge {
+    let node = prop_node(i);
+    Edge {
+        id: format!("e{i:05}"),
+        src: format!("n{src:05}"),
+        dst: format!("n{dst:05}"),
+        type_name: "R".into(),
+        props: node.props,
+        first_seen: node.first_seen,
+        last_seen: node.last_seen,
+        active: i % 4 != 0,
+        origin: node.origin,
+        source: node.source,
+        execution_id: node.execution_id,
+        version_created: node.version_created,
+        version_updated: node.version_updated,
+    }
+}
+
+/// The store's cancellable Arrow builders (noetl/ehgraph#43), never cancelled,
+/// build exactly the batches of the original `nodes_to_batch` / `edges_to_batch`
+/// (same schema, columns and values); they poll before each column and every
+/// CANCEL_CHECK_EVERY elements inside each column, and cancelled anywhere, in
+/// particular inside a column loop, give up at that poll.
+#[test]
+fn cancellable_arrow_batches_equal_the_originals_and_stop_mid_column() {
+    let never = || false;
+    // The store's own elements, with props from `node_input` / `edge_input`.
+    let graph = rebuild_lists_fixture();
+    let (nodes, edges) = (graph.node_list(), graph.edge_list());
+    assert!(
+        nodes.iter().any(|n| !n.props.is_empty()),
+        "fixture has props"
+    );
+    assert_eq!(
+        nodes_to_batch_unless(&nodes, &never).unwrap().unwrap(),
+        nodes_to_batch(&nodes).unwrap()
+    );
+    assert_eq!(
+        edges_to_batch_unless(&edges, &never).unwrap().unwrap(),
+        edges_to_batch(&edges).unwrap()
+    );
+    assert_eq!(
+        nodes_to_batch_unless(&[], &never).unwrap().unwrap(),
+        nodes_to_batch(&[]).unwrap()
+    );
+    assert_eq!(
+        edges_to_batch_unless(&[], &never).unwrap().unwrap(),
+        edges_to_batch(&[]).unwrap()
+    );
+
+    // Past CANCEL_CHECK_EVERY, so each column loop polls inside: one poll
+    // before each column plus `(len - 1) / CANCEL_CHECK_EVERY` (here 1) inside
+    // it, so 2 per column. Poll 2 is inside the first column's loop (props
+    // JSON, at element CANCEL_CHECK_EVERY).
+    const N: usize = CANCEL_CHECK_EVERY + 904;
+    let nodes: Vec<Node> = (0..N).map(prop_node).collect();
+    let edges: Vec<Edge> = (0..N).map(|i| prop_edge(i, i, (i * 7 + 1) % N)).collect();
+    let node_build = |c: &dyn Fn() -> bool| nodes_to_batch_unless(&nodes, c).unwrap();
+    let edge_build = |c: &dyn Fn() -> bool| edges_to_batch_unless(&edges, c).unwrap();
+    let per_column = 1 + (N - 1) / CANCEL_CHECK_EVERY;
+    assert_eq!(per_column, 2);
+
+    let (built, total) = polled(node_build, 0);
+    assert_eq!(built.unwrap(), nodes_to_batch(&nodes).unwrap());
+    assert_eq!(total, 11 * per_column, "node batch polls");
+    for cancel_at in 1..=total {
+        let (got, calls) = polled(node_build, cancel_at);
+        assert!(got.is_none(), "node batch: cancel at poll {cancel_at}");
+        assert_eq!(calls, cancel_at, "node batch: stops at the first `true`");
+    }
+
+    let (built, total) = polled(edge_build, 0);
+    assert_eq!(built.unwrap(), edges_to_batch(&edges).unwrap());
+    assert_eq!(total, 13 * per_column, "edge batch polls");
+    for cancel_at in 1..=total {
+        let (got, calls) = polled(edge_build, cancel_at);
+        assert!(got.is_none(), "edge batch: cancel at poll {cancel_at}");
+        assert_eq!(calls, cancel_at, "edge batch: stops at the first `true`");
+    }
+}
+
+/// A hub node's adjacency list is polled inside (noetl/ehgraph#43): the CSR
+/// build counts entries copied, not only lists, so a compaction cancelled while
+/// copying one node's list of more than 2 x CANCEL_CHECK_EVERY entries gives up
+/// there; uncancelled, the build equals a fresh one.
+#[test]
+fn compacted_unless_polls_inside_a_hub_nodes_adjacency() {
+    // Node n00000 with HUB active self-loops (so the same long list in both
+    // CSRs) at version 1, advanced by node n00001 at version 2.
+    const HUB: usize = 2 * CANCEL_CHECK_EVERY + 1808;
+    let mut hub = prop_node(0);
+    hub.active = true;
+    let edges: Vec<Edge> = (0..HUB)
+        .map(|i| Edge {
+            active: true,
+            ..prop_edge(i, 0, 0)
+        })
+        .collect();
+    let base = SessionGraph::from_lists(1, vec![hub], edges).unwrap();
+    let mut extra = prop_node(1);
+    extra.version_created = 2;
+    extra.version_updated = 2;
+    let view = base
+        .advance(
+            &[batch(2, vec![StoredOp::UpsertNode { node: extra }])],
+            usize::MAX,
+        )
+        .unwrap();
+    assert!(view.delta_len() > 0);
+    let build = |c: &dyn Fn() -> bool| view.compacted_unless(c).unwrap();
+
+    // n = 2 nodes, m = a = HUB edges and adjacency entries: no periodic node
+    // check, 16 x 2 edge checks, and (2 + HUB) / CANCEL_CHECK_EVERY = 2 per
+    // CSR, both inside the hub's list (after its first and second chunks).
+    let (built, total) = polled(build, 0);
+    let built = built.expect("not cancelled");
+    let p = |k: usize| k.saturating_sub(1) / CANCEL_CHECK_EVERY;
+    assert_eq!(
+        total,
+        34 + 13 * p(2) + 16 * p(HUB) + 2 * ((2 + HUB) / CANCEL_CHECK_EVERY),
+        "hub compaction checks"
+    );
+    let fresh = SessionGraph::from_lists(
+        view.version,
+        view.nodes().cloned().collect(),
+        view.edges().cloned().collect(),
+    )
+    .unwrap();
+    assert_eq!(built.version, fresh.version);
+    assert_eq!(built.delta_len(), 0);
+    assert_eq!(cloned_nodes(&built), cloned_nodes(&fresh), "node scan");
+    assert!(built.edges().eq(fresh.edges()), "edge scan");
+    assert!(
+        built.arrow_batches().unwrap() == fresh.arrow_batches().unwrap(),
+        "Arrow batches"
+    );
+    for id in ["n00000", "n00001"] {
+        assert_eq!(built.out_edges(id), fresh.out_edges(id), "out_edges({id})");
+        assert_eq!(built.in_edges(id), fresh.in_edges(id), "in_edges({id})");
+    }
+    assert_eq!(built.out_edges("n00000").len(), HUB);
+
+    // The checks end: outgoing CSR polls (total - 5, total - 4), the phase
+    // check after it (total - 3), incoming CSR polls (total - 2, total - 1),
+    // the post-build check (total). Cancelling at any CSR poll, mid-list, gives
+    // up there.
+    for cancel_at in [total - 5, total - 4, total - 2, total - 1] {
+        let (got, calls) = polled(build, cancel_at);
+        assert!(got.is_none(), "hub: cancel at check {cancel_at} of {total}");
+        assert_eq!(calls, cancel_at, "hub: stops at the first `true`");
     }
 }
 

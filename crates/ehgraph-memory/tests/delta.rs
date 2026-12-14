@@ -512,8 +512,9 @@ fn views_from_head_lists_equal_from_materialized() {
 
 /// A stale background compaction gives up mid-build (noetl/ehgraph#43):
 /// `compacted_unless` checks its cancel closure periodically inside the node and
-/// edge copies, not only between phases, and returns `None` from whichever check
-/// first sees `true`.
+/// edge copies and every per-element loop of the base build (Arrow batches, id
+/// indexes, adjacency, CSRs), not only between phases, and once after the build;
+/// it returns `None` from whichever check first sees `true`.
 #[test]
 fn compacted_unless_gives_up_when_cancelled_mid_build() {
     use std::cell::Cell;
@@ -605,17 +606,16 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
     };
 
     // Small: far below CANCEL_CHECK_EVERY (4096), so no periodic check inside a
-    // loop fires; the build still passes every phase check point: one before
-    // each copy and one after the edge copy (3), then the base build's six phase
-    // checks. Built view equals the source and a fresh build on every read, and
-    // cancelling at each of those checks in turn gives up.
+    // loop fires; the build still passes every fixed check point: one before
+    // each copy and one after the edge copy (3), the base build's six phase
+    // checks, and one after the build (so a compaction gone stale during the
+    // last step, the incoming CSR, is not returned). Built view equals the
+    // source and a fresh build on every read, and cancelling at each of those
+    // checks in turn, the post-build one (`total`) included, gives up.
     const SMALL: usize = 48;
     let view = ring(SMALL);
     let (built, total) = build_counting(&view, SMALL);
-    assert!(
-        total >= 3 + 6,
-        "only {total} checks: base build not checked"
-    );
+    assert!(total > 3 + 6, "only {total} checks: base build not checked");
     assert!(
         total < SMALL,
         "{total} checks on a ring of {SMALL}: per element?"
@@ -633,18 +633,22 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
     }
 
     // Large: 10k nodes and edges, so every copy and per-element build loop runs
-    // past CANCEL_CHECK_EVERY. At least: one check before each copy and one after
-    // the edge copy (3), the base build's six phase checks, and two periodic
-    // checks inside each copy (2 x 2) and each of the build's three per-element
-    // loops (3 x 2). The checks are periodic, not per element. Only cheap checks
-    // here (the full read comparison is the small ring's job): the scans match
-    // the source, and cancelling at the first check, one inside the node copy
-    // (check 2: the first periodic one, after the pre-copy check) and the last
-    // gives up.
+    // past CANCEL_CHECK_EVERY. At least: the 10 fixed checks above, and two
+    // periodic checks inside each copy (2 x 2), each Arrow batch build (2 x 2),
+    // each id index (2 x 2), the adjacency loop (2) and each CSR (2 x 2): 28.
+    // The checks are periodic, not per element. Only cheap checks here (the full
+    // read comparison is the small ring's job): the scans match the source, and
+    // cancelling at the first check, one inside the node copy (check 2: the
+    // first periodic one, after the pre-copy check), one inside the incoming CSR
+    // (`total - 1`: its last periodic check, just before the post-build check)
+    // and the last (post-build) gives up.
     const N: usize = 10_000;
     let view = ring(N);
     let (built, total) = build_counting(&view, N);
-    assert!(total >= 3 + 6 + 4 + 6, "only {total} cancellation checks");
+    assert!(
+        total >= 10 + 2 * 2 + 2 * 2 + 2 * 2 + 2 + 2 * 2,
+        "only {total} cancellation checks"
+    );
     assert!(
         total < N / 100,
         "{total} checks: too many for the closure's lock"
@@ -655,7 +659,7 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
         "ring of {N}: node scan"
     );
     assert!(built.edges().eq(view.edges()), "ring of {N}: edge scan");
-    for cancel_at in [1, 2, total / 2, total] {
+    for cancel_at in [1, 2, total / 2, total - 1, total] {
         cancel_at_check(&view, N, cancel_at, total);
     }
 }

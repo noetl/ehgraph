@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use arrow_array::{BooleanArray, Int64Array, RecordBatch, StringArray, UInt64Array};
 use ehgraph_core::{ActiveFilter, ChangeBatch, Edge, EhError, Node, PropPredicate, StoredOp};
 use ehgraph_store::{batch_memory_size, edges_to_batch, nodes_to_batch, MaterializedGraph};
 use serde::Serialize;
@@ -139,6 +140,132 @@ fn cloned_unless<'a, T: Clone + 'a>(
     Some(out)
 }
 
+fn arrow_err(err: impl std::fmt::Display) -> EhError {
+    EhError::unavailable(format!("arrow: {err}"))
+}
+
+/// [`ehgraph_store::nodes_to_batch`], checking `cancelled` every
+/// [`CANCEL_CHECK_EVERY`] nodes of its single pass over them (props JSON and
+/// every column); `Ok(None)` (the partial columns dropped) as soon as it returns
+/// `true`. Not cancelled, the batch equals `nodes_to_batch(nodes)`: the same
+/// schema (taken from it) and the same column vectors (so the same arrays and
+/// memory size), and the same error for an unserializable props map. That
+/// function (in `ehgraph-store`) stays the non-cancelling entry point for every
+/// other caller.
+fn nodes_to_batch_unless(
+    nodes: &[Node],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<RecordBatch>, EhError> {
+    let n = nodes.len();
+    let mut id = Vec::with_capacity(n);
+    let mut type_name = Vec::with_capacity(n);
+    let mut props = Vec::with_capacity(n);
+    let mut first_seen = Vec::with_capacity(n);
+    let mut last_seen = Vec::with_capacity(n);
+    let mut active = Vec::with_capacity(n);
+    let mut origin: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut source = Vec::with_capacity(n);
+    let mut execution_id = Vec::with_capacity(n);
+    let mut version_created = Vec::with_capacity(n);
+    let mut version_updated = Vec::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        if cancelled_at(i, cancelled) {
+            return Ok(None);
+        }
+        props.push(serde_json::to_string(&node.props)?);
+        id.push(node.id.as_str());
+        type_name.push(node.type_name.as_str());
+        first_seen.push(node.first_seen);
+        last_seen.push(node.last_seen);
+        active.push(node.active);
+        origin.push(node.origin.clone());
+        source.push(node.source.as_str());
+        execution_id.push(node.execution_id.as_str());
+        version_created.push(node.version_created);
+        version_updated.push(node.version_updated);
+    }
+    let schema = nodes_to_batch(&[])?.schema();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(id)),
+            Arc::new(StringArray::from(type_name)),
+            Arc::new(StringArray::from(props)),
+            Arc::new(Int64Array::from(first_seen)),
+            Arc::new(Int64Array::from(last_seen)),
+            Arc::new(BooleanArray::from(active)),
+            Arc::new(StringArray::from(origin)),
+            Arc::new(StringArray::from(source)),
+            Arc::new(StringArray::from(execution_id)),
+            Arc::new(UInt64Array::from(version_created)),
+            Arc::new(UInt64Array::from(version_updated)),
+        ],
+    )
+    .map_err(arrow_err)?;
+    Ok(Some(batch))
+}
+
+/// [`ehgraph_store::edges_to_batch`], checking `cancelled` every
+/// [`CANCEL_CHECK_EVERY`] edges; otherwise as [`nodes_to_batch_unless`].
+fn edges_to_batch_unless(
+    edges: &[Edge],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<RecordBatch>, EhError> {
+    let n = edges.len();
+    let mut id = Vec::with_capacity(n);
+    let mut src = Vec::with_capacity(n);
+    let mut dst = Vec::with_capacity(n);
+    let mut type_name = Vec::with_capacity(n);
+    let mut props = Vec::with_capacity(n);
+    let mut first_seen = Vec::with_capacity(n);
+    let mut last_seen = Vec::with_capacity(n);
+    let mut active = Vec::with_capacity(n);
+    let mut origin: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut source = Vec::with_capacity(n);
+    let mut execution_id = Vec::with_capacity(n);
+    let mut version_created = Vec::with_capacity(n);
+    let mut version_updated = Vec::with_capacity(n);
+    for (i, edge) in edges.iter().enumerate() {
+        if cancelled_at(i, cancelled) {
+            return Ok(None);
+        }
+        props.push(serde_json::to_string(&edge.props)?);
+        id.push(edge.id.as_str());
+        src.push(edge.src.as_str());
+        dst.push(edge.dst.as_str());
+        type_name.push(edge.type_name.as_str());
+        first_seen.push(edge.first_seen);
+        last_seen.push(edge.last_seen);
+        active.push(edge.active);
+        origin.push(edge.origin.clone());
+        source.push(edge.source.as_str());
+        execution_id.push(edge.execution_id.as_str());
+        version_created.push(edge.version_created);
+        version_updated.push(edge.version_updated);
+    }
+    let schema = edges_to_batch(&[])?.schema();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(id)),
+            Arc::new(StringArray::from(src)),
+            Arc::new(StringArray::from(dst)),
+            Arc::new(StringArray::from(type_name)),
+            Arc::new(StringArray::from(props)),
+            Arc::new(Int64Array::from(first_seen)),
+            Arc::new(Int64Array::from(last_seen)),
+            Arc::new(BooleanArray::from(active)),
+            Arc::new(StringArray::from(origin)),
+            Arc::new(StringArray::from(source)),
+            Arc::new(StringArray::from(execution_id)),
+            Arc::new(UInt64Array::from(version_created)),
+            Arc::new(UInt64Array::from(version_updated)),
+        ],
+    )
+    .map_err(arrow_err)?;
+    Ok(Some(batch))
+}
+
 impl SessionGraph {
     pub fn from_materialized(graph: &MaterializedGraph) -> Result<Self, EhError> {
         Self::from_lists(graph.version, graph.node_list(), graph.edge_list())
@@ -177,12 +304,22 @@ impl SessionGraph {
     /// [`SessionGraph::compacted`], giving up (`Ok(None)`) as soon as `cancelled`
     /// returns `true`. It is checked before each of the node and edge copies
     /// allocates, every `CANCEL_CHECK_EVERY` (4096) elements within them, after
-    /// the edge copy, and then throughout the base build: between its phases (Arrow
-    /// batches, id indexes, adjacency, CSR) and every `CANCEL_CHECK_EVERY`
-    /// elements of its per-element loops. A stale compaction stops (and drops
-    /// whatever it copied or built) within a few thousand elements instead of
-    /// building a whole base. `cancelled` may take a lock; it is called
-    /// O(elements / CANCEL_CHECK_EVERY) times, never per element.
+    /// the edge copy, then throughout the base build (see
+    /// [`SessionGraph::from_sorted_unless`]: after each phase and every
+    /// `CANCEL_CHECK_EVERY` elements of each per-element loop, the Arrow batch
+    /// and CSR builders included), and once more after the build, so a
+    /// compaction that went stale during the last step is not returned as a
+    /// success. A stale compaction stops (and drops whatever it copied or built)
+    /// within a few thousand elements instead of building a whole base.
+    ///
+    /// With `n` nodes and `m` edges in the view and `p(k)` the nonzero multiples
+    /// of `CANCEL_CHECK_EVERY` below `k` (`(k - 1) / 4096`, 0 for `k == 0`), a
+    /// build that is never cancelled calls `cancelled` `10 + 5 p(n) + 4 p(m)`
+    /// times: 10 fixed checks (2 before the copies, 1 after them, 6 build phase
+    /// checks, 1 after the build), plus periodic ones in the node copy, node
+    /// batch, node index and both CSRs (one pass over the nodes each) and in the
+    /// edge copy, edge batch, edge index and adjacency (one pass over the edges
+    /// each). `cancelled` may take a lock: it is never called per element.
     pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
         if self.delta.is_empty() && self.base_version == self.version {
             return Ok(Some(self.clone()));
@@ -197,7 +334,15 @@ impl SessionGraph {
         if cancelled() {
             return Ok(None);
         }
-        Self::from_sorted_unless(self.version, nodes, edges, cancelled)
+        let Some(built) = Self::from_sorted_unless(self.version, nodes, edges, cancelled)? else {
+            return Ok(None);
+        };
+        // Went stale during the last build step: the caller would only discard it
+        // (and count it as a successful compaction).
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(built))
     }
 
     /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.
@@ -207,20 +352,26 @@ impl SessionGraph {
 
     /// [`SessionGraph::from_sorted`], giving up (`Ok(None)`, everything built so
     /// far dropped) as soon as `cancelled` returns `true`. It is checked after
-    /// each phase (each Arrow batch, each id index, the adjacency lists, the
-    /// outgoing CSR) and every [`CANCEL_CHECK_EVERY`] elements of the
-    /// per-element loops.
+    /// each of the first six phases (the node batch, the edge batch, each id
+    /// index, the adjacency lists, the outgoing CSR; not after the incoming CSR,
+    /// the last) and every [`CANCEL_CHECK_EVERY`] elements of each per-element
+    /// loop: the node and edge Arrow batch builds, both id indexes, the
+    /// adjacency lists (per edge) and both CSRs (per node).
     fn from_sorted_unless(
         version: u64,
         nodes: Vec<Node>,
         edges: Vec<Edge>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Self>, EhError> {
-        let node_batch = nodes_to_batch(&nodes)?;
+        let Some(node_batch) = nodes_to_batch_unless(&nodes, cancelled)? else {
+            return Ok(None);
+        };
         if cancelled() {
             return Ok(None);
         }
-        let edge_batch = edges_to_batch(&edges)?;
+        let Some(edge_batch) = edges_to_batch_unless(&edges, cancelled)? else {
+            return Ok(None);
+        };
         if cancelled() {
             return Ok(None);
         }
@@ -274,12 +425,16 @@ impl SessionGraph {
         if cancelled() {
             return Ok(None);
         }
-        let (out_offsets, out_edges) = csr(&out_lists);
+        let Some((out_offsets, out_edges)) = csr_unless(&out_lists, cancelled) else {
+            return Ok(None);
+        };
         drop(out_lists);
         if cancelled() {
             return Ok(None);
         }
-        let (in_offsets, in_edges) = csr(&in_lists);
+        let Some((in_offsets, in_edges)) = csr_unless(&in_lists, cancelled) else {
+            return Ok(None);
+        };
         let arrow_bytes = batch_memory_size(&node_batch) + batch_memory_size(&edge_batch);
         let id_bytes = nodes.iter().map(|n| n.id.len() as u64).sum::<u64>()
             + edges.iter().map(|e| e.id.len() as u64).sum::<u64>();
@@ -972,15 +1127,22 @@ impl<'a, T: HasId> Iterator for Merged<'a, T> {
     }
 }
 
-fn csr(lists: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
+/// CSR `(offsets, edges)` of per-node adjacency `lists`, checking `cancelled`
+/// every [`CANCEL_CHECK_EVERY`] lists (nodes); `None` as soon as it returns
+/// `true`. Its only caller is the base build, which always passes a closure
+/// (never-cancel for [`SessionGraph::from_sorted`]).
+fn csr_unless(lists: &[Vec<u32>], cancelled: &dyn Fn() -> bool) -> Option<(Vec<u32>, Vec<u32>)> {
     let mut offsets = Vec::with_capacity(lists.len() + 1);
     let mut edges = Vec::new();
     offsets.push(0);
-    for list in lists {
+    for (i, list) in lists.iter().enumerate() {
+        if cancelled_at(i, cancelled) {
+            return None;
+        }
         edges.extend(list);
         offsets.push(edges.len() as u32);
     }
-    (offsets, edges)
+    Some((offsets, edges))
 }
 
 #[derive(Debug, Clone)]

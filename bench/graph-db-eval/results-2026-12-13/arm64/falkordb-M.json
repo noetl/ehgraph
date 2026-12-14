@@ -1,0 +1,581 @@
+{
+  "schema": 2,
+  "db": "falkordb",
+  "size": "M",
+  "host_tag": "arm64",
+  "dataset": {
+    "size": "M",
+    "nodes": 100009,
+    "edges": 999954,
+    "main_nodes": 100000,
+    "main_edges": 999945,
+    "probe_chain": {
+      "anchor": 89037,
+      "first": 100000,
+      "last": 100008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 678,
+      "median_out_degree": 7,
+      "zero_out_degree": 32,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "3": 5,
+        "4": 34,
+        "5": 29,
+        "6": 12,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 5896.09
+    },
+    "generated_utc": "2026-12-14T06:54:29Z"
+  },
+  "adapter": {
+    "name": "falkordb",
+    "protocol": "Cypher over RESP (falkordb Python client, GRAPH.QUERY / GRAPH.RO_QUERY)",
+    "id_scheme": "Person.id integer property, range index + unique constraint",
+    "queries": {
+      "load_nodes": "UNWIND $rows AS r CREATE (:Person {id: r.id, name: r.name, age: r.age, city: r.city})",
+      "load_edges": "UNWIND $rows AS r MATCH (a:Person {id: r.s}), (b:Person {id: r.d}) CREATE (a)-[:KNOWS {since: r.since}]->(b)",
+      "write": "MATCH (b:Person {id: $dst}) CREATE (a:Person {id: $id, name: $name, age: $age, city: $city})-[:KNOWS {since: $since}]->(b)",
+      "point": "MATCH (p:Person {id: $id}) RETURN p.name, p.age, p.city",
+      "hop1": "MATCH (:Person {id: $id})-[:KNOWS]->(b) RETURN b.id",
+      "khop": "MATCH (a:Person {id: $id})-[:KNOWS*1..%(k)d]->(b) WHERE b <> a WITH DISTINCT b RETURN count(b)",
+      "sp": "MATCH (a:Person {id: $a}), (b:Person {id: $b}) WITH shortestPath((a)-[:KNOWS*1..%(d)d]->(b)) AS p RETURN length(p)",
+      "count_nodes": "MATCH (n:Person) RETURN count(n)",
+      "count_edges": "MATCH (:Person)-[r:KNOWS]->() RETURN count(r)",
+      "pagerank": "CALL algo.pageRank('Person', 'KNOWS') YIELD node, score RETURN node.id, score"
+    },
+    "timeout_enforcement": "server (GRAPH.QUERY TIMEOUT)",
+    "notes": [
+      "FALKORDB_ARGS overrides the image defaults TIMEOUT 1000 / RESULTSET_SIZE 10000 (they would cut off the 30 s budget and large results)",
+      "PageRank: algo.pageRank (FalkorDB's default parameters)"
+    ]
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "port": 17379
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 20,
+    "packages": {
+      "aiohttp": "3.14.5",
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "FalkorDB": "1.8.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T07:14:30Z",
+    "load_end_utc": "2026-12-14T07:15:10Z",
+    "bench_start_utc": "2026-12-14T07:15:16Z",
+    "bench_end_utc": "2026-12-14T07:16:41Z",
+    "finalized_utc": "2026-12-14T07:16:42Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 0.0030054680537432432,
+      "nodes": 100009,
+      "edges": 999954,
+      "nodes_wall_s": 3.731251397053711,
+      "edges_wall_s": 35.5952182529727,
+      "wall_s": 39.32646965002641,
+      "nodes_per_s": 26803.07204145226,
+      "edges_per_s": 28092.368837111706,
+      "elements_per_s": 27970.04180107637,
+      "node_batch": {
+        "n": 101,
+        "mean_ms": 36.94258793257177,
+        "p50_ms": 37.68529591616243,
+        "p95_ms": 39.63974199723452,
+        "p99_ms": 40.312126046046615,
+        "min_ms": 1.1040150420740247,
+        "max_ms": 40.40329298004508
+      },
+      "edge_batch": {
+        "n": 500,
+        "mean_ms": 71.18934114719741,
+        "p50_ms": 71.93498796550557,
+        "p95_ms": 75.17568775219843,
+        "p99_ms": 80.1210866915062,
+        "min_ms": 20.14234196394682,
+        "max_ms": 80.69483889266849
+      },
+      "count_after_load": {
+        "nodes": 100009,
+        "edges": 999954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          100009,
+          999954
+        ],
+        "got": [
+          100009,
+          999954
+        ]
+      }
+    },
+    "write": {
+      "n": 1000,
+      "mean_ms": 1.0912781095830724,
+      "p50_ms": 0.9917024872265756,
+      "p95_ms": 1.9496243388857692,
+      "p99_ms": 2.1967097534798086,
+      "min_ms": 0.11014309711754322,
+      "max_ms": 2.3853250313550234,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.0912781095830724,
+        "p50_ms": 0.9917024872265756,
+        "p95_ms": 1.9496243388857692,
+        "p99_ms": 2.1967097534798086,
+        "min_ms": 0.11014309711754322,
+        "max_ms": 2.3853250313550234
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.0927437070058659,
+      "throughput_ops_s": 915.1276677126926,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "pass": true,
+        "counts_before": [
+          100009,
+          999954
+        ],
+        "counts_after": [
+          101009,
+          1000954
+        ],
+        "expected_after": [
+          101009,
+          1000954
+        ],
+        "mismatches": 0,
+        "spot_check": {
+          "node": {
+            "name": "person-100009",
+            "age": 64,
+            "city": "city-00"
+          },
+          "out": [
+            31490
+          ]
+        }
+      },
+      "started_utc": "2026-12-14T07:15:16Z"
+    },
+    "point": {
+      "n": 1000,
+      "mean_ms": 0.9125343868508935,
+      "p50_ms": 0.8493509376421571,
+      "p95_ms": 1.8138251034542916,
+      "p99_ms": 2.035697684623301,
+      "min_ms": 0.07427099626511335,
+      "max_ms": 2.294188947416842,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 0.9125343868508935,
+        "p50_ms": 0.8493509376421571,
+        "p95_ms": 1.8138251034542916,
+        "p99_ms": 2.035697684623301,
+        "min_ms": 0.07427099626511335,
+        "max_ms": 2.294188947416842
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.9144804499810562,
+      "throughput_ops_s": 1093.5170894257121,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:15:18Z"
+    },
+    "hop1": {
+      "n": 1000,
+      "mean_ms": 1.044576135929674,
+      "p50_ms": 0.9871190413832664,
+      "p95_ms": 1.8836603965610264,
+      "p99_ms": 2.194770878413692,
+      "min_ms": 0.10068807750940323,
+      "max_ms": 2.430588938295841,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 1.044576135929674,
+        "p50_ms": 0.9871190413832664,
+        "p95_ms": 1.8836603965610264,
+        "p99_ms": 2.194770878413692,
+        "min_ms": 0.10068807750940323,
+        "max_ms": 2.430588938295841
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.047899810015224,
+      "throughput_ops_s": 954.2897044570243,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:15:19Z"
+    },
+    "hop2": {
+      "n": 500,
+      "mean_ms": 1.0732308207079768,
+      "p50_ms": 1.0030630510300398,
+      "p95_ms": 1.956195430830121,
+      "p99_ms": 2.2168234328273684,
+      "min_ms": 0.10185595601797104,
+      "max_ms": 2.8277880046516657,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 500,
+        "mean_ms": 1.0732308207079768,
+        "p50_ms": 1.0030630510300398,
+        "p95_ms": 1.956195430830121,
+        "p99_ms": 2.2168234328273684,
+        "min_ms": 0.10185595601797104,
+        "max_ms": 2.8277880046516657
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 500,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.537491055089049,
+      "throughput_ops_s": 930.248039043482,
+      "complete": true,
+      "correct": {
+        "checked": 500,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:15:20Z"
+    },
+    "hop3": {
+      "n": 100,
+      "mean_ms": 2.5622235133778304,
+      "p50_ms": 2.2633009939454496,
+      "p95_ms": 5.1844939414877445,
+      "p99_ms": 5.68358870688826,
+      "min_ms": 0.5579029675573111,
+      "max_ms": 6.004808004945517,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 2.5622235133778304,
+        "p50_ms": 2.2633009939454496,
+        "p95_ms": 5.1844939414877445,
+        "p99_ms": 5.68358870688826,
+        "min_ms": 0.5579029675573111,
+        "max_ms": 6.004808004945517
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.25655836693476886,
+      "throughput_ops_s": 389.7748539435686,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:15:21Z"
+    },
+    "sp": {
+      "n": 100,
+      "mean_ms": 7.230979331070557,
+      "p50_ms": 7.609998050611466,
+      "p95_ms": 12.29252562043257,
+      "p99_ms": 13.218251334037632,
+      "min_ms": 1.3075179886072874,
+      "max_ms": 13.282830943353474,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 7.230979331070557,
+        "p50_ms": 7.609998050611466,
+        "p95_ms": 12.29252562043257,
+        "p99_ms": 13.218251334037632,
+        "min_ms": 1.3075179886072874,
+        "max_ms": 13.282830943353474
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.7233354500494897,
+      "throughput_ops_s": 138.248443364912,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:15:21Z"
+    },
+    "pagerank": {
+      "wall_s": 0.49534421297721565,
+      "scored_nodes": 101009,
+      "params_requested": {
+        "damping": 0.85,
+        "max_iterations": 50,
+        "tolerance": 1e-06
+      },
+      "params_used": {
+        "note": "algo.pageRank accepts no damping/iteration/tolerance arguments; FalkorDB defaults used"
+      },
+      "correct": {
+        "pass": true,
+        "scored_nodes": 101009,
+        "reference_graph": "after_writes",
+        "expected_nodes": 101009,
+        "variant": "dangling_uniform",
+        "l1_error": 2.1943084457155973e-05,
+        "top_overlap": 10,
+        "top_k": 10,
+        "thresholds": {
+          "min_top_overlap": 8,
+          "max_l1": 0.05
+        },
+        "reference_damping": 0.85
+      },
+      "started_utc": "2026-12-14T07:15:22Z"
+    },
+    "conc1": {
+      "n": 22847,
+      "mean_ms": 0.8730298354821859,
+      "p50_ms": 0.7894070586189628,
+      "p95_ms": 1.5085436287336051,
+      "p99_ms": 1.8654794013127691,
+      "min_ms": 0.1370399259030819,
+      "max_ms": 14.55793296918273,
+      "clients": 1,
+      "duration_s": 20.0,
+      "ops": 22847,
+      "ops_per_s": 1142.35,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 4.38969584,
+      "client_cpu_cores": 0.21948479199999998,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 22847,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:15:23Z"
+    },
+    "conc8": {
+      "n": 420161,
+      "mean_ms": 0.37906942444319947,
+      "p50_ms": 0.3508799709379673,
+      "p95_ms": 0.7058390183374286,
+      "p99_ms": 0.9220624575391412,
+      "min_ms": 0.0837759580463171,
+      "max_ms": 15.697545954026282,
+      "clients": 8,
+      "duration_s": 20.0,
+      "ops": 420161,
+      "ops_per_s": 21008.05,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 56.464786048,
+      "client_cpu_cores": 2.8232393024,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 420161,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:15:47Z"
+    },
+    "conc32": {
+      "n": 1050490,
+      "mean_ms": 0.6073041814266313,
+      "p50_ms": 0.5856630159541965,
+      "p95_ms": 0.9283500257879496,
+      "p99_ms": 1.2015855335630472,
+      "min_ms": 0.13081601355224848,
+      "max_ms": 17.90186297148466,
+      "clients": 32,
+      "duration_s": 20.0,
+      "ops": 1050490,
+      "ops_per_s": 52524.5,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 139.487838736,
+      "client_cpu_cores": 6.974391936799999,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 1050490,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:16:12Z"
+    },
+    "footprint": {
+      "rss_bytes": 569565184,
+      "mem_current_bytes": 590213120,
+      "volume_bytes": 0,
+      "mem_peak_bytes": 780476416
+    }
+  },
+  "errors": [],
+  "db_version": "FalkorDB 4.22.6",
+  "run": {
+    "errors": [],
+    "host": {
+      "date_utc": "2026-12-14T07:14:28Z",
+      "hostname_hash": "d59ccbb1",
+      "arch": "aarch64",
+      "kernel": "7.0.0-1025-nvidia",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cpu_model": "Cortex-X925",
+      "nproc": "20",
+      "mem_total_bytes": "130661068800",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "1"
+    },
+    "images": [
+      {
+        "image": "docker.io/falkordb/falkordb:v4.22.6",
+        "digest": "sha256:b5aa1d93245caaa5cf084b087b07718a681d8d47f87f99a4bf63838c0fdf06f4",
+        "id": "65499305feaf65f2aa2e3387ad669dad68656129fb7171308e96ae3fb858a88d"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:027cacb9dac3c51386a2034a01c31090c03fa7fa00e73ac7d00e0f554427fda0",
+        "id": "client"
+      }
+    ],
+    "start_log_tail": "1b83260068c4cb97e9ced9b1eb1a3fb00eaae031a32c9aea84a139b62521392c\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-falkordb",
+            "podman_mem_usage": "168.3MB/8.59GB",
+            "anon_bytes": 168251392,
+            "file_bytes": 5959680,
+            "peak_bytes": 780476416,
+            "current_bytes": 185536512
+          }
+        ],
+        "volume_bytes": 0,
+        "rss_bytes": 168251392,
+        "mem_current_bytes": 185536512,
+        "mem_peak_bytes": 780476416
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-falkordb",
+            "podman_mem_usage": "569.6MB/8.59GB",
+            "anon_bytes": 569565184,
+            "file_bytes": 5959680,
+            "peak_bytes": 780476416,
+            "current_bytes": 590213120
+          }
+        ],
+        "volume_bytes": 0,
+        "rss_bytes": 569565184,
+        "mem_current_bytes": 590213120,
+        "mem_peak_bytes": 780476416
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-falkordb",
+            "podman_mem_usage": "7.819MB/8.59GB",
+            "anon_bytes": 7819264,
+            "file_bytes": 5959680,
+            "peak_bytes": 20176896,
+            "current_bytes": 17727488
+          }
+        ],
+        "volume_bytes": 0,
+        "rss_bytes": 7819264,
+        "mem_current_bytes": 17727488,
+        "mem_peak_bytes": 20176896
+      }
+    }
+  },
+  "status": "ok",
+  "failed_workloads": [],
+  "incorrect_workloads": [],
+  "incomplete_workloads": []
+}

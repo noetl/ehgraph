@@ -1,0 +1,615 @@
+{
+  "schema": 2,
+  "db": "nebula",
+  "size": "M",
+  "host_tag": "arm64",
+  "dataset": {
+    "size": "M",
+    "nodes": 100009,
+    "edges": 999954,
+    "main_nodes": 100000,
+    "main_edges": 999945,
+    "probe_chain": {
+      "anchor": 89037,
+      "first": 100000,
+      "last": 100008,
+      "note": "anchor -> first -> ... -> last; used for shortest-path depth-cap and no-path pairs"
+    },
+    "edges_per_new_node": 10,
+    "seed": 42,
+    "gen_version": 3,
+    "model": "preferential attachment, (degree+1)-proportional, random edge direction, no duplicates",
+    "stats": {
+      "max_out_degree": 678,
+      "median_out_degree": 7,
+      "zero_out_degree": 32,
+      "sp_found": 80,
+      "sp_len_hist": {
+        "3": 5,
+        "4": 34,
+        "5": 29,
+        "6": 12,
+        "None": 20
+      },
+      "sp_strata": {
+        "depth_cap": 10,
+        "beyond_cap": 10,
+        "unreachable": 10
+      },
+      "hop3_mean_count": 5896.09
+    },
+    "generated_utc": "2026-12-14T06:54:29Z"
+  },
+  "adapter": {
+    "name": "nebula",
+    "protocol": "nGQL over Thrift (nebula3-python)",
+    "id_scheme": "VID = Person id (vid_type INT64); tag Person(name, age, city); edge KNOWS(since). VID is the primary key, no extra index",
+    "queries": {
+      "load_nodes": "INSERT VERTEX Person(name, age, city) VALUES <id>:(...), ... (1000 rows)",
+      "load_edges": "INSERT EDGE KNOWS(since) VALUES <s>-><d>:(<since>), ... (2000 rows)",
+      "write": "INSERT VERTEX Person(...) VALUES <id>:(...); INSERT EDGE KNOWS(since) VALUES <id>-><dst>:(...)  (one request; nGQL has no multi-statement transaction)",
+      "point": "FETCH PROP ON Person <id> YIELD Person.name, Person.age, Person.city",
+      "hop1": "GO FROM <id> OVER KNOWS YIELD dst(edge)",
+      "khop": "GO 1 TO <k> STEPS FROM <id> OVER KNOWS YIELD DISTINCT dst(edge) AS d | YIELD $-.d AS d WHERE $-.d != <id> | YIELD count(*)",
+      "sp": "FIND SHORTEST PATH FROM <a> TO <b> OVER KNOWS UPTO 6 STEPS YIELD path AS p | YIELD length($-.p)"
+    },
+    "timeout_enforcement": "client (socket timeout; session replaced after a timeout)",
+    "notes": [
+      "single-host cluster: one metad, one storaged, one graphd in one pod sharing the CPU/memory limits",
+      "heartbeat_interval_secs=2 so schema changes propagate quickly at startup (default 10)"
+    ]
+  },
+  "config": {
+    "batch_nodes": 1000,
+    "batch_edges": 2000,
+    "query_timeout_s": 30.0,
+    "workload_budget_s": 900.0,
+    "warmup_ops": 50,
+    "conc_levels": "1,8,32",
+    "conc_duration_s": 20.0,
+    "conc_warmup_s": 3.0,
+    "adapter_cfg": {
+      "graph_port": 17669,
+      "storage_port": 17779,
+      "storage_host": "127.0.0.1"
+    }
+  },
+  "client": {
+    "python": "3.12.16",
+    "client_cpus": 20,
+    "packages": {
+      "aiohttp": "3.14.5",
+      "redis": "8.2.0",
+      "nebula3-python": "3.8.3",
+      "requests": "2.34.2",
+      "FalkorDB": "1.8.2",
+      "neo4j": "5.28.8",
+      "gremlinpython": "3.8.2"
+    }
+  },
+  "timestamps": {
+    "load_start_utc": "2026-12-14T07:18:39Z",
+    "load_end_utc": "2026-12-14T07:18:54Z",
+    "bench_start_utc": "2026-12-14T07:19:01Z",
+    "bench_end_utc": "2026-12-14T07:20:34Z",
+    "finalized_utc": "2026-12-14T07:20:36Z"
+  },
+  "workloads": {
+    "load": {
+      "schema_s": 5.045397659065202,
+      "nodes": 100009,
+      "edges": 999954,
+      "nodes_wall_s": 0.7611059159971774,
+      "edges_wall_s": 7.616887281066738,
+      "wall_s": 8.377993197063915,
+      "nodes_per_s": 131399.58302514482,
+      "edges_per_s": 131281.1865400163,
+      "elements_per_s": 131291.94236938318,
+      "node_batch": {
+        "n": 101,
+        "mean_ms": 7.535242256570128,
+        "p50_ms": 7.69411597866565,
+        "p95_ms": 9.374754037708044,
+        "p99_ms": 9.617025032639503,
+        "min_ms": 2.870475989766419,
+        "max_ms": 10.318143991753459
+      },
+      "edge_batch": {
+        "n": 500,
+        "mean_ms": 13.212100812932476,
+        "p50_ms": 13.061548525001854,
+        "p95_ms": 16.043420846108347,
+        "p99_ms": 16.798045097384602,
+        "min_ms": 9.223074070177972,
+        "max_ms": 17.163974000141025
+      },
+      "count_after_load": {
+        "nodes": 100009,
+        "edges": 999954
+      },
+      "correct": {
+        "pass": true,
+        "expected": [
+          100009,
+          999954
+        ],
+        "got": [
+          100009,
+          999954
+        ]
+      }
+    },
+    "write": {
+      "n": 1000,
+      "mean_ms": 3.5128199864411727,
+      "p50_ms": 3.429146483540535,
+      "p95_ms": 4.941697797039522,
+      "p99_ms": 5.625836021499708,
+      "min_ms": 1.7563169822096825,
+      "max_ms": 6.927781039848924,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 3.5128199864411727,
+        "p50_ms": 3.429146483540535,
+        "p95_ms": 4.941697797039522,
+        "p99_ms": 5.625836021499708,
+        "min_ms": 1.7563169822096825,
+        "max_ms": 6.927781039848924
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 3.514270127983764,
+      "throughput_ops_s": 284.5541075619387,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "pass": true,
+        "counts_before": [
+          100009,
+          999954
+        ],
+        "counts_after": [
+          101009,
+          1000954
+        ],
+        "expected_after": [
+          101009,
+          1000954
+        ],
+        "mismatches": 0,
+        "spot_check": {
+          "node": {
+            "name": "person-100009",
+            "age": 64,
+            "city": "city-00"
+          },
+          "out": [
+            31490
+          ]
+        }
+      },
+      "started_utc": "2026-12-14T07:19:01Z"
+    },
+    "point": {
+      "n": 1000,
+      "mean_ms": 2.176515052211471,
+      "p50_ms": 2.1159889292903244,
+      "p95_ms": 3.242268582107499,
+      "p99_ms": 3.5786357696633786,
+      "min_ms": 0.781118986196816,
+      "max_ms": 4.144984995946288,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 2.176515052211471,
+        "p50_ms": 2.1159889292903244,
+        "p95_ms": 3.242268582107499,
+        "p99_ms": 3.5786357696633786,
+        "min_ms": 0.781118986196816,
+        "max_ms": 4.144984995946288
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 2.17856007500086,
+      "throughput_ops_s": 459.0187856075556,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:19:06Z"
+    },
+    "hop1": {
+      "n": 1000,
+      "mean_ms": 2.3484197898069397,
+      "p50_ms": 2.24969198461622,
+      "p95_ms": 3.511630202410742,
+      "p99_ms": 3.922206653514877,
+      "min_ms": 1.0511510772630572,
+      "max_ms": 4.523704992607236,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 1000,
+        "mean_ms": 2.3484197898069397,
+        "p50_ms": 2.24969198461622,
+        "p95_ms": 3.511630202410742,
+        "p99_ms": 3.922206653514877,
+        "min_ms": 1.0511510772630572,
+        "max_ms": 4.523704992607236
+      },
+      "ops_planned": 1000,
+      "ops_run": 1000,
+      "ok": 1000,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 2.3516798519995064,
+      "throughput_ops_s": 425.22794892755235,
+      "complete": true,
+      "correct": {
+        "checked": 1000,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:19:09Z"
+    },
+    "hop2": {
+      "n": 500,
+      "mean_ms": 4.400982946855947,
+      "p50_ms": 4.307633440475911,
+      "p95_ms": 5.886452633421869,
+      "p99_ms": 7.275495397625491,
+      "min_ms": 2.1959650330245495,
+      "max_ms": 25.190024985931814,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 500,
+        "mean_ms": 4.400982946855947,
+        "p50_ms": 4.307633440475911,
+        "p95_ms": 5.886452633421869,
+        "p99_ms": 7.275495397625491,
+        "min_ms": 2.1959650330245495,
+        "max_ms": 25.190024985931814
+      },
+      "ops_planned": 500,
+      "ops_run": 500,
+      "ok": 500,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 2.201364879962057,
+      "throughput_ops_s": 227.13181469880544,
+      "complete": true,
+      "correct": {
+        "checked": 500,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:19:11Z"
+    },
+    "hop3": {
+      "n": 100,
+      "mean_ms": 16.787349123042077,
+      "p50_ms": 13.158923480659723,
+      "p95_ms": 41.08666403917596,
+      "p99_ms": 48.45698009943591,
+      "min_ms": 6.387781933881342,
+      "max_ms": 51.72943999059498,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 16.787349123042077,
+        "p50_ms": 13.158923480659723,
+        "p95_ms": 41.08666403917596,
+        "p99_ms": 48.45698009943591,
+        "min_ms": 6.387781933881342,
+        "max_ms": 51.72943999059498
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 1.6791251519462094,
+      "throughput_ops_s": 59.55482227402398,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:19:13Z"
+    },
+    "sp": {
+      "n": 100,
+      "mean_ms": 8.248669509775937,
+      "p50_ms": 6.91019743680954,
+      "p95_ms": 15.030536823905997,
+      "p99_ms": 22.79515446280143,
+      "min_ms": 2.0794529700651765,
+      "max_ms": 49.674595007672906,
+      "latency_basis": "all completed ops",
+      "ok_only": {
+        "n": 100,
+        "mean_ms": 8.248669509775937,
+        "p50_ms": 6.91019743680954,
+        "p95_ms": 15.030536823905997,
+        "p99_ms": 22.79515446280143,
+        "min_ms": 2.0794529700651765,
+        "max_ms": 49.674595007672906
+      },
+      "ops_planned": 100,
+      "ops_run": 100,
+      "ok": 100,
+      "errors": 0,
+      "error_examples": [],
+      "timeouts": 0,
+      "wall_s": 0.8252118290401995,
+      "throughput_ops_s": 121.18100647722123,
+      "complete": true,
+      "correct": {
+        "checked": 100,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true,
+        "examples": []
+      },
+      "started_utc": "2026-12-14T07:19:16Z"
+    },
+    "pagerank": {
+      "status": "n/a",
+      "reason": "NebulaGraph PageRank needs the separate Spark-based nebula-algorithm"
+    },
+    "conc1": {
+      "n": 8598,
+      "mean_ms": 2.323454019214302,
+      "p50_ms": 2.2600284428335726,
+      "p95_ms": 3.406247787643224,
+      "p99_ms": 3.9291924005374317,
+      "min_ms": 0.47561503015458584,
+      "max_ms": 5.543911014683545,
+      "clients": 1,
+      "duration_s": 20.0,
+      "ops": 8598,
+      "ops_per_s": 429.9,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 1.8881525920000002,
+      "client_cpu_cores": 0.09440762960000001,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 8598,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:19:17Z"
+    },
+    "conc8": {
+      "n": 224646,
+      "mean_ms": 0.7103998044679098,
+      "p50_ms": 0.6540949689224362,
+      "p95_ms": 0.9335622598882765,
+      "p99_ms": 1.4040700159966852,
+      "min_ms": 0.32955105416476727,
+      "max_ms": 9.639056981541216,
+      "clients": 8,
+      "duration_s": 20.0,
+      "ops": 224646,
+      "ops_per_s": 11232.3,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 35.551274224,
+      "client_cpu_cores": 1.7775637111999998,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 224646,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:19:41Z"
+    },
+    "conc32": {
+      "n": 289999,
+      "mean_ms": 2.1998424455397925,
+      "p50_ms": 1.1017259676009417,
+      "p95_ms": 2.4987992830574504,
+      "p99_ms": 46.91439259564504,
+      "min_ms": 0.3563669743016362,
+      "max_ms": 51.73428601119667,
+      "clients": 32,
+      "duration_s": 20.0,
+      "ops": 289999,
+      "ops_per_s": 14499.95,
+      "errors": 0,
+      "error_example": null,
+      "client_cpu_s": 49.40722544,
+      "client_cpu_cores": 2.470361272,
+      "client_host_cpus": 20,
+      "complete": true,
+      "correct": {
+        "checked": 289999,
+        "mismatches": 0,
+        "answers_ok": true,
+        "pass": true
+      },
+      "started_utc": "2026-12-14T07:20:06Z"
+    },
+    "footprint": {
+      "rss_bytes": 346800128,
+      "mem_current_bytes": 549535744,
+      "volume_bytes": 180659121,
+      "mem_peak_bytes": 678166528
+    }
+  },
+  "errors": [],
+  "db_version": "NebulaGraph (version from image tag) [nebula-graphd version 3.8.0, Git: 7458486, Build Time: May 15 2024 20:30:23\nThis source code is licensed under Apache 2.0 License.]",
+  "run": {
+    "errors": [],
+    "host": {
+      "date_utc": "2026-12-14T07:18:34Z",
+      "hostname_hash": "d59ccbb1",
+      "arch": "aarch64",
+      "kernel": "7.0.0-1025-nvidia",
+      "os": "Ubuntu 24.04.5 LTS",
+      "cpu_model": "Cortex-X925",
+      "nproc": "20",
+      "mem_total_bytes": "130661068800",
+      "podman": "4.9.3",
+      "virtualization": "none",
+      "query_timeout_s": "30",
+      "db_mem_limit": "8g",
+      "db_cpus": "8",
+      "client_image": "localhost/gdbe-client:94dcf4d6f1ec",
+      "startup_s": "3"
+    },
+    "images": [
+      {
+        "image": "docker.io/vesoft/nebula-metad:v3.8.0",
+        "digest": "sha256:ab687bd32d3e441d436842b41427ba0961a5e169c46997ef03fa4dcfd5388b35",
+        "id": "ed1af2e7d7325bbe7fbe86b1eb8891e8e58b3df3478ec92449e6301cf9845514"
+      },
+      {
+        "image": "docker.io/vesoft/nebula-storaged:v3.8.0",
+        "digest": "sha256:7142642ee69001a5b5c50520196538d58bb2ec3930707c067cb4c4e2be3890f9",
+        "id": "5dc54c63c7abf6bc369d1a473706213872b0442aa737d77c171b77c540b505c9"
+      },
+      {
+        "image": "docker.io/vesoft/nebula-graphd:v3.8.0",
+        "digest": "sha256:1040573cc684ea6cc5e673b667422e9abab607c9d553c2c17c7bac6ad8a74e05",
+        "id": "7738d42b9445195adc3db577dc42b1d8a5f1ae440b3b0fcf12a73f01d10388fb"
+      },
+      {
+        "image": "localhost/gdbe-client:94dcf4d6f1ec",
+        "digest": "sha256:027cacb9dac3c51386a2034a01c31090c03fa7fa00e73ac7d00e0f554427fda0",
+        "id": "client"
+      }
+    ],
+    "db_version_cmd": "nebula-graphd version 3.8.0, Git: 7458486, Build Time: May 15 2024 20:30:23\nThis source code is licensed under Apache 2.0 License.",
+    "start_log_tail": "a0bd8412046ca7394a405b0f57c290036d4a251b910aac1ff8a64f5b6ec79805\nc10a47c165030d4854185fcd286151b2a9f266bc4a9f4d5988ddcf55571d5ac5\n1d536fdd6934e9f5c913c72b9f33b9c702030b970333aca1fff4cb871ac99782\n672cea6f6643600a423b95660bca2992de174891e25dcd75c03aafe8aedf2d14\n",
+    "footprint": {
+      "after_bench": {
+        "containers": [
+          {
+            "name": "gdbe-nebula-metad",
+            "podman_mem_usage": "33.19MB/130.7GB",
+            "anon_bytes": 33185792,
+            "file_bytes": 159744,
+            "peak_bytes": 44212224,
+            "current_bytes": 39297024
+          },
+          {
+            "name": "gdbe-nebula-storaged",
+            "podman_mem_usage": "292MB/130.7GB",
+            "anon_bytes": 292028416,
+            "file_bytes": 181321728,
+            "peak_bytes": 510214144,
+            "current_bytes": 485785600
+          },
+          {
+            "name": "gdbe-nebula-graphd",
+            "podman_mem_usage": "90MB/130.7GB",
+            "anon_bytes": 89997312,
+            "file_bytes": 12288,
+            "peak_bytes": 278126592,
+            "current_bytes": 94261248
+          }
+        ],
+        "volume_bytes": 181359639,
+        "rss_bytes": 415211520,
+        "mem_current_bytes": 619343872,
+        "mem_peak_bytes": 832552960
+      },
+      "after_load": {
+        "containers": [
+          {
+            "name": "gdbe-nebula-metad",
+            "podman_mem_usage": "31.39MB/130.7GB",
+            "anon_bytes": 31391744,
+            "file_bytes": 102400,
+            "peak_bytes": 40566784,
+            "current_bytes": 37588992
+          },
+          {
+            "name": "gdbe-nebula-storaged",
+            "podman_mem_usage": "253.9MB/130.7GB",
+            "anon_bytes": 253857792,
+            "file_bytes": 180670464,
+            "peak_bytes": 510214144,
+            "current_bytes": 446689280
+          },
+          {
+            "name": "gdbe-nebula-graphd",
+            "podman_mem_usage": "61.55MB/130.7GB",
+            "anon_bytes": 61550592,
+            "file_bytes": 12288,
+            "peak_bytes": 127385600,
+            "current_bytes": 65257472
+          }
+        ],
+        "volume_bytes": 180659121,
+        "rss_bytes": 346800128,
+        "mem_current_bytes": 549535744,
+        "mem_peak_bytes": 678166528
+      },
+      "idle": {
+        "containers": [
+          {
+            "name": "gdbe-nebula-metad",
+            "podman_mem_usage": "29.66MB/130.7GB",
+            "anon_bytes": 29659136,
+            "file_bytes": 86016,
+            "peak_bytes": 38789120,
+            "current_bytes": 35332096
+          },
+          {
+            "name": "gdbe-nebula-storaged",
+            "podman_mem_usage": "11.73MB/130.7GB",
+            "anon_bytes": 11726848,
+            "file_bytes": 4096,
+            "peak_bytes": 16044032,
+            "current_bytes": 14700544
+          },
+          {
+            "name": "gdbe-nebula-graphd",
+            "podman_mem_usage": "17.47MB/130.7GB",
+            "anon_bytes": 17473536,
+            "file_bytes": 12288,
+            "peak_bytes": 24113152,
+            "current_bytes": 21008384
+          }
+        ],
+        "volume_bytes": 39412,
+        "rss_bytes": 58859520,
+        "mem_current_bytes": 71041024,
+        "mem_peak_bytes": 78946304
+      }
+    }
+  },
+  "status": "ok",
+  "failed_workloads": [],
+  "incorrect_workloads": [],
+  "incomplete_workloads": []
+}

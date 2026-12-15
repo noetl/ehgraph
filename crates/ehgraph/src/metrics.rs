@@ -102,7 +102,7 @@ pub fn render(engine: &Engine, mode: &str) -> String {
         "ehgraph_head_view_compactions_pending{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
         engine.head_views.compactions_pending()
     ));
-    // Computed at scrape time from the open transactions (O(open), at most 256).
+    // Computed at scrape time from the open transactions (O(open x distinct bases), at most 256 open; takes the registry and slots locks briefly).
     out.push_str("# TYPE ehgraph_tx_pinned_bytes gauge\n");
     out.push_str(&format!(
         "ehgraph_tx_pinned_bytes{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",

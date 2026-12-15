@@ -23,6 +23,7 @@ pub use arrow_batch::{
 pub use state::{KeyLimits, KeyWindow, MaterializedGraph};
 pub use store::{
     BackupNamespace, BackupPlan, CommitsSince, CompactCrash, CompactionReport, DeactivateRequest,
-    HistoryValidate, NsSummary, SnapshotInfo, Store, StoreConfig, TxRequest, VersionInfo,
-    WriteOutcome, RECENT_COMMITS_MAX, RECENT_COMMITS_MAX_BYTES, RECENT_COMMITS_TOTAL_MAX_BYTES,
+    HeadFootprint, HistoryValidate, NsSummary, SnapshotInfo, Store, StoreConfig, TxRequest,
+    VersionInfo, WriteOutcome, RECENT_COMMITS_MAX, RECENT_COMMITS_MAX_BYTES,
+    RECENT_COMMITS_TOTAL_MAX_BYTES,
 };

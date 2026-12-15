@@ -49,13 +49,110 @@ pub const MAX_TX_TIMEOUT_MS: i64 = 600_000;
 /// The open transactions of one engine.
 #[derive(Default)]
 pub struct TxRegistry {
-    txs: Mutex<HashMap<String, Arc<Mutex<Tx>>>>,
+    txs: Mutex<HashMap<String, TxEntry>>,
     seq: AtomicU64,
     ids: RandomState,
     /// Commit-time conflict checks answered from the recent commits only.
     conflict_indexed: AtomicU64,
     /// Commit-time conflict checks that scanned the whole head graph.
     conflict_full_scan: AtomicU64,
+}
+
+/// One open transaction in the registry. The namespace and snapshot are kept
+/// beside the transaction (not only inside it) so the pinned bytes can be
+/// summed under the registry lock without locking each transaction, which a
+/// running statement holds.
+struct TxEntry {
+    tx: Arc<Mutex<Tx>>,
+    namespace: String,
+    base: Arc<SessionGraph>,
+}
+
+/// Resident bytes of the snapshots in `snapshots` that the head-view cache
+/// does not hold (noetl/ehgraph#43). A snapshot is a shared flat base plus its
+/// own delta, and the two are counted apart:
+///
+/// - each distinct **base** once (snapshots sharing a base, such as coalesced
+///   BEGINs served one uncached view, or BEGINs at different versions of one
+///   cached view, do not add up), and not at all when `cached` holds a view on
+///   it for the namespace (the cache budget already counts it);
+/// - each distinct **delta** once, added up: [`SessionGraph::advance`] copies
+///   the delta, so snapshots at different versions on one base hold distinct
+///   deltas, each its own memory. Transactions on the very same snapshot share
+///   its delta and count it once; the delta of the cached view itself counts
+///   nothing.
+///
+/// Computed on demand from the open transactions, so there is no counter to
+/// drift when the cache later drops a base a transaction still pins (a
+/// compaction, a sync rebuild, an eviction): from then on that base is counted
+/// here. O(open × distinct) with at most [`MAX_OPEN_TXS`] open.
+fn pinned_bytes<'a>(
+    snapshots: impl IntoIterator<Item = (&'a str, &'a SessionGraph)>,
+    cached: &HashMap<String, Arc<SessionGraph>>,
+) -> u64 {
+    let mut bases: Vec<&SessionGraph> = Vec::new();
+    let mut deltas: Vec<&SessionGraph> = Vec::new();
+    let mut total = 0u64;
+    for (namespace, snapshot) in snapshots {
+        let view = cached.get(namespace);
+        if !view.is_some_and(|view| view.shares_base(snapshot))
+            && !bases.iter().any(|seen| seen.shares_base(snapshot))
+        {
+            bases.push(snapshot);
+            total = total.saturating_add(snapshot.base_bytes());
+        }
+        if !view.is_some_and(|view| view.shares_delta(snapshot))
+            && !deltas.iter().any(|seen| seen.shares_delta(snapshot))
+        {
+            deltas.push(snapshot);
+            total = total.saturating_add(snapshot.delta_bytes());
+        }
+    }
+    total
+}
+
+/// The `MEMORY_BUDGET_EXCEEDED` a BEGIN gets from [`Engine::tx_open`]: what
+/// fills `global_bytes` (sessions, and the bases and deltas open transactions
+/// pin outside the head-view cache), then what this snapshot would add.
+/// `per_session_bytes` is named only when the snapshot itself is an uncached
+/// copy, the one case raising it helps.
+fn budget_refusal(
+    namespace: &str,
+    sessions: u64,
+    pinned: u64,
+    adds: u64,
+    cached_here: bool,
+    global_bytes: u64,
+) -> EhError {
+    let snapshot = if adds == 0 {
+        if cached_here {
+            "this snapshot shares the namespace's cached head view, but would stay pinned \
+             once the cache replaces that view"
+                .to_string()
+        } else {
+            "this snapshot shares a base open transactions already pin".to_string()
+        }
+    } else if cached_here {
+        format!(
+            "this snapshot shares the cached head view's base, and its own delta adds {adds} bytes"
+        )
+    } else {
+        format!(
+            "this snapshot is not the namespace's cached head view (over [budgets] \
+             per_session_bytes), so it would pin its own copy of the whole graph, {adds} bytes"
+        )
+    };
+    EhError::new(
+        ErrorCode::MemoryBudgetExceeded,
+        format!(
+            "transaction on {namespace} refused: sessions hold {sessions} bytes and open \
+             transactions pin {pinned} bytes of snapshots the head-view cache does not hold \
+             (bases it replaced or never cached, and their deltas), {} of [budgets] \
+             global_bytes {global_bytes}; {snapshot}. Commit or roll back open transactions, \
+             close sessions, or raise global_bytes",
+            sessions.saturating_add(pinned)
+        ),
+    )
 }
 
 impl TxRegistry {
@@ -76,14 +173,18 @@ impl TxRegistry {
         self.conflict_full_scan.load(Ordering::Relaxed)
     }
 
-    /// Drop transactions whose idle deadline passed. Busy ones are left alone.
-    pub fn sweep(&self, now_ms: i64) {
-        if let Ok(mut txs) = self.txs.lock() {
-            txs.retain(|_, tx| match tx.try_lock() {
-                Ok(tx) => tx.expires_ms >= now_ms,
-                Err(_) => true,
-            });
-        }
+    /// Take out the transactions whose idle deadline passed (busy ones are left
+    /// alone), for the caller to drop after the registry lock is released.
+    fn take_expired(&self, now_ms: i64) -> Vec<TxEntry> {
+        let Ok(mut txs) = self.txs.lock() else {
+            return Vec::new();
+        };
+        let expired: Vec<String> = txs
+            .iter()
+            .filter(|(_, entry)| matches!(entry.tx.try_lock(), Ok(tx) if tx.expires_ms < now_ms))
+            .map(|(id, _)| id.clone())
+            .collect();
+        expired.iter().filter_map(|id| txs.remove(id)).collect()
     }
 
     fn new_id(&self) -> String {
@@ -187,16 +288,167 @@ impl Engine {
     /// The snapshot a write runs against: the head view, or an empty graph at
     /// version 0 for a namespace that does not exist yet (a write may create it).
     pub(crate) fn tx_base(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
+        self.tx_snapshot(namespace).map(|(base, _)| base)
+    }
+
+    /// [`Engine::tx_base`], and whether it is the fresh empty graph of a
+    /// namespace that does not exist yet (a few bytes, never cached).
+    fn tx_snapshot(&self, namespace: &str) -> Result<(Arc<SessionGraph>, bool), EhError> {
         match self.store.head(namespace) {
-            Ok(_) => self.head_view(namespace),
+            Ok(_) => Ok((self.head_view(namespace)?, false)),
             Err(err) if err.code == ErrorCode::NotFound => {
                 ehgraph_core::validate_namespace(namespace)?;
-                Ok(Arc::new(SessionGraph::from_materialized(
-                    &MaterializedGraph::from_elements(0, Vec::new(), Vec::new()),
-                )?))
+                Ok((
+                    Arc::new(SessionGraph::from_materialized(
+                        &MaterializedGraph::from_elements(0, Vec::new(), Vec::new()),
+                    )?),
+                    true,
+                ))
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Resident bytes of the snapshots open transactions pin that the head-view
+    /// cache does not hold (each distinct base and delta once; see
+    /// [`pinned_bytes`]). Computed now, from the open transactions and the
+    /// cached views, so it is exact whatever the cache did since each BEGIN.
+    ///
+    /// Lock order: the registry lock, then the head-view slots lock (inside
+    /// [`HeadViews::with_cached_views`]), as in [`Engine::tx_open`].
+    pub fn tx_pinned_bytes(&self) -> u64 {
+        let Ok(txs) = self.txs.txs.lock() else {
+            return 0;
+        };
+        self.head_views.with_cached_views(|cached| {
+            pinned_bytes(
+                txs.values()
+                    .map(|entry| (entry.namespace.as_str(), &*entry.base)),
+                cached,
+            )
+        })
+    }
+
+    /// Drop a transaction taken out of the registry, outside its lock: its
+    /// snapshot may be the last reference to a whole uncached graph, whose drop
+    /// goes off the request thread ([`HeadViews::release`]).
+    fn tx_dispose(&self, entry: TxEntry) {
+        let TxEntry { tx, base, .. } = entry;
+        drop(tx);
+        self.head_views.release(base);
+    }
+
+    /// Drop transactions whose idle deadline passed. Busy ones are left alone.
+    pub fn tx_sweep(&self, now_ms: i64) {
+        for entry in self.txs.take_expired(now_ms) {
+            self.tx_dispose(entry);
+        }
+    }
+
+    /// Register a transaction on `base`, admitting the snapshot it pins against
+    /// the global budget (noetl/ehgraph#43).
+    ///
+    /// A snapshot that shares the namespace's cached head view costs nothing
+    /// extra but its delta when that is not the cached view's own. One that
+    /// does not (the namespace's view is over `per_session_bytes`, so each
+    /// BEGIN builds its own full copy, kept until the transaction ends: up to
+    /// [`MAX_TX_TIMEOUT_MS`] idle, and up to [`MAX_OPEN_TXS`] of them), or whose
+    /// cached base the cache has since dropped, is pinned memory nothing else
+    /// counts. The pinned total is recomputed here, under the registry lock,
+    /// from every open transaction ([`pinned_bytes`]: distinct bases minus the
+    /// ones the cache holds, plus distinct deltas), so a base the cache dropped
+    /// after its BEGIN is counted and a base shared by several transactions is
+    /// counted once. Every BEGIN but the fresh empty graph of a namespace that
+    /// does not exist yet is refused with `MEMORY_BUDGET_EXCEEDED` when
+    ///
+    /// - the open sessions plus that total already pass `global_bytes` (the
+    ///   budget sessions, the other pinned copies of whole graphs, are held
+    ///   to), even if this snapshot adds nothing: it shares the cached base
+    ///   today, but a later compaction or rebuild would turn it into one more
+    ///   pinned base no BEGIN was admitted for; or
+    /// - this snapshot raises the total and the sum would pass `global_bytes`.
+    ///
+    /// So one namespace overshoots by at most about one displaced view (plus
+    /// the deltas of its live snapshots) before BEGINs start failing.
+    ///
+    /// The check and the insert run with the registry lock and then the
+    /// head-view slots lock held ([`HeadViews::with_cached_views`]; this order,
+    /// registry then slots, is the only one: the cache never takes the registry
+    /// lock), so neither another BEGIN nor a cache change can slip between the
+    /// classification and the insert; a change after it is seen by the next
+    /// BEGIN. Sessions do not consult these bytes when they open, so sessions
+    /// and transaction snapshots together stay under about twice
+    /// `global_bytes`: bounded, which is the point, without changing the
+    /// session registry.
+    fn tx_open(&self, tx_id: &str, tx: Tx, fresh: bool) -> Result<(), EhError> {
+        let base = tx.base.clone();
+        let namespace = tx.namespace.clone();
+        // Taken out only when inserted, so a refused one is dropped below,
+        // after both locks are released.
+        let mut pending = Some(tx);
+        let admitted = (|| {
+            let sessions = self.sessions.resident_bytes()?;
+            let mut txs = self
+                .txs
+                .txs
+                .lock()
+                .map_err(|_| EhError::unavailable("transaction registry poisoned"))?;
+            if txs.len() >= MAX_OPEN_TXS {
+                return Err(EhError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "{MAX_OPEN_TXS} transactions are already open; commit or roll back first"
+                    ),
+                ));
+            }
+            // Lock order: registry (held), then slots (inside).
+            self.head_views.with_cached_views(|cached| {
+                if !fresh {
+                    let open = || {
+                        txs.values()
+                            .map(|entry| (entry.namespace.as_str(), &*entry.base))
+                    };
+                    let before = pinned_bytes(open(), cached);
+                    let after = pinned_bytes(open().chain([(namespace.as_str(), &*base)]), cached);
+                    let in_use = sessions.saturating_add(before);
+                    let over = in_use > self.global_bytes;
+                    if over
+                        || (after > before && sessions.saturating_add(after) > self.global_bytes)
+                    {
+                        let cached_here = cached
+                            .get(&namespace)
+                            .is_some_and(|view| view.shares_base(&base));
+                        return Err(budget_refusal(
+                            &namespace,
+                            sessions,
+                            before,
+                            after - before,
+                            cached_here,
+                            self.global_bytes,
+                        ));
+                    }
+                }
+                if let Some(tx) = pending.take() {
+                    txs.insert(
+                        tx_id.to_string(),
+                        TxEntry {
+                            tx: Arc::new(Mutex::new(tx)),
+                            namespace: namespace.clone(),
+                            base: base.clone(),
+                        },
+                    );
+                }
+                Ok(())
+            })
+        })();
+        // Both locks are released here. A refused transaction (and its clone
+        // of the snapshot) is gone: an uncached view's drop goes off the
+        // request thread.
+        drop(pending);
+        if admitted.is_err() {
+            self.head_views.release(base);
+        }
+        admitted
     }
 
     /// Validate and commit a transaction's net effect as one graph version.
@@ -276,13 +528,28 @@ impl Engine {
                 "timeout_ms must be 1..={MAX_TX_TIMEOUT_MS}"
             )));
         }
-        self.txs.sweep(now_ms);
-        let base = self.tx_base(&opts.namespace)?;
+        self.tx_sweep(now_ms);
+        let (base, fresh) = self.tx_snapshot(&opts.namespace)?;
+        self.tx_begin_on(caller, opts, timeout_ms, base, fresh, now_ms)
+    }
+
+    /// The rest of [`Engine::tx_begin`], on a snapshot already taken (`fresh`:
+    /// the empty graph of a namespace that does not exist yet).
+    pub(crate) fn tx_begin_on(
+        &self,
+        caller: &Caller,
+        opts: TxBegin,
+        timeout_ms: i64,
+        base: Arc<SessionGraph>,
+        fresh: bool,
+        now_ms: i64,
+    ) -> Result<TxInfo, EhError> {
+        let graph_version = base.version;
         let tx_id = self.txs.new_id();
         let tx = Tx {
             namespace: opts.namespace.clone(),
             principal: caller.principal.clone(),
-            base: base.clone(),
+            base,
             state: TxState::default(),
             failed: None,
             timeout_ms,
@@ -293,26 +560,11 @@ impl Engine {
                 .unwrap_or_else(|| format!("cypher:{tx_id}")),
         };
         let expires_ms = tx.expires_ms;
-        {
-            let mut txs = self
-                .txs
-                .txs
-                .lock()
-                .map_err(|_| EhError::unavailable("transaction registry poisoned"))?;
-            if txs.len() >= MAX_OPEN_TXS {
-                return Err(EhError::new(
-                    ErrorCode::Unavailable,
-                    format!(
-                        "{MAX_OPEN_TXS} transactions are already open; commit or roll back first"
-                    ),
-                ));
-            }
-            txs.insert(tx_id.clone(), Arc::new(Mutex::new(tx)));
-        }
+        self.tx_open(&tx_id, tx, fresh)?;
         Ok(TxInfo {
             tx_id,
             namespace: opts.namespace,
-            graph_version: base.version,
+            graph_version,
             expires_ms,
         })
     }
@@ -323,17 +575,20 @@ impl Engine {
         tx_id: &str,
         now_ms: i64,
     ) -> Result<Arc<Mutex<Tx>>, EhError> {
-        self.txs.sweep(now_ms);
+        self.tx_sweep(now_ms);
         let txs = self
             .txs
             .txs
             .lock()
             .map_err(|_| EhError::unavailable("transaction registry poisoned"))?;
-        let handle = txs.get(tx_id).cloned().ok_or_else(|| {
-            EhError::not_found(format!(
-                "transaction {tx_id} not found (committed, rolled back, or expired)"
-            ))
-        })?;
+        let handle = txs
+            .get(tx_id)
+            .map(|entry| entry.tx.clone())
+            .ok_or_else(|| {
+                EhError::not_found(format!(
+                    "transaction {tx_id} not found (committed, rolled back, or expired)"
+                ))
+            })?;
         drop(txs);
         let principal = handle
             .lock()
@@ -351,15 +606,15 @@ impl Engine {
 
     /// The idle deadline of an open transaction.
     pub fn tx_expires(&self, tx_id: &str) -> Option<i64> {
-        let handle = self.txs.txs.lock().ok()?.get(tx_id).cloned()?;
+        let handle = self.txs.txs.lock().ok()?.get(tx_id)?.tx.clone();
         let expires = handle.lock().ok()?.expires_ms;
         Some(expires)
     }
 
-    fn tx_remove(&self, tx_id: &str) {
-        if let Ok(mut txs) = self.txs.txs.lock() {
-            txs.remove(tx_id);
-        }
+    /// Take a transaction out of the registry; drop it with
+    /// [`Engine::tx_dispose`] once every handle to it is gone.
+    fn tx_remove(&self, tx_id: &str) -> Option<TxEntry> {
+        self.txs.txs.lock().ok()?.remove(tx_id)
     }
 
     /// Run one statement inside a transaction. It reads the snapshot plus the
@@ -429,46 +684,57 @@ impl Engine {
         now_ms: i64,
     ) -> Result<TxCommitted, EhError> {
         let handle = self.tx_handle(caller, tx_id, now_ms)?;
-        self.tx_remove(tx_id);
-        let tx = handle
-            .lock()
-            .map_err(|_| EhError::unavailable("transaction poisoned"))?;
-        if let Some(why) = &tx.failed {
-            return Err(EhError::invalid(format!(
-                "transaction {tx_id} failed earlier ({why}) and was rolled back"
-            )));
+        let entry = self.tx_remove(tx_id);
+        let committed = (|| {
+            let tx = handle
+                .lock()
+                .map_err(|_| EhError::unavailable("transaction poisoned"))?;
+            if let Some(why) = &tx.failed {
+                return Err(EhError::invalid(format!(
+                    "transaction {tx_id} failed earlier ({why}) and was rolled back"
+                )));
+            }
+            let changes = tx.state.changes(&tx.base);
+            if !changes.is_empty() {
+                self.require(caller, &tx.namespace, true)?;
+            }
+            let (graph_version, writes) = self.commit_tx(Commit {
+                namespace: &tx.namespace,
+                base: &tx.base,
+                changes: &changes,
+                footprint: &tx.state.footprint,
+                expect,
+                idempotency_key,
+                source: &tx.source,
+                execution_id: &tx.execution_id,
+                ts_ms: now_ms,
+            })?;
+            Ok(TxCommitted {
+                graph_version,
+                changed: writes
+                    .first()
+                    .and_then(|w| w.get("changed"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                writes,
+            })
+        })();
+        drop(handle);
+        if let Some(entry) = entry {
+            self.tx_dispose(entry);
         }
-        let changes = tx.state.changes(&tx.base);
-        if !changes.is_empty() {
-            self.require(caller, &tx.namespace, true)?;
-        }
-        let (graph_version, writes) = self.commit_tx(Commit {
-            namespace: &tx.namespace,
-            base: &tx.base,
-            changes: &changes,
-            footprint: &tx.state.footprint,
-            expect,
-            idempotency_key,
-            source: &tx.source,
-            execution_id: &tx.execution_id,
-            ts_ms: now_ms,
-        })?;
-        Ok(TxCommitted {
-            graph_version,
-            changed: writes
-                .first()
-                .and_then(|w| w.get("changed"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            writes,
-        })
+        committed
     }
 
     /// Discard a transaction. `Ok(false)` when it was already gone.
     pub fn tx_rollback(&self, caller: &Caller, tx_id: &str, now_ms: i64) -> Result<bool, EhError> {
         match self.tx_handle(caller, tx_id, now_ms) {
-            Ok(_) => {
-                self.tx_remove(tx_id);
+            Ok(handle) => {
+                let entry = self.tx_remove(tx_id);
+                drop(handle);
+                if let Some(entry) = entry {
+                    self.tx_dispose(entry);
+                }
                 Ok(true)
             }
             Err(err) if err.code == ErrorCode::NotFound => Ok(false),

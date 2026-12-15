@@ -64,7 +64,24 @@ pub struct ToolSpec {
 /// over [`SessionGraph::delta_limit`] rebuilds it (synchronously). Only views up to
 /// `per_session_bytes` (base plus delta) are kept, so the cache is bounded like one
 /// session per namespace; a larger namespace is still served, just rebuilt per call
-/// (open a session for repeated reads of a large graph).
+/// (open a session for repeated reads of a large graph, or use point reads).
+///
+/// A view's `resident_bytes` counts every heap allocation it holds (elements,
+/// Arrow batches, id indexes, CSR; noetl/ehgraph#43), so a view over the budget
+/// really is that large. Before a rebuild copies anything, its size is predicted
+/// from the store's O(1) footprint of the namespace
+/// ([`SessionGraph::estimate_from_store`], a little low); a namespace predicted
+/// over `per_session_bytes` gets a view built for that call (and the callers
+/// sharing its flight) only: never published, no recent commits kept, dropped
+/// off the request thread where the caller holds the last reference, counted in
+/// [`HeadViews::uncached`] (`ehgraph_head_view_uncached_total`) with a warning at
+/// most once a minute per namespace. A view predicted to fit is still checked
+/// exactly when it is published; one over the budget then is served the same
+/// way and counted too. Before a synchronous rebuild, a cached (and parked) view
+/// that would not fit `per_session_bytes` beside the predicted new one is
+/// evicted and dropped first, so the cache never holds the old view and builds
+/// the new one at once past the budget (the new view raises the version floor
+/// as usual; the floor is not lowered by the eviction).
 ///
 /// Two things keep the synchronous rebuild off the hot path:
 ///
@@ -75,7 +92,13 @@ pub struct ToolSpec {
 ///   cached base is discarded, one at the cached version replaces it, and an older
 ///   one is parked (only if cached plus parked fit `per_session_bytes`) and caught
 ///   up by the next read (`changes_since` + `advance`). At most one compaction per
-///   namespace is queued or running.
+///   namespace is queued or running, and only when the cached view, a parked
+///   view and the compaction's output (estimated at the view's size plus 1/8:
+///   the fresh base also holds Arrow copies of the delta's elements, which the
+///   delta does not) fit `per_session_bytes` together, as they coexist while it
+///   builds; otherwise it is skipped and the delta grows to its limit, then the
+///   view is rebuilt synchronously (evicting the cached view first when both do
+///   not fit).
 /// - **Single flight.** Concurrent misses of one namespace share one rebuild: the
 ///   first caller builds, the others wait for its result (retrying once if it
 ///   fails, and rebuilding on their own if it takes over [`FLIGHT_WAIT`]).
@@ -94,6 +117,12 @@ const COMPACT_QUEUE: usize = 64;
 const RETIRE_THREADS: u64 = 2;
 /// How long a caller waits for another caller's rebuild before rebuilding itself.
 const FLIGHT_WAIT: Duration = Duration::from_secs(30);
+/// At most one "served uncached" warning per namespace this often.
+const UNCACHED_WARN_EVERY: Duration = Duration::from_secs(60);
+/// Slack for a compaction's output over the view it compacts, as a divisor (the
+/// output is estimated at `view + view / COMPACT_OUTPUT_SLACK`): the fresh base
+/// carries Arrow copies of the delta's elements, which the delta itself does not.
+const COMPACT_OUTPUT_SLACK: u64 = 8;
 
 /// State shared with the compaction worker. The worker holds only this and the
 /// views it compacts, never the store or the engine, so engine shutdown never
@@ -108,6 +137,12 @@ struct HeadInner {
     compaction_failures: AtomicU64,
     compactions_skipped: AtomicU64,
     rebuilds_coalesced: AtomicU64,
+    /// Rebuilds served to their callers without being cached, because the view
+    /// (predicted from the store's footprint, or measured once built) is over
+    /// `per_session_bytes`.
+    uncached: AtomicU64,
+    /// When the last "served uncached" warning was logged, per namespace.
+    uncached_warned: Mutex<HashMap<String, Instant>>,
     /// Compaction jobs queued or running.
     pending: AtomicU64,
     /// Work items (compactions and retires) queued for the worker or being
@@ -509,11 +544,141 @@ impl HeadViews {
         self.inner.rebuilds_coalesced.load(Ordering::Relaxed)
     }
 
+    /// Head views rebuilt for their callers only and not cached, because the
+    /// view predicted from the store's footprint of the namespace, or the built
+    /// view's exact size, is over `per_session_bytes` (each such call builds a
+    /// temporary copy).
+    pub fn uncached(&self) -> u64 {
+        self.inner.uncached.load(Ordering::Relaxed)
+    }
+
+    /// Count a view served uncached and warn, at most once per namespace per
+    /// [`UNCACHED_WARN_EVERY`].
+    fn note_uncached(&self, namespace: &str, view_bytes: u64, max_bytes: u64) {
+        self.inner.uncached.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let warn = {
+            let mut warned = lock(&self.inner.uncached_warned);
+            match warned.get_mut(namespace) {
+                Some(last) if now.duration_since(*last) < UNCACHED_WARN_EVERY => false,
+                Some(last) => {
+                    *last = now;
+                    true
+                }
+                None => {
+                    warned.insert(namespace.to_string(), now);
+                    true
+                }
+            }
+        };
+        if warn {
+            tracing::warn!(
+                namespace,
+                view_bytes,
+                per_session_bytes = max_bytes,
+                "head view of this namespace is over [budgets] per_session_bytes (predicted \
+                 before building, or measured after), so it is not cached and each sessionless read or Cypher write rebuilds a \
+                 temporary copy; raise [budgets] per_session_bytes or use point reads \
+                 (graph.node / graph.edge)"
+            );
+        }
+    }
+
+    /// Done with `view`: when the caller holds its last reference (a view that
+    /// was not cached), its drop may free a whole graph, so it goes to the
+    /// retire path ([`HeadViews::retire`]) instead of being dropped on the
+    /// request thread. A view still referenced elsewhere (cached, or shared
+    /// with another caller) is just released. Best effort: two callers sharing
+    /// an uncached view may each see the other's reference, and then the last
+    /// of them drops it in place, as before.
+    ///
+    /// Unlike [`HeadViews::retire`] it never queues the view behind a busy
+    /// worker: with no idle worker and no free retire thread it is dropped here.
+    /// A compaction can run for minutes, and every uncached view queued behind
+    /// it would stay alive (each over `per_session_bytes`); dropping in place
+    /// keeps at most the current callers' views alive.
+    pub(crate) fn release(&self, view: Arc<SessionGraph>) {
+        if Arc::strong_count(&view) != 1 {
+            return;
+        }
+        let Err(views) = self.send_retire_if_idle(vec![view]) else {
+            return;
+        };
+        let Err(views) = self.retire_on_thread(views) else {
+            return;
+        };
+        drop(views);
+    }
+
+    /// Before a synchronous rebuild of a view predicted at `needed` bytes: if the
+    /// namespace's cached and parked views plus `needed` would exceed
+    /// `max_bytes`, take both out of the slot and drop them here, now, so the
+    /// old copy is gone before the new one is built (the caller is about to pay
+    /// O(graph) for the build anyway). `true` when it evicted something.
+    ///
+    /// Only the views leave the slot: the version floor stays where the cached
+    /// view put it (so no older view can be cached afterwards, and the rebuilt
+    /// view, at the store's head, is never below it), and a running compaction
+    /// keeps its flag, notices the empty slot at its next cancellation check and
+    /// gives up. Recent-commit tracking is the caller's to settle (the rebuild
+    /// publishes its view, or turns tracking off when it fails). Best effort:
+    /// a reader still holding the old view keeps it alive until it is done.
+    fn evict_for_rebuild(&self, namespace: &str, needed: u64, max_bytes: u64) -> bool {
+        let evicted: Vec<Arc<SessionGraph>> = {
+            let mut slots = lock(&self.inner.slots);
+            let Some(slot) = slots.get_mut(namespace) else {
+                return false;
+            };
+            let held = slot
+                .view
+                .iter()
+                .chain(slot.parked.iter())
+                .fold(0u64, |sum, v| sum.saturating_add(v.resident_bytes));
+            if held == 0 || held.saturating_add(needed) <= max_bytes {
+                return false;
+            }
+            slot.view
+                .take()
+                .into_iter()
+                .chain(slot.parked.take())
+                .collect()
+        };
+        drop(evicted);
+        true
+    }
+
     /// The cached view of `namespace`, if any.
     pub fn cached(&self, namespace: &str) -> Option<Arc<SessionGraph>> {
         lock(&self.inner.slots)
             .get(namespace)
             .and_then(|slot| slot.view.clone())
+    }
+
+    /// Run `f` on the cached view of every namespace that has one, with the
+    /// slots lock held for the whole call, so the cache cannot replace or drop
+    /// a view while `f` classifies snapshots against it (noetl/ehgraph#43).
+    /// The map holds `Arc` clones of views that stay in their slots until the
+    /// lock is released, so dropping it here only lowers reference counts and
+    /// never frees a view under the lock. `f` must be short and must not touch
+    /// the head-view cache.
+    ///
+    /// Lock order: the transaction registry calls this while it holds its own
+    /// lock (registry, then slots). Nothing in the head-view cache takes the
+    /// registry lock (it never sees the registry), so the order is never
+    /// reversed.
+    pub(crate) fn with_cached_views<R>(
+        &self,
+        f: impl FnOnce(&HashMap<String, Arc<SessionGraph>>) -> R,
+    ) -> R {
+        let slots = lock(&self.inner.slots);
+        let views: HashMap<String, Arc<SessionGraph>> = slots
+            .iter()
+            .filter_map(|(namespace, slot)| Some((namespace.clone(), slot.view.clone()?)))
+            .collect();
+        let out = f(&views);
+        drop(views);
+        drop(slots);
+        out
     }
 
     /// Background compactions queued or running right now.
@@ -654,6 +819,13 @@ impl HeadViews {
 
     /// Queue a background compaction of `view` if its delta is large enough, it
     /// fits `max_bytes`, and none is queued or running for `namespace` yet.
+    ///
+    /// While it builds, the compaction's output coexists with the cached view
+    /// and any parked one, and [`HeadInner::offer_locked`] keeps an older result
+    /// only beside the cached view; so it is not scheduled (counted as skipped)
+    /// unless cached + parked + the output fit `max_bytes`. The output is
+    /// estimated at `view`'s size plus 1/[`COMPACT_OUTPUT_SLACK`]: a flat base
+    /// holds Arrow copies of the delta's elements, which the delta does not.
     fn maybe_compact(&self, namespace: &str, view: &Arc<SessionGraph>, max_bytes: u64) {
         let threshold = (view.delta_limit() / 2).max(COMPACT_MIN_DELTA);
         if view.delta_len() < threshold
@@ -674,6 +846,20 @@ impl HeadViews {
                 .as_ref()
                 .is_none_or(|cached| cached.base_version() > view.base_version());
             if slot.compacting || stale {
+                return;
+            }
+            let held = slot
+                .view
+                .iter()
+                .chain(slot.parked.iter())
+                .fold(0u64, |sum, v| sum.saturating_add(v.resident_bytes));
+            let output = view
+                .resident_bytes
+                .saturating_add(view.resident_bytes / COMPACT_OUTPUT_SLACK);
+            if held.saturating_add(output) > max_bytes {
+                self.inner
+                    .compactions_skipped
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             slot.compacting = true;
@@ -1264,8 +1450,14 @@ impl Engine {
             attempt += 1;
             let base = self.tx_base(&parsed.namespace)?;
             let mut state = ehgraph_cypher::TxState::default();
-            let outcome = ehgraph_cypher::execute_in(&base, &mut state, &query, &params, &opts)
-                .map_err(EhError::from)?;
+            let outcome =
+                match ehgraph_cypher::execute_in(&base, &mut state, &query, &params, &opts) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.head_views.release(base);
+                        return Err(err.into());
+                    }
+                };
             let commit = crate::tx::Commit {
                 namespace: &parsed.namespace,
                 base: &base,
@@ -1277,7 +1469,10 @@ impl Engine {
                 execution_id: &execution_id,
                 ts_ms: write_ts,
             };
-            match self.commit_tx(commit) {
+            let committed = self.commit_tx(commit);
+            // An uncached head view's drop goes off the request thread.
+            self.head_views.release(base);
+            match committed {
                 Ok((version, writes)) => {
                     return Ok(CypherRun {
                         graph_version: version,
@@ -1665,7 +1860,10 @@ impl Engine {
         let head = self.store.head(&located.namespace)?;
         if located.version.is_none_or(|version| version == head) {
             let view = self.head_view(&located.namespace)?;
-            return Ok((view.version, f(&view)?));
+            let version = view.version;
+            let result = f(&view);
+            self.head_views.release(view);
+            return Ok((version, result?));
         }
         let materialized = self.store.graph_at(&located.namespace, located.version)?;
         let graph = SessionGraph::from_materialized(&materialized)?;
@@ -1748,23 +1946,85 @@ impl Engine {
     }
 
     /// Build the head view from the store (the single-flight leader's work).
+    ///
+    /// First predicts the view's size from the store's O(1) footprint of the
+    /// namespace ([`SessionGraph::estimate_from_store`], calibrated a little low).
+    /// Over `per_session_bytes` it cannot be cached, so it is built for this call
+    /// (and its single-flight waiters) only: recent-commit tracking stays off,
+    /// the view is never published (an older cached one is evicted, as an
+    /// oversized publish does), and it is counted in
+    /// [`HeadViews::uncached`] with a rate-limited warning. The built view's
+    /// exact size is still checked when a predicted-to-fit view is published;
+    /// one over the budget then is not cached either, and is counted the same.
+    ///
+    /// Either way, a cached (and parked) view that would not fit the budget
+    /// beside the predicted one is evicted and dropped before the build
+    /// ([`HeadViews::evict_for_rebuild`]), so this rebuild never holds the old
+    /// and the new copy past `per_session_bytes` at once.
     fn rebuild_head_view(&self, namespace: &str) -> Result<Arc<SessionGraph>, EhError> {
-        // Keep this namespace's commits from here on, so the view built below can
-        // advance; on before the read, so no commit after its version is missed.
-        // `publish_view` turns it off again if the view is not cached.
-        self.store.track_recent_commits(namespace, true)?;
+        let footprint = self.store.head_footprint(namespace)?;
+        let predicted = SessionGraph::estimate_from_store(
+            footprint.graph_bytes,
+            footprint.nodes,
+            footprint.edges,
+            footprint.edge_id_bytes,
+        );
+        let cacheable = predicted <= self.per_session_bytes;
+        if cacheable {
+            // Keep this namespace's commits from here on, so the view built below
+            // can advance; on before the read, so no commit after its version is
+            // missed. `publish_view` turns it off again if the view is not cached.
+            self.store.track_recent_commits(namespace, true)?;
+        }
+        let evicted =
+            self.head_views
+                .evict_for_rebuild(namespace, predicted, self.per_session_bytes);
         // Copy only the element lists out of the live graph, under the store lock,
         // with the version they belong to; build the view after the lock is
         // released. No intermediate clone of the whole graph (noetl/ehgraph#43).
-        let (version, nodes, edges) = self.store.with_head(namespace, |graph| {
-            (graph.version, graph.node_list(), graph.edge_list())
-        })?;
-        let view = Arc::new(SessionGraph::from_lists(version, nodes, edges)?);
+        let built = self
+            .store
+            .with_head(namespace, |graph| {
+                (graph.version, graph.node_list(), graph.edge_list())
+            })
+            .and_then(|(version, nodes, edges)| SessionGraph::from_lists(version, nodes, edges));
+        let view = match built {
+            Ok(view) => Arc::new(view),
+            Err(err) => {
+                // The eviction left the namespace without a view: nothing would
+                // advance from its recent commits (unless a racing reader cached
+                // one, whose next advance then rebuilds and turns tracking on).
+                if evicted && self.head_views.cached(namespace).is_none() {
+                    let _ = self.store.track_recent_commits(namespace, false);
+                }
+                return Err(err);
+            }
+        };
         self.head_views
             .inner
             .rebuilds
             .fetch_add(1, Ordering::Relaxed);
-        Ok(self.publish_view(namespace, view))
+        if cacheable {
+            // Predicted to fit, but the exact size decides: over the budget it
+            // is served uncached like a view predicted over it (and counted).
+            let bytes = view.resident_bytes;
+            let view = self.publish_view(namespace, view);
+            if bytes > self.per_session_bytes {
+                self.head_views
+                    .note_uncached(namespace, bytes, self.per_session_bytes);
+            }
+            return Ok(view);
+        }
+        // Not cached. With a budget of 0 nothing fits, so this only evicts an
+        // older cached or parked view and raises the version floor, exactly as
+        // publishing an oversized view does, and turns tracking off when the
+        // namespace is left without a cached view.
+        if self.head_views.publish(namespace, &view, 0) {
+            let _ = self.store.track_recent_commits(namespace, false);
+        }
+        self.head_views
+            .note_uncached(namespace, predicted, self.per_session_bytes);
+        Ok(view)
     }
 
     /// Cache `view` unless a newer one is cached already (versions only move
@@ -2489,6 +2749,92 @@ mod tests {
         drop(views);
     }
 
+    /// A compaction's output coexists with the cached view (and any parked
+    /// one) while it builds, so it is not scheduled when cached + parked + the
+    /// output (the view's size plus 1/8) would exceed the budget (a result that
+    /// could never be kept is not built), even though the view alone fits.
+    #[test]
+    fn a_compaction_whose_second_copy_cannot_fit_is_not_scheduled() {
+        let base = view(1, 4);
+        let big = advanced(&base, 1, 130);
+        let views = HeadViews::default();
+        let both = 2 * big.resident_bytes + big.resident_bytes / super::COMPACT_OUTPUT_SLACK;
+        let max = both - 1;
+        assert!(big.resident_bytes <= max, "the view alone fits");
+        views.publish("lab", &big, max);
+        views.maybe_compact("lab", &big, max);
+        assert!(views.wait_idle());
+        assert_eq!((views.compactions(), views.compactions_skipped()), (0, 1));
+        assert_eq!(views.compactions_pending(), 0);
+        assert!(!lock(&views.inner.slots)["lab"].compacting);
+        assert!(Arc::ptr_eq(&views.cached("lab").unwrap(), &big));
+
+        // A parked view counts too: with one, the same room is not enough.
+        let parked = view(1, 1);
+        lock(&views.inner.slots).get_mut("lab").unwrap().parked = Some(parked.clone());
+        views.maybe_compact("lab", &big, both);
+        assert!(views.wait_idle());
+        assert_eq!((views.compactions(), views.compactions_skipped()), (0, 2));
+        assert!(!lock(&views.inner.slots)["lab"].compacting);
+        views.maybe_compact("lab", &big, both + parked.resident_bytes);
+        assert!(views.wait_idle());
+        assert_eq!((views.compactions(), views.compactions_skipped()), (1, 2));
+        assert_eq!(views.cached("lab").unwrap().delta_len(), 0);
+        drop(views);
+
+        // Room for both: scheduled and run.
+        let views = HeadViews::default();
+        let max = both;
+        views.publish("lab", &big, max);
+        views.maybe_compact("lab", &big, max);
+        assert!(views.wait_idle());
+        assert_eq!((views.compactions(), views.compactions_skipped()), (1, 0));
+        assert_eq!(views.cached("lab").unwrap().delta_len(), 0);
+    }
+
+    /// Before a synchronous rebuild, the cached and parked views are evicted
+    /// (and freed, not queued) when they and the predicted new view would not
+    /// fit the budget together; the version floor stays, so an older view still
+    /// cannot be cached, while a view at or past the floor can.
+    #[test]
+    fn a_rebuild_that_cannot_fit_beside_the_cached_view_evicts_it_first() {
+        let views = HeadViews::default();
+        let cached = view(5, 50);
+        let parked = view(4, 10);
+        let max = 4 * cached.resident_bytes;
+        views.publish("lab", &cached, max);
+        lock(&views.inner.slots).get_mut("lab").unwrap().parked = Some(parked.clone());
+        let held = cached.resident_bytes + parked.resident_bytes;
+        let (weak_cached, weak_parked) = (Arc::downgrade(&cached), Arc::downgrade(&parked));
+        drop((cached, parked));
+
+        // Room for both: nothing evicted.
+        assert!(!views.evict_for_rebuild("lab", max - held, max));
+        assert!(views.cached("lab").is_some());
+        // Not unknown namespaces either.
+        assert!(!views.evict_for_rebuild("other", u64::MAX, max));
+
+        // One byte more: both leave the slot and are dropped right away.
+        assert!(views.evict_for_rebuild("lab", max - held + 1, max));
+        assert!(views.cached("lab").is_none());
+        assert!(
+            weak_cached.upgrade().is_none(),
+            "dropped before the rebuild"
+        );
+        assert!(
+            weak_parked.upgrade().is_none(),
+            "dropped before the rebuild"
+        );
+        assert_eq!(views.bytes(), 0);
+        // Nothing left to evict.
+        assert!(!views.evict_for_rebuild("lab", u64::MAX, max));
+        // The floor stayed at version 5: older views are refused, the rebuilt
+        // one (at head, not older) is cached.
+        assert!(views.publish("lab", &view(4, 1), max));
+        assert!(!views.publish("lab", &view(5, 1), max));
+        assert_eq!(cached_version(&views), Some(5));
+    }
+
     #[test]
     fn at_equal_version_the_fresher_base_wins() {
         let max = u64::MAX;
@@ -2859,23 +3205,22 @@ mod tests {
         assert_eq!(Arc::strong_count(&third), 1, "only the test's handle");
     }
 
-    /// noetl/ehgraph#43: `Engine::rebuild_head_view` builds the view from the
-    /// head lists read under `store.with_head` (no `graph_at` clone). The view is
-    /// exactly the store head, and recent-commit tracking is on before the read,
-    /// so the next commit advances it instead of forcing another rebuild.
-    #[test]
-    fn rebuild_head_view_is_the_store_head_and_then_advances() {
-        use ehgraph_core::{EdgeInput, InstanceIdentity, NodeInput, WriteRequest};
+    /// An engine over a fresh store in a temp dir (returned, for cleanup) with
+    /// the given `per_session_bytes`.
+    fn test_engine(per_session_bytes: u64) -> (super::Engine, std::path::PathBuf) {
+        use ehgraph_core::InstanceIdentity;
         use ehgraph_memory::{Limits, SessionRegistry};
         use ehgraph_store::{Store, StoreConfig};
 
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "ehgraph-api-head-view-{}-{nanos}",
-            std::process::id()
+            "ehgraph-api-head-view-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let engine = super::Engine {
@@ -2887,47 +3232,62 @@ mod tests {
             ))),
             build: "test".into(),
             global_bytes: 256 << 20,
-            per_session_bytes: 64 << 20,
+            per_session_bytes,
             resident_graph_bytes: 0,
             head_views: HeadViews::default(),
             txs: Default::default(),
         };
-        let write = |nodes: &[&str], edges: &[(&str, &str)], ts: i64| {
-            engine
-                .store
-                .upsert(WriteRequest {
-                    namespace: "lab".into(),
-                    nodes: nodes
-                        .iter()
-                        .map(|id| NodeInput {
-                            id: (*id).into(),
-                            type_name: "Device".into(),
-                            props: Default::default(),
-                            origin: None,
-                            first_seen: Some(ts),
-                            last_seen: Some(ts),
-                        })
-                        .collect(),
-                    edges: edges
-                        .iter()
-                        .map(|(src, dst)| EdgeInput {
-                            id: None,
-                            src: (*src).into(),
-                            dst: (*dst).into(),
-                            type_name: "UPLINK".into(),
-                            props: Default::default(),
-                            origin: None,
-                            first_seen: Some(ts),
-                            last_seen: Some(ts),
-                        })
-                        .collect(),
-                    idempotency_key: None,
-                    source: "head-view-test".into(),
-                    execution_id: "x".into(),
-                    ts_ms: ts,
-                })
-                .unwrap();
-        };
+        (engine, dir)
+    }
+
+    /// Upsert `Device` nodes and `UPLINK` edges into namespace "lab".
+    fn write_lab(engine: &super::Engine, nodes: &[&str], edges: &[(&str, &str)], ts: i64) {
+        use ehgraph_core::{EdgeInput, NodeInput, WriteRequest};
+        engine
+            .store
+            .upsert(WriteRequest {
+                namespace: "lab".into(),
+                nodes: nodes
+                    .iter()
+                    .map(|id| NodeInput {
+                        id: (*id).into(),
+                        type_name: "Device".into(),
+                        props: Default::default(),
+                        origin: None,
+                        first_seen: Some(ts),
+                        last_seen: Some(ts),
+                    })
+                    .collect(),
+                edges: edges
+                    .iter()
+                    .map(|(src, dst)| EdgeInput {
+                        id: None,
+                        src: (*src).into(),
+                        dst: (*dst).into(),
+                        type_name: "UPLINK".into(),
+                        props: Default::default(),
+                        origin: None,
+                        first_seen: Some(ts),
+                        last_seen: Some(ts),
+                    })
+                    .collect(),
+                idempotency_key: None,
+                source: "head-view-test".into(),
+                execution_id: "x".into(),
+                ts_ms: ts,
+            })
+            .unwrap();
+    }
+
+    /// noetl/ehgraph#43: `Engine::rebuild_head_view` builds the view from the
+    /// head lists read under `store.with_head` (no `graph_at` clone). The view is
+    /// exactly the store head, and recent-commit tracking is on before the read,
+    /// so the next commit advances it instead of forcing another rebuild.
+    #[test]
+    fn rebuild_head_view_is_the_store_head_and_then_advances() {
+        let (engine, dir) = test_engine(64 << 20);
+        let write =
+            |nodes: &[&str], edges: &[(&str, &str)], ts: i64| write_lab(&engine, nodes, edges, ts);
         let store_head = || {
             engine
                 .store
@@ -2973,6 +3333,395 @@ mod tests {
         );
 
         drop((view, next, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: a namespace whose view is predicted (from the store's
+    /// footprint, before any copy) over `per_session_bytes` is served by a
+    /// rebuild for the call only: correct results for sessionless reads and
+    /// Cypher writes, nothing cached, no recent commits kept, each such rebuild
+    /// counted as uncached. With room in the budget the same namespace is cached
+    /// and nothing is counted.
+    #[test]
+    fn a_view_predicted_over_the_budget_is_served_uncached() {
+        use serde_json::json;
+
+        let caller = super::Caller::full("t");
+        let cypher = |engine: &super::Engine, query: &str| {
+            let envelope = engine.call(
+                "graph.cypher",
+                &json!({"namespace": "lab", "query": query}),
+                &caller,
+                10,
+            );
+            assert!(envelope.ok, "{query}: {envelope:?}");
+            envelope.data.unwrap()["rows"].clone()
+        };
+
+        let (engine, dir) = test_engine(1);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let footprint = engine.store.head_footprint("lab").unwrap();
+        assert_eq!((footprint.nodes, footprint.edges), (2, 1));
+        assert!(
+            SessionGraph::estimate_from_store(
+                footprint.graph_bytes,
+                footprint.nodes,
+                footprint.edges,
+                footprint.edge_id_bytes,
+            ) > engine.per_session_bytes
+        );
+        assert_eq!(
+            cypher(&engine, "MATCH (d:Device) RETURN count(d)"),
+            json!([[2]])
+        );
+        assert_eq!(engine.head_views.uncached(), 1);
+        assert_eq!(engine.head_views.bytes(), 0, "nothing cached");
+        assert!(engine.head_views.cached("lab").is_none());
+        // Tracking stayed off: a commit now is not kept for an advance.
+        write_lab(&engine, &["c"], &[("b", "c")], 2);
+        assert_eq!(engine.store.recent_commits_bytes(), 0);
+        // The next read sees that write (a fresh uncached rebuild).
+        assert_eq!(
+            cypher(&engine, "MATCH (d:Device) RETURN count(d)"),
+            json!([[3]])
+        );
+        // A Cypher write runs on an uncached head view too, and commits.
+        cypher(&engine, "MATCH (d:Device {id: 'a'}) SET d.n = 7");
+        assert_eq!(
+            cypher(&engine, "MATCH (d:Device {id: 'a'}) RETURN d.n"),
+            json!([[7]])
+        );
+        // A point read needs no view at all.
+        let envelope = engine.call(
+            "graph.node",
+            &json!({"namespace": "lab", "id": "c"}),
+            &caller,
+            10,
+        );
+        assert!(envelope.ok, "{envelope:?}");
+        assert_eq!(engine.head_views.uncached(), 4);
+        assert_eq!(engine.head_views.rebuilds(), 4);
+        assert_eq!(engine.head_views.bytes(), 0);
+        assert_eq!(engine.store.recent_commits_bytes(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The same namespace with room in the budget: cached, never uncached.
+        let (engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        assert_eq!(
+            cypher(&engine, "MATCH (d:Device) RETURN count(d)"),
+            json!([[2]])
+        );
+        write_lab(&engine, &["c"], &[("b", "c")], 2);
+        assert!(engine.store.recent_commits_bytes() > 0, "tracking is on");
+        assert_eq!(
+            cypher(&engine, "MATCH (d:Device) RETURN count(d)"),
+            json!([[3]])
+        );
+        assert_eq!(engine.head_views.uncached(), 0);
+        assert!(engine.head_views.bytes() > 0);
+        assert_eq!(
+            (engine.head_views.rebuilds(), engine.head_views.advances()),
+            (1, 1)
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The view `rebuild_head_view` would build for "lab" now, and its
+    /// prediction from the store's footprint.
+    fn lab_view_and_prediction(engine: &super::Engine) -> (SessionGraph, u64) {
+        let footprint = engine.store.head_footprint("lab").unwrap();
+        let predicted = SessionGraph::estimate_from_store(
+            footprint.graph_bytes,
+            footprint.nodes,
+            footprint.edges,
+            footprint.edge_id_bytes,
+        );
+        let (version, nodes, edges) = engine
+            .store
+            .with_head("lab", |g| (g.version, g.node_list(), g.edge_list()))
+            .unwrap();
+        (
+            SessionGraph::from_lists(version, nodes, edges).unwrap(),
+            predicted,
+        )
+    }
+
+    /// noetl/ehgraph#43: a synchronous rebuild whose predicted view does not fit
+    /// the budget beside the cached one evicts (and frees) the cached view
+    /// before it builds, then caches the new view, which fits on its own.
+    #[test]
+    fn a_synchronous_rebuild_evicts_a_cached_view_that_cannot_fit_beside_it() {
+        let (mut engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let old = engine.head_view("lab").unwrap();
+        assert!(Arc::ptr_eq(&engine.head_views.cached("lab").unwrap(), &old));
+        let weak = Arc::downgrade(&old);
+        let old_bytes = old.resident_bytes;
+        drop(old);
+
+        write_lab(&engine, &["c"], &[("b", "c")], 2);
+        let (next, predicted) = lab_view_and_prediction(&engine);
+        assert!(predicted <= next.resident_bytes, "the prediction is low");
+        // The new view fits on its own, not beside the cached one.
+        engine.per_session_bytes = next.resident_bytes;
+        assert!(old_bytes + predicted > engine.per_session_bytes);
+
+        let rebuilt = engine.rebuild_head_view("lab").unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "the old view was dropped in place"
+        );
+        assert_eq!(rebuilt.version, 2);
+        assert!(Arc::ptr_eq(
+            &engine.head_views.cached("lab").unwrap(),
+            &rebuilt
+        ));
+        assert_eq!(engine.head_views.uncached(), 0);
+        // Tracking stayed on for the new cached view: the next commit advances it.
+        write_lab(&engine, &["d"], &[], 3);
+        assert!(engine.store.recent_commits_bytes() > 0);
+        drop(rebuilt);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: a view predicted to fit whose exact size is over the
+    /// budget is served uncached and counted like one predicted over it.
+    #[test]
+    fn a_view_predicted_to_fit_but_over_the_budget_is_counted_uncached() {
+        let (mut engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let (view, predicted) = lab_view_and_prediction(&engine);
+        assert!(predicted < view.resident_bytes);
+        engine.per_session_bytes = predicted;
+        let served = engine.head_view("lab").unwrap();
+        assert_eq!(served.version, 1);
+        assert_eq!(engine.head_views.uncached(), 1);
+        assert!(engine.head_views.cached("lab").is_none());
+        assert_eq!(engine.head_views.bytes(), 0);
+        drop(served);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `graph.tx.begin` on "lab" as a full caller.
+    fn begin_lab(engine: &super::Engine) -> Result<crate::tx::TxInfo, EhError> {
+        engine.tx_begin(
+            &super::Caller::full("t"),
+            crate::tx::TxBegin {
+                namespace: "lab".into(),
+                ..Default::default()
+            },
+            0,
+        )
+    }
+
+    /// noetl/ehgraph#43: a BEGIN on a namespace whose head view is not cached
+    /// pins a whole copy of the graph; those copies count against the global
+    /// budget and a BEGIN that would pass it is refused, until a transaction
+    /// ends. Snapshots that share the cached view are not counted, and the
+    /// empty graph of a namespace that does not exist yet is never refused.
+    #[test]
+    fn uncached_transaction_snapshots_are_bounded_by_the_global_budget() {
+        use ehgraph_core::ErrorCode;
+
+        let caller = super::Caller::full("t");
+        let (mut engine, dir) = test_engine(1);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let (view, _) = lab_view_and_prediction(&engine);
+        let bytes = view.resident_bytes;
+        drop(view);
+        engine.global_bytes = bytes + bytes / 2;
+        let first = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        assert!(err.message.contains("per_session_bytes"), "{err:?}");
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        assert_eq!(engine.txs.open(), 1);
+        // Ending the first frees its share.
+        assert!(engine.tx_rollback(&caller, &first.tx_id, 0).unwrap());
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        let second = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        // A namespace that does not exist yet: its fresh empty graph is not
+        // refused, even with the budget already full.
+        let fresh = engine
+            .tx_begin(
+                &caller,
+                crate::tx::TxBegin {
+                    namespace: "fresh".into(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(fresh.graph_version, 0);
+        assert!(engine.tx_rollback(&caller, &fresh.tx_id, 0).unwrap());
+        engine
+            .tx_commit(&caller, &second.tx_id, &Default::default(), None, 0)
+            .unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Cached: every BEGIN shares the cached view, nothing is counted.
+        let (mut engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        engine.global_bytes = 1;
+        for _ in 0..3 {
+            begin_lab(&engine).unwrap();
+        }
+        assert_eq!(engine.txs.open(), 3);
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: a transaction whose snapshot was the cached base is
+    /// counted once the cache drops that base (here a synchronous rebuild
+    /// replaces it): it is then the base's only pin, and a BEGIN that would
+    /// pass `global_bytes` because of it is refused.
+    #[test]
+    fn a_tx_snapshot_is_counted_once_its_cached_base_is_displaced() {
+        use ehgraph_core::ErrorCode;
+
+        let caller = super::Caller::full("t");
+        let (mut engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let first = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), 0, "shares the cached base");
+        let old_bytes = engine.head_views.cached("lab").unwrap().resident_bytes;
+
+        // A synchronous rebuild caches a new base: the transaction is now the
+        // only holder of the old one, and it is counted.
+        write_lab(&engine, &["c"], &[], 2);
+        let rebuilt = engine.rebuild_head_view("lab").unwrap();
+        assert_eq!(rebuilt.version, 2);
+        drop(rebuilt);
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+
+        // Pinned memory already over `global_bytes`: even a BEGIN on the cached
+        // view (it adds nothing today) is refused, since a later displacement
+        // would make it one more pinned base. The message names what fills the
+        // budget, not `per_session_bytes` (the snapshot is the cached view).
+        let global = engine.global_bytes;
+        engine.global_bytes = old_bytes - 1;
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        assert!(
+            err.message
+                .contains("shares the namespace's cached head view"),
+            "{err:?}"
+        );
+        assert!(!err.message.contains("per_session_bytes"), "{err:?}");
+        assert_eq!(engine.txs.open(), 1);
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+        // Under the budget again, the same BEGIN shares the cached view: admitted, free.
+        engine.global_bytes = global;
+        let shared = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+        assert!(engine.tx_rollback(&caller, &shared.tx_id, 0).unwrap());
+
+        // The next BEGIN builds an uncached copy (the view no longer fits the
+        // per-session budget): it alone fits `global_bytes`, but not beside the
+        // displaced base the first transaction pins.
+        assert!(engine.head_views.evict_for_rebuild("lab", u64::MAX, 0));
+        engine.per_session_bytes = 1;
+        let (view, _) = lab_view_and_prediction(&engine);
+        let new_bytes = view.resident_bytes;
+        drop(view);
+        engine.global_bytes = new_bytes + old_bytes / 2;
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        assert_eq!(engine.txs.open(), 1);
+        assert!(engine.tx_rollback(&caller, &first.tx_id, 0).unwrap());
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), new_bytes);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: transactions sharing one uncached snapshot (concurrent
+    /// BEGINs coalesced onto one rebuild) pin one copy and are counted once.
+    #[test]
+    fn transactions_sharing_one_uncached_snapshot_are_counted_once() {
+        use crate::tx::{TxBegin, DEFAULT_TX_TIMEOUT_MS};
+        use ehgraph_core::ErrorCode;
+
+        let caller = super::Caller::full("t");
+        let (mut engine, dir) = test_engine(1);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let shared = engine.head_view("lab").unwrap();
+        assert!(engine.head_views.cached("lab").is_none());
+        let bytes = shared.resident_bytes;
+        engine.global_bytes = bytes + bytes / 2;
+        let on_shared = || {
+            engine.tx_begin_on(
+                &caller,
+                TxBegin {
+                    namespace: "lab".into(),
+                    ..Default::default()
+                },
+                DEFAULT_TX_TIMEOUT_MS,
+                shared.clone(),
+                false,
+                0,
+            )
+        };
+        on_shared().unwrap();
+        on_shared().unwrap();
+        assert_eq!(engine.txs.open(), 2);
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        // A third BEGIN building its own copy would pin a second one.
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        drop(engine);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: each advance copies the delta, so transactions at
+    /// different versions of one cached base pin distinct deltas. The shared
+    /// base is the cache's (not counted); each snapshot's own delta is, added
+    /// up, except the cached view's own.
+    #[test]
+    fn tx_snapshots_on_one_base_count_each_distinct_delta() {
+        let (engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let v1 = engine.head_view("lab").unwrap();
+
+        write_lab(&engine, &["c"], &[], 2);
+        begin_lab(&engine).unwrap();
+        let v2 = engine.head_views.cached("lab").unwrap();
+        assert_eq!(v2.version, 2);
+        assert!(v2.shares_base(&v1) && v2.delta_bytes() > 0);
+        assert_eq!(engine.tx_pinned_bytes(), 0, "the cached view itself");
+
+        write_lab(&engine, &["d"], &[], 3);
+        begin_lab(&engine).unwrap();
+        begin_lab(&engine).unwrap();
+        let v3 = engine.head_views.cached("lab").unwrap();
+        assert_eq!(v3.version, 3);
+        assert!(v3.shares_base(&v1) && !v3.shares_delta(&v2));
+        assert_eq!(engine.tx_pinned_bytes(), v2.delta_bytes());
+
+        // The cache advances past both: two distinct deltas (the two BEGINs at
+        // version 3 share one) on the still cached base.
+        write_lab(&engine, &["e"], &[], 4);
+        let v4 = engine.head_view("lab").unwrap();
+        assert!(v4.shares_base(&v1));
+        assert_eq!(engine.txs.open(), 3);
+        assert_eq!(
+            engine.tx_pinned_bytes(),
+            v2.delta_bytes() + v3.delta_bytes()
+        );
+        drop((v1, v2, v3, v4));
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

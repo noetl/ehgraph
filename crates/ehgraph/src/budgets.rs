@@ -7,9 +7,17 @@
 //! |---|---|---|
 //! | the **materialized graph** (always resident, every namespace) | `resident_graph_bytes` | a growing write is refused with `MEMORY_BUDGET_EXCEEDED`; nothing is logged |
 //! | **sessions** (Arrow batches per open session) | `global_bytes`, `per_session_bytes` | ended sessions are evicted first, then the open fails with `MEMORY_BUDGET_EXCEEDED` |
+//! | **head views** (one cached query view per namespace, for sessionless reads) | `per_session_bytes` each | not cached: each sessionless read or Cypher write rebuilds a temporary copy (`ehgraph_head_view_uncached_total`, a warning per namespace at most once a minute) |
 //! | **idempotency keys** | `[store] idempotency_max_keys` (C23) | the oldest keys are forgotten |
 //!
 //! Plus transient planning memory per write, bounded by the batch.
+//!
+//! A session's or head view's size is estimated from every heap allocation it
+//! holds: its elements with their strings and properties, the Arrow batches,
+//! the id indexes and the CSR (noetl/ehgraph#43; earlier builds counted only the
+//! Arrow batches, ids and CSR, about 15x less). So `per_session_bytes` bounds
+//! real memory, and a graph whose view does not fit it is neither opened as a
+//! session nor cached as a head view.
 //!
 //! # Defaults
 //!
@@ -45,7 +53,7 @@ pub struct BudgetConfig {
     /// All sessions together.
     #[serde(default)]
     pub global_bytes: Option<u64>,
-    /// One session.
+    /// One session, and each namespace's cached head view.
     #[serde(default)]
     pub per_session_bytes: Option<u64>,
     /// The materialized graphs of every namespace together. `0` is unlimited.

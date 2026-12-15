@@ -98,6 +98,23 @@ pub struct TxRequest {
     pub ts_ms: i64,
 }
 
+/// What the store keeps about a namespace's head, read in O(1) (see
+/// [`Store::head_footprint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadFootprint {
+    pub version: u64,
+    pub nodes: u64,
+    pub edges: u64,
+    /// Estimated resident bytes of the materialized graph, as in
+    /// [`NsSummary::graph_bytes`].
+    pub graph_bytes: u64,
+    /// Total length of every edge id in the graph (bytes of the strings
+    /// alone). [`ehgraph_core::Edge::approx_bytes`] counts each edge id several
+    /// times, so a caller sizing a copy that holds fewer copies of the ids can
+    /// correct for it (noetl/ehgraph#43).
+    pub edge_id_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NsSummary {
     pub namespace: String,
@@ -254,6 +271,9 @@ struct Namespace {
     graph: MaterializedGraph,
     /// Estimated resident bytes of `graph` (`approx_bytes` of every element).
     graph_bytes: u64,
+    /// Total length of every edge id in `graph`, kept beside `graph_bytes`
+    /// (in memory only; recomputed on open). See [`HeadFootprint::edge_id_bytes`].
+    edge_id_bytes: u64,
     keys: KeyWindow,
     active_records: u64,
     active_bytes: u64,
@@ -896,6 +916,25 @@ impl Store {
         materialize_to(&self.cfg, namespace, &ns.manifest, version)
     }
 
+    /// The head version of `namespace`, its element counts and the estimated
+    /// resident bytes of its graph, read together under the store lock in O(1)
+    /// (the same values [`Self::summaries`] reports). Lets a caller size a copy
+    /// of the head before making it. Read-only.
+    pub fn head_footprint(&self, namespace: &str) -> Result<HeadFootprint, EhError> {
+        let inner = self.lock()?;
+        let ns = inner
+            .namespaces
+            .get(namespace)
+            .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
+        Ok(HeadFootprint {
+            version: ns.head,
+            nodes: ns.graph.nodes.len() as u64,
+            edges: ns.graph.edges.len() as u64,
+            graph_bytes: ns.graph_bytes,
+            edge_id_bytes: ns.edge_id_bytes,
+        })
+    }
+
     /// Run `f` on the live graph at head, under the store lock, without copying it.
     /// For point reads; keep `f` short, it blocks writers.
     pub fn with_head<T>(
@@ -1144,6 +1183,8 @@ impl Store {
             });
         }
         let delta = graph_bytes_delta(inner.namespaces.get(namespace).map(|ns| &ns.graph), &ops);
+        let new_edge_ids =
+            new_edge_id_bytes(inner.namespaces.get(namespace).map(|ns| &ns.graph), &ops);
         if self.cfg.resident_graph_bytes > 0 && delta > 0 {
             let resident: u64 = inner.namespaces.values().map(|ns| ns.graph_bytes).sum();
             let after = resident.saturating_add(delta as u64);
@@ -1196,6 +1237,7 @@ impl Store {
         ns.head = version;
         ns.last_write_ms = ts_ms;
         ns.graph_bytes = (ns.graph_bytes as i64).saturating_add(delta).max(0) as u64;
+        ns.edge_id_bytes = ns.edge_id_bytes.saturating_add(new_edge_ids);
         if let FrameBody::Commit(batch) = frame {
             // The exact stamped batch just applied: the one commit point (#36).
             ns.recent.push(Arc::new(batch), recent_seq, recent_max);
@@ -1602,6 +1644,7 @@ fn recover_namespace(cfg: &StoreConfig, namespace: &str) -> Result<Namespace, Eh
         .max()
         .unwrap_or(0);
     let graph_bytes = graph_resident_bytes(&graph);
+    let edge_id_bytes = graph.edges.keys().map(|id| id.len() as u64).sum();
     let replay_ms = started.elapsed().as_millis() as u64;
     let ns = Namespace {
         head: log_version,
@@ -1609,6 +1652,7 @@ fn recover_namespace(cfg: &StoreConfig, namespace: &str) -> Result<Namespace, Eh
         manifest,
         graph,
         graph_bytes,
+        edge_id_bytes,
         keys,
         active_records,
         active_bytes,
@@ -1879,6 +1923,7 @@ fn ensure_namespace<'a>(
             manifest,
             graph: MaterializedGraph::default(),
             graph_bytes: 0,
+            edge_id_bytes: 0,
             keys: KeyWindow::new(cfg.idempotency),
             active_records: 0,
             active_bytes: 0,
@@ -2235,6 +2280,24 @@ fn graph_bytes_delta(graph: Option<&MaterializedGraph>, ops: &[StoredOp]) -> i64
         }
     }
     delta
+}
+
+/// How much applying `ops` grows the total edge-id length of `graph`: the ids
+/// of edges it does not hold yet, each counted once. Ids never change and edges
+/// are never removed (an upsert replaces the image under the same id, a
+/// deactivation keeps it), so the total only grows.
+fn new_edge_id_bytes(graph: Option<&MaterializedGraph>, ops: &[StoredOp]) -> u64 {
+    let mut added = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    for op in ops {
+        if let StoredOp::UpsertEdge { edge } = op {
+            let known = graph.is_some_and(|g| g.edges.contains_key(&edge.id));
+            if !known && added.insert(edge.id.as_str()) {
+                bytes += edge.id.len() as u64;
+            }
+        }
+    }
+    bytes
 }
 
 /// One sealed part's highest commit `ts_ms` (`i64::MIN` when it has no commit), and

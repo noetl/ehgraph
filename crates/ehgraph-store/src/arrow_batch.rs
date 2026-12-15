@@ -6,11 +6,13 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use ehgraph_core::{Edge, EhError, Node, PropValue};
+use ehgraph_core::{Edge, EhError, Node};
 
 pub fn node_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -46,124 +48,142 @@ pub fn edge_schema() -> SchemaRef {
     ]))
 }
 
+/// Elements between two polls of the cancel closure inside each per-element
+/// loop of [`nodes_to_batch_unless`] / [`edges_to_batch_unless`] (and of the
+/// other cancellable builds that call them, such as `ehgraph-memory`'s base
+/// build): a closure that takes a lock is never called per element.
+pub const CANCEL_CHECK_EVERY: usize = 4096;
+
+/// The values of one column, `value` of each item in order. `cancelled` is
+/// polled before the column allocates and at every nonzero multiple of
+/// [`CANCEL_CHECK_EVERY`] items; `Ok(None)` (the partial column dropped) as soon
+/// as it returns `true`.
+fn column_unless<'a, T, U>(
+    items: &'a [T],
+    cancelled: &dyn Fn() -> bool,
+    mut value: impl FnMut(&'a T) -> Result<U, EhError>,
+) -> Result<Option<Vec<U>>, EhError> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 && i % CANCEL_CHECK_EVERY == 0 && cancelled() {
+            return Ok(None);
+        }
+        out.push(value(item)?);
+    }
+    Ok(Some(out))
+}
+
+/// One Arrow column from [`column_unless`]: its value vector is dropped as soon
+/// as the array holds it, so only one column is staged at a time (as the
+/// original per-column `collect`s did). Returns `Ok(None)` from the enclosing
+/// function when cancelled.
+macro_rules! column {
+    ($items:expr, $cancelled:expr, $array:ident, |$x:ident| $value:expr) => {
+        match column_unless($items, $cancelled, |$x| Ok($value))? {
+            Some(values) => Arc::new($array::from(values)) as ArrayRef,
+            None => return Ok(None),
+        }
+    };
+}
+
 pub fn nodes_to_batch(nodes: &[Node]) -> Result<RecordBatch, EhError> {
-    let schema = node_schema();
-    let props = props_column(nodes.iter().map(|node| &node.props))?;
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(
-                nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                nodes
-                    .iter()
-                    .map(|n| n.type_name.as_str())
-                    .collect::<Vec<_>>(),
-            )),
-            Arc::new(props),
-            Arc::new(Int64Array::from(
-                nodes.iter().map(|n| n.first_seen).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                nodes.iter().map(|n| n.last_seen).collect::<Vec<_>>(),
-            )),
-            Arc::new(BooleanArray::from(
-                nodes.iter().map(|n| n.active).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                nodes
-                    .iter()
-                    .map(|n| n.origin.clone())
-                    .collect::<Vec<Option<String>>>(),
-            )),
-            Arc::new(StringArray::from(
-                nodes.iter().map(|n| n.source.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                nodes
-                    .iter()
-                    .map(|n| n.execution_id.as_str())
-                    .collect::<Vec<_>>(),
-            )),
-            Arc::new(UInt64Array::from(
-                nodes.iter().map(|n| n.version_created).collect::<Vec<_>>(),
-            )),
-            Arc::new(UInt64Array::from(
-                nodes.iter().map(|n| n.version_updated).collect::<Vec<_>>(),
-            )),
-        ],
-    )
-    .map_err(arrow_err)?;
-    Ok(batch)
+    Ok(nodes_to_batch_unless(nodes, &|| false)?.expect("never cancelled"))
 }
 
 pub fn edges_to_batch(edges: &[Edge]) -> Result<RecordBatch, EhError> {
-    let schema = edge_schema();
-    let props = props_column(edges.iter().map(|edge| &edge.props))?;
+    Ok(edges_to_batch_unless(edges, &|| false)?.expect("never cancelled"))
+}
+
+/// [`nodes_to_batch`], giving up (`Ok(None)`, the columns built so far dropped)
+/// as soon as `cancelled` returns `true`. Columns are built one at a time, props
+/// JSON first and then in schema order, as [`nodes_to_batch`] always has;
+/// `cancelled` is polled before each of the 11 columns and every
+/// [`CANCEL_CHECK_EVERY`] nodes within each: `11 + 11 * ((n - 1) / 4096)` polls
+/// for `n > 0` nodes that are never cancelled, 11 for none.
+pub fn nodes_to_batch_unless(
+    nodes: &[Node],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<RecordBatch>, EhError> {
+    let schema = node_schema();
+    let props = column!(nodes, cancelled, StringArray, |n| serde_json::to_string(
+        &n.props
+    )?);
+    let id = column!(nodes, cancelled, StringArray, |n| n.id.as_str());
+    let type_name = column!(nodes, cancelled, StringArray, |n| n.type_name.as_str());
+    let first_seen = column!(nodes, cancelled, Int64Array, |n| n.first_seen);
+    let last_seen = column!(nodes, cancelled, Int64Array, |n| n.last_seen);
+    let active = column!(nodes, cancelled, BooleanArray, |n| n.active);
+    let origin = column!(nodes, cancelled, StringArray, |n| n.origin.clone());
+    let source = column!(nodes, cancelled, StringArray, |n| n.source.as_str());
+    let execution_id = column!(nodes, cancelled, StringArray, |n| n.execution_id.as_str());
+    let version_created = column!(nodes, cancelled, UInt64Array, |n| n.version_created);
+    let version_updated = column!(nodes, cancelled, UInt64Array, |n| n.version_updated);
     let batch = RecordBatch::try_new(
         schema,
         vec![
-            Arc::new(StringArray::from(
-                edges.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges.iter().map(|e| e.src.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges.iter().map(|e| e.dst.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges
-                    .iter()
-                    .map(|e| e.type_name.as_str())
-                    .collect::<Vec<_>>(),
-            )),
-            Arc::new(props),
-            Arc::new(Int64Array::from(
-                edges.iter().map(|e| e.first_seen).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(
-                edges.iter().map(|e| e.last_seen).collect::<Vec<_>>(),
-            )),
-            Arc::new(BooleanArray::from(
-                edges.iter().map(|e| e.active).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges
-                    .iter()
-                    .map(|e| e.origin.clone())
-                    .collect::<Vec<Option<String>>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges.iter().map(|e| e.source.as_str()).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                edges
-                    .iter()
-                    .map(|e| e.execution_id.as_str())
-                    .collect::<Vec<_>>(),
-            )),
-            Arc::new(UInt64Array::from(
-                edges.iter().map(|e| e.version_created).collect::<Vec<_>>(),
-            )),
-            Arc::new(UInt64Array::from(
-                edges.iter().map(|e| e.version_updated).collect::<Vec<_>>(),
-            )),
+            id,
+            type_name,
+            props,
+            first_seen,
+            last_seen,
+            active,
+            origin,
+            source,
+            execution_id,
+            version_created,
+            version_updated,
         ],
     )
     .map_err(arrow_err)?;
-    Ok(batch)
+    Ok(Some(batch))
 }
 
-fn props_column<'a>(
-    props: impl Iterator<Item = &'a std::collections::BTreeMap<String, PropValue>>,
-) -> Result<StringArray, EhError> {
-    let mut values = Vec::new();
-    for map in props {
-        values.push(serde_json::to_string(map)?);
-    }
-    Ok(StringArray::from(values))
+/// [`edges_to_batch`], giving up (`Ok(None)`) as soon as `cancelled` returns
+/// `true`; as [`nodes_to_batch_unless`] with 13 columns: `13 + 13 * ((m - 1) /
+/// 4096)` polls for `m > 0` edges that are never cancelled, 13 for none.
+pub fn edges_to_batch_unless(
+    edges: &[Edge],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<RecordBatch>, EhError> {
+    let schema = edge_schema();
+    let props = column!(edges, cancelled, StringArray, |e| serde_json::to_string(
+        &e.props
+    )?);
+    let id = column!(edges, cancelled, StringArray, |e| e.id.as_str());
+    let src = column!(edges, cancelled, StringArray, |e| e.src.as_str());
+    let dst = column!(edges, cancelled, StringArray, |e| e.dst.as_str());
+    let type_name = column!(edges, cancelled, StringArray, |e| e.type_name.as_str());
+    let first_seen = column!(edges, cancelled, Int64Array, |e| e.first_seen);
+    let last_seen = column!(edges, cancelled, Int64Array, |e| e.last_seen);
+    let active = column!(edges, cancelled, BooleanArray, |e| e.active);
+    let origin = column!(edges, cancelled, StringArray, |e| e.origin.clone());
+    let source = column!(edges, cancelled, StringArray, |e| e.source.as_str());
+    let execution_id = column!(edges, cancelled, StringArray, |e| e.execution_id.as_str());
+    let version_created = column!(edges, cancelled, UInt64Array, |e| e.version_created);
+    let version_updated = column!(edges, cancelled, UInt64Array, |e| e.version_updated);
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            id,
+            src,
+            dst,
+            type_name,
+            props,
+            first_seen,
+            last_seen,
+            active,
+            origin,
+            source,
+            execution_id,
+            version_created,
+            version_updated,
+        ],
+    )
+    .map_err(arrow_err)?;
+    Ok(Some(batch))
 }
 
 pub fn batch_to_nodes(batch: &RecordBatch) -> Result<Vec<Node>, EhError> {

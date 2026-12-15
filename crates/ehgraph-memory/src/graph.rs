@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use ehgraph_core::{ActiveFilter, ChangeBatch, Edge, EhError, Node, PropPredicate, StoredOp};
-use ehgraph_store::{batch_memory_size, edges_to_batch, nodes_to_batch, MaterializedGraph};
+use ehgraph_store::{
+    batch_memory_size, edges_to_batch, edges_to_batch_unless, nodes_to_batch,
+    nodes_to_batch_unless, MaterializedGraph, CANCEL_CHECK_EVERY,
+};
 use serde::Serialize;
 
 /// An immutable query view of one graph version.
@@ -106,9 +109,55 @@ impl Base {
     }
 }
 
+/// Whether `cancelled` says to stop at element `i` of a long loop: checked at
+/// every nonzero multiple of [`CANCEL_CHECK_EVERY`] (the caller checks before
+/// the loop), so never per element.
+fn cancelled_at(i: usize, cancelled: &dyn Fn() -> bool) -> bool {
+    i != 0 && i % CANCEL_CHECK_EVERY == 0 && cancelled()
+}
+
+/// Clone `items` into a vector (of expected length `capacity`), checking
+/// `cancelled` before allocating it and then every [`CANCEL_CHECK_EVERY`]
+/// items; `None` (the partial copy dropped) as soon as it returns `true`.
+fn cloned_unless<'a, T: Clone + 'a>(
+    items: impl Iterator<Item = &'a T>,
+    capacity: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<T>> {
+    if cancelled() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(capacity);
+    for item in items {
+        if cancelled_at(out.len(), cancelled) {
+            return None;
+        }
+        out.push(item.clone());
+    }
+    Some(out)
+}
+
 impl SessionGraph {
     pub fn from_materialized(graph: &MaterializedGraph) -> Result<Self, EhError> {
-        Self::from_sorted(graph.version, graph.node_list(), graph.edge_list())
+        Self::from_lists(graph.version, graph.node_list(), graph.edge_list())
+    }
+
+    /// The view of `version` built from its element lists, as
+    /// [`MaterializedGraph::node_list`] / [`MaterializedGraph::edge_list`] return
+    /// them: each sorted by id with unique ids (rejected otherwise). Equals
+    /// [`SessionGraph::from_materialized`] of the graph the lists came from.
+    ///
+    /// Lets a caller copy the lists out of the store's live graph under its lock
+    /// ([`ehgraph_store::Store::with_head`]) and build the view after releasing
+    /// it, instead of cloning the whole graph first (noetl/ehgraph#43).
+    pub fn from_lists(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
+        if !nodes.windows(2).all(|w| w[0].id < w[1].id) {
+            return Err(EhError::invalid("node list is not sorted by unique id"));
+        }
+        if !edges.windows(2).all(|w| w[0].id < w[1].id) {
+            return Err(EhError::invalid("edge list is not sorted by unique id"));
+        }
+        Self::from_sorted(version, nodes, edges)
     }
 
     /// This view rebuilt as a flat base with an empty delta, at the same version.
@@ -123,39 +172,122 @@ impl SessionGraph {
         Ok(self.compacted_unless(&|| false)?.expect("never cancelled"))
     }
 
-    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) if `cancelled` returns
-    /// `true` when checked between the node and edge phases or before the build.
+    /// [`SessionGraph::compacted`], giving up (`Ok(None)`) as soon as `cancelled`
+    /// returns `true`. It is checked before each of the node and edge copies
+    /// allocates, every `CANCEL_CHECK_EVERY` (4096) elements within them, after
+    /// the edge copy, then throughout the base build (see
+    /// [`SessionGraph::from_sorted_unless`]: after each phase, before each Arrow
+    /// column and every `CANCEL_CHECK_EVERY` elements of each per-element loop,
+    /// the Arrow columns and CSR copies included), and once more after the
+    /// build, so a compaction that went stale during the last step is not
+    /// returned as a success. A stale compaction stops (and drops whatever it
+    /// copied or built) within a few thousand elements instead of building a
+    /// whole base.
+    ///
+    /// With `n` nodes and `m` edges in the view, `a` adjacency entries (active
+    /// edges between two active nodes of the view; each is in one outgoing and
+    /// one incoming list) and `p(k)` the nonzero multiples of
+    /// `CANCEL_CHECK_EVERY` below `k` (`(k - 1) / 4096`, 0 for `k == 0`), a
+    /// build that is never cancelled calls `cancelled`
+    /// `34 + 13 p(n) + 16 p(m) + 2 ((n + a) / 4096)` times:
+    /// - 34 fixed checks: 2 before the copies, 1 after them, 6 build phase
+    ///   checks, 1 before each of the 11 node and 13 edge Arrow columns, and 1
+    ///   after the build;
+    /// - `p(n)` in each pass over the nodes: the node copy, each of the 11 node
+    ///   columns and the node index (13);
+    /// - `p(m)` in each pass over the edges: the edge copy, each of the 13 edge
+    ///   columns, the edge index and the adjacency lists (16);
+    /// - `(n + a) / 4096` in each CSR, which counts one unit per list and per
+    ///   entry copied (see `csr_unless`), so a hub node's list is polled
+    ///   inside too.
+    ///
+    /// `cancelled` may take a lock: it is never called per element.
     pub fn compacted_unless(&self, cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, EhError> {
         if self.delta.is_empty() && self.base_version == self.version {
             return Ok(Some(self.clone()));
         }
-        let nodes: Vec<Node> = self.nodes().cloned().collect();
+        let Some(nodes) = cloned_unless(self.nodes(), self.node_count(), cancelled) else {
+            return Ok(None);
+        };
+        // The edge copy checks before it allocates: no separate check here.
+        let Some(edges) = cloned_unless(self.edges(), self.edge_count(), cancelled) else {
+            return Ok(None);
+        };
         if cancelled() {
             return Ok(None);
         }
-        let edges: Vec<Edge> = self.edges().cloned().collect();
+        let Some(built) = Self::from_sorted_unless(self.version, nodes, edges, cancelled)? else {
+            return Ok(None);
+        };
+        // Went stale during the last build step: the caller would only discard it
+        // (and count it as a successful compaction).
         if cancelled() {
             return Ok(None);
         }
-        Self::from_sorted(self.version, nodes, edges).map(Some)
+        Ok(Some(built))
     }
 
     /// The flat base of `nodes` / `edges`, each sorted by id with unique ids.
     fn from_sorted(version: u64, nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, EhError> {
-        let node_batch = nodes_to_batch(&nodes)?;
-        let edge_batch = edges_to_batch(&edges)?;
+        Ok(Self::from_sorted_unless(version, nodes, edges, &|| false)?.expect("never cancelled"))
+    }
+
+    /// [`SessionGraph::from_sorted`], giving up (`Ok(None)`, everything built so
+    /// far dropped) as soon as `cancelled` returns `true`. It is checked after
+    /// each of the first six phases (the node batch, the edge batch, each id
+    /// index, the adjacency lists, the outgoing CSR; not after the incoming CSR,
+    /// the last), and inside the long loops: before each column and every
+    /// [`CANCEL_CHECK_EVERY`] elements of each column of the node and edge Arrow
+    /// batches ([`ehgraph_store::nodes_to_batch_unless`] /
+    /// [`ehgraph_store::edges_to_batch_unless`], built a column at a time as
+    /// the non-cancelling builders always have), every `CANCEL_CHECK_EVERY`
+    /// elements of both id indexes and the adjacency lists (per edge), and every
+    /// `CANCEL_CHECK_EVERY` units of both CSRs (lists plus entries copied).
+    fn from_sorted_unless(
+        version: u64,
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, EhError> {
+        let Some(node_batch) = nodes_to_batch_unless(&nodes, cancelled)? else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(edge_batch) = edges_to_batch_unless(&edges, cancelled)? else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
         let mut node_index = HashMap::with_capacity(nodes.len());
         for (ordinal, node) in nodes.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             node_index.insert(node.id.clone(), ordinal as u32);
+        }
+        if cancelled() {
+            return Ok(None);
         }
         let mut edge_index = HashMap::with_capacity(edges.len());
         for (ordinal, edge) in edges.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             edge_index.insert(edge.id.clone(), ordinal as u32);
+        }
+        if cancelled() {
+            return Ok(None);
         }
         let mut dangling = HashSet::new();
         let mut out_lists = vec![Vec::new(); nodes.len()];
         let mut in_lists = vec![Vec::new(); nodes.len()];
         for (ordinal, edge) in edges.iter().enumerate() {
+            if cancelled_at(ordinal, cancelled) {
+                return Ok(None);
+            }
             for end in [&edge.src, &edge.dst] {
                 if !node_index.contains_key(end) {
                     dangling.insert(end.clone());
@@ -176,8 +308,19 @@ impl SessionGraph {
             out_lists[src as usize].push(ordinal as u32);
             in_lists[dst as usize].push(ordinal as u32);
         }
-        let (out_offsets, out_edges) = csr(&out_lists);
-        let (in_offsets, in_edges) = csr(&in_lists);
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some((out_offsets, out_edges)) = csr_unless(&out_lists, cancelled) else {
+            return Ok(None);
+        };
+        drop(out_lists);
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some((in_offsets, in_edges)) = csr_unless(&in_lists, cancelled) else {
+            return Ok(None);
+        };
         let arrow_bytes = batch_memory_size(&node_batch) + batch_memory_size(&edge_batch);
         let id_bytes = nodes.iter().map(|n| n.id.len() as u64).sum::<u64>()
             + edges.iter().map(|e| e.id.len() as u64).sum::<u64>();
@@ -185,7 +328,7 @@ impl SessionGraph {
             * std::mem::size_of::<u32>()) as u64;
         let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
         let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
-        Ok(Self {
+        Ok(Some(Self {
             version,
             resident_bytes,
             base_version: version,
@@ -204,7 +347,7 @@ impl SessionGraph {
                 bytes: resident_bytes,
             }),
             delta: Arc::new(Delta::default()),
-        })
+        }))
     }
 
     /// The version of the flat base under the delta. An empty delta means the
@@ -870,15 +1013,47 @@ impl<'a, T: HasId> Iterator for Merged<'a, T> {
     }
 }
 
-fn csr(lists: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
+/// CSR `(offsets, edges)` of per-node adjacency `lists`; `None` as soon as
+/// `cancelled` returns `true`. Work is counted in units, one per list and one
+/// per entry copied, and lists are copied in chunks of at most
+/// [`CANCEL_CHECK_EVERY`] entries, so a hub node's long list is interruptible
+/// too. `cancelled` is polled after each chunk or list that carries the count
+/// past a multiple of `CANCEL_CHECK_EVERY` (each step adds at most that many
+/// units, so it crosses at most one): `(L + E) / 4096` polls for `L` lists
+/// holding `E` entries, never cancelled. Its only caller is the base build,
+/// which always passes a closure (never-cancel for
+/// [`SessionGraph::from_sorted`]).
+fn csr_unless(lists: &[Vec<u32>], cancelled: &dyn Fn() -> bool) -> Option<(Vec<u32>, Vec<u32>)> {
+    // Units done so far, and how many multiples of CANCEL_CHECK_EVERY they have
+    // already been polled at.
+    let mut done = 0usize;
+    let mut polled = 0usize;
+    let mut step = |units: usize| {
+        done += units;
+        if done / CANCEL_CHECK_EVERY > polled {
+            polled = done / CANCEL_CHECK_EVERY;
+            return cancelled();
+        }
+        false
+    };
     let mut offsets = Vec::with_capacity(lists.len() + 1);
-    let mut edges = Vec::new();
+    // Sized up front (one pass over the list lengths, no poll), so the chunked
+    // copy below never regrows it: exact capacity even for a hub list.
+    let mut edges = Vec::with_capacity(lists.iter().map(Vec::len).sum());
     offsets.push(0);
     for list in lists {
-        edges.extend(list);
+        for chunk in list.chunks(CANCEL_CHECK_EVERY) {
+            edges.extend_from_slice(chunk);
+            if step(chunk.len()) {
+                return None;
+            }
+        }
         offsets.push(edges.len() as u32);
+        if step(1) {
+            return None;
+        }
     }
-    (offsets, edges)
+    Some((offsets, edges))
 }
 
 #[derive(Debug, Clone)]
@@ -1003,5 +1178,76 @@ fn page_after<T>(
         items: slice,
         truncated,
         next_cursor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{csr_unless, CANCEL_CHECK_EVERY};
+
+    /// The CSR the plain way: offsets and the concatenated lists.
+    fn csr_reference(lists: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
+        let mut offsets = vec![0];
+        let mut edges = Vec::new();
+        for list in lists {
+            edges.extend(list);
+            offsets.push(edges.len() as u32);
+        }
+        (offsets, edges)
+    }
+
+    /// A hub node with more than `2 * CANCEL_CHECK_EVERY` entries is polled
+    /// inside its list (noetl/ehgraph#43): the count covers entries, not only
+    /// lists, so cancelling there gives up mid-list.
+    #[test]
+    fn csr_polls_inside_a_hub_list() {
+        let hub = 2 * CANCEL_CHECK_EVERY + 1808;
+        let lists: Vec<Vec<u32>> = vec![Vec::new(), (0..hub as u32).collect(), vec![1, 2]];
+        let units = lists.len() + hub + 2;
+        let calls = Cell::new(0usize);
+        let built = csr_unless(&lists, &|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .expect("not cancelled");
+        assert_eq!(built, csr_reference(&lists));
+        // Both polls fall inside the hub list: after its first and second
+        // chunks (units 4097 and 8193), before the third (1808 entries) and
+        // the last two lists, which never reach unit 12288.
+        assert_eq!(calls.get(), units / CANCEL_CHECK_EVERY);
+        assert_eq!(calls.get(), 2);
+        for cancel_at in 1..=2 {
+            let calls = Cell::new(0usize);
+            let got = csr_unless(&lists, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() >= cancel_at
+            });
+            assert!(got.is_none(), "cancel at poll {cancel_at}");
+            assert_eq!(calls.get(), cancel_at, "stops at the first `true`");
+        }
+        // Lists only (no entries) still count one unit each.
+        let empty: Vec<Vec<u32>> = vec![Vec::new(); CANCEL_CHECK_EVERY * 2];
+        let calls = Cell::new(0usize);
+        let built = csr_unless(&empty, &|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .expect("not cancelled");
+        assert_eq!(built, csr_reference(&empty));
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// The flattened entries are sized once from the list lengths, so a hub
+    /// list just past one chunk does not leave doubled capacity behind.
+    #[test]
+    fn csr_edges_are_exactly_sized() {
+        let hub = CANCEL_CHECK_EVERY + 1;
+        let lists: Vec<Vec<u32>> = vec![(0..hub as u32).collect(), vec![7]];
+        let (offsets, edges) = csr_unless(&lists, &|| false).expect("not cancelled");
+        assert_eq!(edges.len(), hub + 1);
+        assert_eq!(edges.capacity(), edges.len());
+        assert_eq!(offsets, vec![0, hub as u32, hub as u32 + 1]);
     }
 }

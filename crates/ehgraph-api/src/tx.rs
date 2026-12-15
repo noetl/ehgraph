@@ -56,6 +56,9 @@ pub struct TxRegistry {
     conflict_indexed: AtomicU64,
     /// Commit-time conflict checks that scanned the whole head graph.
     conflict_full_scan: AtomicU64,
+    /// Bytes of the uncached head views open transactions pin (see
+    /// [`Engine::pin_tx_base`]).
+    uncached_bytes: Arc<AtomicU64>,
 }
 
 impl TxRegistry {
@@ -74,6 +77,12 @@ impl TxRegistry {
     /// commits after the snapshot were not all kept, or the delta was large).
     pub fn conflict_checks_full_scan(&self) -> u64 {
         self.conflict_full_scan.load(Ordering::Relaxed)
+    }
+
+    /// Resident bytes of the snapshots open transactions pin that are not the
+    /// namespace's cached head view (each a whole copy of its graph).
+    pub fn uncached_bytes(&self) -> u64 {
+        self.uncached_bytes.load(Ordering::SeqCst)
     }
 
     /// Drop transactions whose idle deadline passed. Busy ones are left alone.
@@ -98,10 +107,25 @@ impl TxRegistry {
     }
 }
 
+/// A transaction's share of [`TxRegistry::uncached_bytes()`], given back when the
+/// transaction is dropped (commit, rollback, expiry, or engine shutdown).
+struct Pinned {
+    total: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct Tx {
     namespace: String,
     principal: String,
     base: Arc<SessionGraph>,
+    /// Set when `base` is not the cached head view (see [`Engine::pin_tx_base`]).
+    _pinned: Option<Pinned>,
     state: TxState,
     failed: Option<String>,
     timeout_ms: i64,
@@ -199,6 +223,60 @@ impl Engine {
         }
     }
 
+    /// Account for the snapshot a BEGIN pins (noetl/ehgraph#43).
+    ///
+    /// A snapshot that shares the namespace's cached head view costs (almost)
+    /// nothing extra. One that does not (the namespace's view is over
+    /// `per_session_bytes`, so each BEGIN builds its own full copy, kept until
+    /// the transaction ends: up to [`MAX_TX_TIMEOUT_MS`] idle, and up to
+    /// [`MAX_OPEN_TXS`] of them) is charged to [`TxRegistry::uncached_bytes()`],
+    /// and refused with `MEMORY_BUDGET_EXCEEDED` when that plus the open
+    /// sessions would pass `global_bytes`, the budget sessions (the other
+    /// pinned copies of whole graphs) are held to. Sessions do not see these
+    /// bytes, so both together stay under twice `global_bytes`: bounded, which
+    /// is the point, at the cost of no change to the session registry. Sharing
+    /// one uncached copy between transactions at the same version would not
+    /// bound it (each BEGIN after a commit needs a new version).
+    fn pin_tx_base(&self, namespace: &str, base: &SessionGraph) -> Result<Option<Pinned>, EhError> {
+        let shared = self
+            .head_views
+            .cached(namespace)
+            .is_some_and(|cached| cached.shares_base(base));
+        if shared {
+            return Ok(None);
+        }
+        let bytes = base.resident_bytes;
+        let sessions = self.sessions.resident_bytes()?;
+        let total = &self.txs.uncached_bytes;
+        let mut pinned = total.load(Ordering::SeqCst);
+        loop {
+            let after = sessions.saturating_add(pinned).saturating_add(bytes);
+            if after > self.global_bytes {
+                return Err(EhError::new(
+                    ErrorCode::MemoryBudgetExceeded,
+                    format!(
+                        "transaction snapshot of {namespace} needs {bytes} bytes: its head view \
+                         is not cached (over [budgets] per_session_bytes), so this BEGIN would \
+                         pin a copy of the whole graph, and {} of [budgets] global_bytes {} \
+                         are in use by sessions and open transactions; commit or roll back \
+                         open transactions, or raise the budgets",
+                        sessions.saturating_add(pinned),
+                        self.global_bytes
+                    ),
+                ));
+            }
+            match total.compare_exchange(pinned, pinned + bytes, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => pinned = now,
+            }
+        }
+        Ok(Some(Pinned {
+            total: total.clone(),
+            bytes,
+        }))
+    }
+
     /// Validate and commit a transaction's net effect as one graph version.
     pub(crate) fn commit_tx(&self, c: Commit<'_>) -> Result<(u64, Vec<Value>), CommitError> {
         if c.changes.is_empty() && c.expect.is_empty() && c.idempotency_key.is_none() {
@@ -278,11 +356,20 @@ impl Engine {
         }
         self.txs.sweep(now_ms);
         let base = self.tx_base(&opts.namespace)?;
+        let pinned = match self.pin_tx_base(&opts.namespace, &base) {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                // An uncached view's drop goes off the request thread.
+                self.head_views.release(base);
+                return Err(err);
+            }
+        };
         let tx_id = self.txs.new_id();
         let tx = Tx {
             namespace: opts.namespace.clone(),
             principal: caller.principal.clone(),
             base: base.clone(),
+            _pinned: pinned,
             state: TxState::default(),
             failed: None,
             timeout_ms,

@@ -30,11 +30,12 @@ const ARROW_NODE_ROW_BYTES: u64 = 6 * 4 + 4 * 8 + 1 + 2;
 /// The same per edge row: eight `Utf8` offsets.
 const ARROW_EDGE_ROW_BYTES: u64 = 8 * 4 + 4 * 8 + 1 + 2;
 
-/// Scale applied last by [`SessionGraph::estimate_from_store`], in percent:
-/// keeps the prediction under a built view's `resident_bytes` for every shape in
-/// `tests/view_bytes.rs`. Unscaled, graphs of many short-id edges come out a few
-/// percent over (the store charges several copies of each edge id, the view
-/// fewer, and the id lengths are not known here).
+/// Scale applied last by [`SessionGraph::estimate_from_store`], in percent: a
+/// margin that keeps the prediction under a built view's `resident_bytes`. For
+/// the shapes in `tests/view_bytes.rs` the prediction lands at 0.72x–0.92x of
+/// the built view with it (about 0.75x–0.96x without); a prediction that comes
+/// out over costs a namespace its cached view, while one that comes out under
+/// only costs a build the exact check then refuses, so the margin errs low.
 const STORE_PREDICTION_PERCENT: u64 = 96;
 
 /// An immutable query view of one graph version.
@@ -107,11 +108,21 @@ impl Delta {
 /// (a power of two, at most 7/8 full) with one control byte each, plus one
 /// trailing control group. Entries' own heap is not included.
 fn table_bytes(capacity: usize, entry: usize) -> u64 {
+    table_bytes_u64(capacity as u64, entry as u64)
+}
+
+/// [`table_bytes`] in `u64`, saturating, so a predicted (not yet built) table
+/// of any size cannot overflow, on 32-bit targets too.
+fn table_bytes_u64(capacity: u64, entry: u64) -> u64 {
     if capacity == 0 {
         return 0;
     }
-    let buckets = (capacity * 8 / 7).next_power_of_two();
-    (buckets * (entry + 1) + 16) as u64
+    let buckets = (capacity.saturating_mul(8) / 7)
+        .checked_next_power_of_two()
+        .unwrap_or(u64::MAX);
+    buckets
+        .saturating_mul(entry.saturating_add(1))
+        .saturating_add(16)
 }
 
 /// Bytes the `Vec` heap allocation of `v` takes (its capacity, not its length).
@@ -248,38 +259,48 @@ impl SessionGraph {
 
     /// Predicted `resident_bytes` of the flat view of a graph of `nodes` nodes and
     /// `edges` edges that the store estimates at `graph_bytes` (the sum of
-    /// [`Node::approx_bytes`] and [`Edge::approx_bytes`], which
-    /// `ehgraph_store::Store::head_footprint` reports), without building it: O(1).
+    /// [`Node::approx_bytes`] and [`Edge::approx_bytes`]) and whose edge ids
+    /// total `edge_id_bytes`, as `ehgraph_store::Store::head_footprint` reports
+    /// them, without building it: O(1).
     ///
     /// The store's estimate is each element's own heap (strings and properties,
     /// the [`Node::heap_bytes`] / [`Edge::heap_bytes`] a view holds too) plus a
-    /// per-element share of its maps that depends only on the element type.
-    /// Subtracting that share leaves the heap; the view then adds what it holds
-    /// per element on top: the inline element, the id-index bucket, the CSR and
-    /// the Arrow columns that do not depend on the strings. The Arrow copies of
-    /// the strings and the property JSON are not predicted (their size is not
-    /// known here), which keeps the prediction low: 0.7x–1.0x of the built view
-    /// for the shapes in `tests/view_bytes.rs`. So a caller that skips a build
-    /// when the prediction is over its budget does not skip a view that would
-    /// have fit; the built view's `resident_bytes` stays the final check.
-    pub fn estimate_from_store(graph_bytes: u64, nodes: u64, edges: u64) -> u64 {
+    /// per-element share of its maps. Most of that share depends only on the
+    /// element type; the rest is copies of the ids: [`Edge::approx_bytes`]
+    /// counts each edge id five times where a view holds three (the element, the
+    /// id index, the Arrow column), so two copies are subtracted from
+    /// `edge_id_bytes`. What is left is the heap; the view then adds what it
+    /// holds per element on top: the inline element, the id-index bucket, the
+    /// CSR and the Arrow columns that do not depend on the strings. The Arrow
+    /// copies of the other strings and the property JSON are not predicted
+    /// (their size is not known here), which keeps the prediction low: 0.7x–1.0x
+    /// of the built view for the shapes in `tests/view_bytes.rs` (short and long
+    /// ids, with and without properties). Other shapes are expected to land
+    /// low too, but that is not proven for every graph, so the built view's
+    /// exact `resident_bytes` stays the final check when it is cached.
+    pub fn estimate_from_store(
+        graph_bytes: u64,
+        nodes: u64,
+        edges: u64,
+        edge_id_bytes: u64,
+    ) -> u64 {
         let string = std::mem::size_of::<String>() as u64;
         let node = std::mem::size_of::<Node>() as u64;
         let edge = std::mem::size_of::<Edge>() as u64;
         // The store's per-element map share (see `Node::approx_bytes` and
-        // `Edge::approx_bytes`), without the parts that scale with id length.
+        // `Edge::approx_bytes`): the parts that depend only on the element
+        // type, plus the two edge-id copies a view does not hold.
         let store_node = 2 * (string + node);
         let store_edge = 2 * (string + edge) + 3 * string + 4 * string;
         let heap = graph_bytes.saturating_sub(
             nodes
                 .saturating_mul(store_node)
-                .saturating_add(edges.saturating_mul(store_edge)),
+                .saturating_add(edges.saturating_mul(store_edge))
+                .saturating_add(edge_id_bytes.saturating_mul(2)),
         );
-        let id_entry = std::mem::size_of::<(String, u32)>();
-        // Capped so the bucket arithmetic cannot overflow (no real graph is near).
-        let to_usize = |n: u64| usize::try_from(n.min(1 << 40)).unwrap_or(1 << 30);
-        let indexes = table_bytes(to_usize(nodes), id_entry)
-            .saturating_add(table_bytes(to_usize(edges), id_entry));
+        let id_entry = std::mem::size_of::<(String, u32)>() as u64;
+        let indexes =
+            table_bytes_u64(nodes, id_entry).saturating_add(table_bytes_u64(edges, id_entry));
         let u32_bytes = std::mem::size_of::<u32>() as u64;
         let csr = (2 * u32_bytes)
             .saturating_mul(nodes.saturating_add(1))

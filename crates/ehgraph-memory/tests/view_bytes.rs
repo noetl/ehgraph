@@ -437,10 +437,34 @@ fn dense_edges() -> (Vec<Node>, Vec<Edge>) {
     sorted(nodes, edges)
 }
 
+/// Long node ids (about 60 characters, like qualified resource names) and the
+/// edge ids the store generates when a write omits one
+/// (`ehgraph_core::default_edge_id`: `edge:{src}:{type}:{dst}:`, so longer than
+/// both endpoints together), two property-less edges per node. The store's
+/// estimate counts each edge id more often than a view holds it, so this is the
+/// shape the prediction overshoots most if it does not correct for that.
+fn long_ids() -> (Vec<Node>, Vec<Edge>) {
+    const N: usize = 10_000;
+    let id = |i: usize| format!("cluster-europe-west1/namespace-production/deployment/svc-{i:06}");
+    let nodes = (0..N)
+        .map(|i| node(id(i), "Workload", BTreeMap::new()))
+        .collect();
+    let edges = (0..2 * N)
+        .map(|i| {
+            let (src, dst) = (id(i % N), id((i * 7 + 1 + i / N) % N));
+            let mut e = edge(i, &src, &dst, "CALLS", BTreeMap::new());
+            e.id = ehgraph_core::default_edge_id(&src, "CALLS", &dst, None);
+            e
+        })
+        .collect();
+    sorted(nodes, edges)
+}
+
 /// `SessionGraph::estimate_from_store` predicts a view's `resident_bytes` from
 /// what the store keeps per namespace (its estimate of the graph, the sum of
 /// `Node::approx_bytes` + `Edge::approx_bytes` as `ehgraph-store`'s
-/// `graph_resident_bytes` computes it, and the element counts), so the head-view
+/// `graph_resident_bytes` computes it, the total edge-id length, and the element
+/// counts), so the head-view
 /// cache can skip building a view that cannot fit. The prediction must be low
 /// for every shape, never over the built view (a view that fits is never
 /// skipped), and not far under it (0.7x–1.0x; property-heavy graphs sit lowest,
@@ -449,13 +473,14 @@ fn dense_edges() -> (Vec<Node>, Vec<Edge>) {
 #[test]
 fn the_view_predicted_from_store_bytes_is_slightly_low_for_every_shape() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let shapes: [(&str, Shape); 6] = [
+    let shapes: [(&str, Shape); 7] = [
         ("bare", bare),
         ("bench", bench_like),
         ("property-heavy", property_heavy),
         ("hub", hub),
         ("nodes-only", nodes_only),
         ("dense-edges", dense_edges),
+        ("long-ids", long_ids),
     ];
     let mut failures = Vec::new();
     for (name, shape) in shapes {
@@ -463,8 +488,9 @@ fn the_view_predicted_from_store_bytes_is_slightly_low_for_every_shape() {
         let (n, e) = (nodes.len() as u64, edges.len() as u64);
         let graph_bytes = nodes.iter().map(Node::approx_bytes).sum::<u64>()
             + edges.iter().map(Edge::approx_bytes).sum::<u64>();
+        let edge_id_bytes = edges.iter().map(|e| e.id.len() as u64).sum::<u64>();
         let view = SessionGraph::from_lists(1, nodes, edges).unwrap();
-        let predicted = SessionGraph::estimate_from_store(graph_bytes, n, e);
+        let predicted = SessionGraph::estimate_from_store(graph_bytes, n, e, edge_id_bytes);
         let ratio = predicted as f64 / view.resident_bytes as f64;
         println!(
             "{name}: store {:.2} MiB, view {:.2} MiB (view/store {:.3}), predicted {:.2} MiB, \
@@ -484,7 +510,8 @@ fn the_view_predicted_from_store_bytes_is_slightly_low_for_every_shape() {
          or SessionGraph::estimate_from_store in ehgraph-memory/src/graph.rs",
         failures.join(", ")
     );
-    assert_eq!(SessionGraph::estimate_from_store(0, 0, 0), 0);
+    assert_eq!(SessionGraph::estimate_from_store(0, 0, 0, 0), 0);
     // Absurd inputs saturate instead of overflowing.
-    let _ = SessionGraph::estimate_from_store(u64::MAX, u64::MAX, u64::MAX);
+    let _ = SessionGraph::estimate_from_store(u64::MAX, u64::MAX, u64::MAX, 0);
+    let _ = SessionGraph::estimate_from_store(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
 }

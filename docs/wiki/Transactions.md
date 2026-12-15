@@ -94,7 +94,7 @@ works as is, including retry on conflict (verified with the Python driver 5.28.1
 * **Timeouts and limits.** Idle timeout is 30 s by default and at most 10 min (`timeout_ms`, Bolt
   `tx_timeout`). Each statement resets it. At most 256 transactions are open per instance. A
   transaction belongs to the principal that opened it. BEGIN checks the read grant, and every
-  updating statement and a COMMIT that writes check the write grant. An open transaction keeps its snapshot view resident until it ends: keep them short.
+  updating statement and a COMMIT that writes check the write grant. An open transaction keeps its snapshot view resident until it ends: keep them short. When the namespace's head view is not cached (over `[budgets] per_session_bytes`), each BEGIN pins its own copy of the graph; those copies count against `global_bytes` together with open sessions, and a BEGIN that would pass it fails with `MEMORY_BUDGET_EXCEEDED`.
 
 ### Error mapping
 

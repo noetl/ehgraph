@@ -438,7 +438,7 @@ impl EhGraph {
     pub fn sweep_now(&self) -> Result<(), EhError> {
         let engine = self.engine()?;
         let now = ehgraph_core::now_ms();
-        engine.txs.sweep(now);
+        engine.tx_sweep(now);
         engine.sessions.sweep(now)
     }
 

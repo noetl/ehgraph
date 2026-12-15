@@ -167,7 +167,7 @@ An instance holds three kinds of memory:
 | Materialized graph, every namespace, always resident | `[budgets] resident_graph_bytes` | A growing write is refused with `MEMORY_BUDGET_EXCEEDED` before it is logged. Writes that don't grow it, and opening, are never refused. |
 | Sessions (Arrow batches) | `global_bytes`, `per_session_bytes` | Ended sessions are evicted first, then the open fails with `MEMORY_BUDGET_EXCEEDED` |
 | Head views (one cached query view per namespace, for sessionless reads) | `per_session_bytes` each | Not cached: each sessionless read or Cypher write builds a temporary copy (`ehgraph_head_view_uncached_total`, a warning per namespace at most once a minute) |
-| Transaction snapshots that are not the cached head view (the namespace's view is over `per_session_bytes`) | `global_bytes`, together with open sessions | `graph.tx.begin` fails with `MEMORY_BUDGET_EXCEEDED` until open transactions end |
+| Transaction snapshots the head-view cache does not hold (the namespace's view is over `per_session_bytes`, or the cache has since replaced the base a transaction began on) | `global_bytes`, together with open sessions | `graph.tx.begin` fails with `MEMORY_BUDGET_EXCEEDED` until open transactions end (`ehgraph_tx_pinned_bytes`) |
 | Idempotency keys | `[store] idempotency_max_keys` | The oldest keys are forgotten (C23) |
 
 Defaults:
@@ -178,6 +178,16 @@ Defaults:
 A session's or head view's size counts all the memory it holds: the elements with their strings and properties, the Arrow batches, the id indexes and the CSR (noetl/ehgraph#43). A view took 0.7–1.3x the namespace's `ehgraph_resident_graph_bytes` for the graph shapes measured in `ehgraph-memory/tests/view_bytes.rs`; other shapes may differ, so size `per_session_bytes` from that with some headroom. A namespace whose view does not fit is still served, just without a cached view (see Performance).
 
 > **Upgrade note (noetl/ehgraph#43).** Sessions and the head-view cache now use this corrected, larger estimate. Earlier builds counted only the Arrow batches, ids and CSR, about 15x less, so the default 64 MiB `per_session_bytes` (and 256 MiB `global_bytes`) now fit graphs about 15x smaller than before: a session on a graph that used to open may now fail with `MEMORY_BUDGET_EXCEEDED`, its head view may stop being cached (watch `ehgraph_head_view_uncached_total`), and a `graph.tx.begin` on such a namespace is charged against `global_bytes`. The real memory use did not change; raise the budgets to keep the old behavior where the host has room.
+
+Transaction snapshots are counted from the open transactions at each BEGIN, not by a running total: every distinct base an open transaction pins counts once (transactions sharing one snapshot do not add up), except the base the head-view cache holds for that namespace, which the cache already accounts for. A transaction that began on the cached view is counted from the moment a compaction, a rebuild or an eviction replaces that base. The fresh empty graph of a namespace that does not exist yet is never refused. `ehgraph_tx_pinned_bytes` (a gauge, computed at scrape time) reports the total.
+
+### Known limits
+
+The memory bounds above are not exact in these cases:
+
+- **Sync-rebuild eviction uses a low prediction.** Before a synchronous head-view rebuild, the cached view is evicted only when it and the new view's predicted size would not fit `per_session_bytes` together. That prediction is deliberately low (about 0.7–0.95x of the built view) and is taken before the build, so the built view, or a write that lands in between, can leave cached plus new slightly over the budget while the build runs.
+- **An in-flight compaction is sized when it is scheduled.** The check that the cached view, a parked view and the compaction's output fit `per_session_bytes` together runs once, when the job is queued. It is not re-checked as the cached view's delta grows while the job runs. The result is still checked exactly when it is offered to the cache, and discarded if it does not fit.
+- **Sessions do not consult pinned transaction bytes.** BEGIN counts open sessions, but opening a session does not count transaction snapshots, so sessions plus transaction snapshots can together reach about 2x `global_bytes`.
 
 Measured resident sizes come from `ehgraph-store/tests/resident_bytes.rs`, which counts allocations and checks that the estimates stay within 25%. The figures are requested heap; budget about 20% more for allocator overhead.
 

@@ -102,6 +102,12 @@ pub fn render(engine: &Engine, mode: &str) -> String {
         "ehgraph_head_view_compactions_pending{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
         engine.head_views.compactions_pending()
     ));
+    // Computed at scrape time from the open transactions (O(open), at most 256).
+    out.push_str("# TYPE ehgraph_tx_pinned_bytes gauge\n");
+    out.push_str(&format!(
+        "ehgraph_tx_pinned_bytes{{instance_id=\"{instance}\",domain=\"{domain}\"}} {}\n",
+        engine.tx_pinned_bytes()
+    ));
     out.push_str("# TYPE ehgraph_tx_conflict_checks_total counter\n");
     for (path, value) in [
         ("indexed", engine.txs.conflict_checks_indexed()),

@@ -654,6 +654,19 @@ impl HeadViews {
             .and_then(|slot| slot.view.clone())
     }
 
+    /// The cached view of every namespace that has one, copied out under the
+    /// slots lock (which is released before this returns). Holding the `Arc`s
+    /// keeps each cached base alive while the caller compares other views
+    /// against it, so a base pointer is never compared after it was freed and
+    /// reused. Hand them back with [`HeadViews::release`] when done: a view
+    /// evicted meanwhile may be the last reference to its base.
+    pub(crate) fn cached_views(&self) -> HashMap<String, Arc<SessionGraph>> {
+        lock(&self.inner.slots)
+            .iter()
+            .filter_map(|(namespace, slot)| Some((namespace.clone(), slot.view.clone()?)))
+            .collect()
+    }
+
     /// Background compactions queued or running right now.
     pub fn compactions_pending(&self) -> u64 {
         self.inner.pending.load(Ordering::SeqCst)
@@ -3480,61 +3493,159 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `graph.tx.begin` on "lab" as a full caller.
+    fn begin_lab(engine: &super::Engine) -> Result<crate::tx::TxInfo, EhError> {
+        engine.tx_begin(
+            &super::Caller::full("t"),
+            crate::tx::TxBegin {
+                namespace: "lab".into(),
+                ..Default::default()
+            },
+            0,
+        )
+    }
+
     /// noetl/ehgraph#43: a BEGIN on a namespace whose head view is not cached
-    /// pins a whole copy of the graph; those copies are charged to the global
+    /// pins a whole copy of the graph; those copies count against the global
     /// budget and a BEGIN that would pass it is refused, until a transaction
-    /// ends. Snapshots that share the cached view are not charged.
+    /// ends. Snapshots that share the cached view are not counted, and the
+    /// empty graph of a namespace that does not exist yet is never refused.
     #[test]
     fn uncached_transaction_snapshots_are_bounded_by_the_global_budget() {
-        use crate::tx::TxBegin;
         use ehgraph_core::ErrorCode;
 
         let caller = super::Caller::full("t");
-        let begin = |engine: &super::Engine| {
-            engine.tx_begin(
-                &caller,
-                TxBegin {
-                    namespace: "lab".into(),
-                    ..Default::default()
-                },
-                0,
-            )
-        };
-
         let (mut engine, dir) = test_engine(1);
         write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
         let (view, _) = lab_view_and_prediction(&engine);
         let bytes = view.resident_bytes;
         drop(view);
         engine.global_bytes = bytes + bytes / 2;
-        let first = begin(&engine).unwrap();
-        assert_eq!(engine.txs.uncached_bytes(), bytes);
-        let err = begin(&engine).unwrap_err();
+        let first = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        let err = begin_lab(&engine).unwrap_err();
         assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
-        assert_eq!(engine.txs.uncached_bytes(), bytes);
+        assert!(err.message.contains("per_session_bytes"), "{err:?}");
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
         assert_eq!(engine.txs.open(), 1);
         // Ending the first frees its share.
         assert!(engine.tx_rollback(&caller, &first.tx_id, 0).unwrap());
-        assert_eq!(engine.txs.uncached_bytes(), 0);
-        let second = begin(&engine).unwrap();
-        assert_eq!(engine.txs.uncached_bytes(), bytes);
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        let second = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        // A namespace that does not exist yet: its fresh empty graph is not
+        // refused, even with the budget already full.
+        let fresh = engine
+            .tx_begin(
+                &caller,
+                crate::tx::TxBegin {
+                    namespace: "fresh".into(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(fresh.graph_version, 0);
+        assert!(engine.tx_rollback(&caller, &fresh.tx_id, 0).unwrap());
         engine
             .tx_commit(&caller, &second.tx_id, &Default::default(), None, 0)
             .unwrap();
-        assert_eq!(engine.txs.uncached_bytes(), 0);
+        assert_eq!(engine.tx_pinned_bytes(), 0);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Cached: every BEGIN shares the cached view, nothing is charged.
+        // Cached: every BEGIN shares the cached view, nothing is counted.
         let (mut engine, dir) = test_engine(64 << 20);
         write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
         engine.global_bytes = 1;
         for _ in 0..3 {
-            begin(&engine).unwrap();
+            begin_lab(&engine).unwrap();
         }
         assert_eq!(engine.txs.open(), 3);
-        assert_eq!(engine.txs.uncached_bytes(), 0);
+        assert_eq!(engine.tx_pinned_bytes(), 0);
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: a transaction whose snapshot was the cached base is
+    /// counted once the cache drops that base (here a synchronous rebuild
+    /// replaces it): it is then the base's only pin, and a BEGIN that would
+    /// pass `global_bytes` because of it is refused.
+    #[test]
+    fn a_tx_snapshot_is_counted_once_its_cached_base_is_displaced() {
+        use ehgraph_core::ErrorCode;
+
+        let caller = super::Caller::full("t");
+        let (mut engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let first = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), 0, "shares the cached base");
+        let old_bytes = engine.head_views.cached("lab").unwrap().resident_bytes;
+
+        // A synchronous rebuild caches a new base: the transaction is now the
+        // only holder of the old one, and it is counted.
+        write_lab(&engine, &["c"], &[], 2);
+        let rebuilt = engine.rebuild_head_view("lab").unwrap();
+        assert_eq!(rebuilt.version, 2);
+        drop(rebuilt);
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+
+        // The next BEGIN builds an uncached copy (the view no longer fits the
+        // per-session budget): it alone fits `global_bytes`, but not beside the
+        // displaced base the first transaction pins.
+        assert!(engine.head_views.evict_for_rebuild("lab", u64::MAX, 0));
+        engine.per_session_bytes = 1;
+        let (view, _) = lab_view_and_prediction(&engine);
+        let new_bytes = view.resident_bytes;
+        drop(view);
+        engine.global_bytes = new_bytes + old_bytes / 2;
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        assert_eq!(engine.txs.open(), 1);
+        assert!(engine.tx_rollback(&caller, &first.tx_id, 0).unwrap());
+        assert_eq!(engine.tx_pinned_bytes(), 0);
+        begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), new_bytes);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: transactions sharing one uncached snapshot (concurrent
+    /// BEGINs coalesced onto one rebuild) pin one copy and are counted once.
+    #[test]
+    fn transactions_sharing_one_uncached_snapshot_are_counted_once() {
+        use crate::tx::{TxBegin, DEFAULT_TX_TIMEOUT_MS};
+        use ehgraph_core::ErrorCode;
+
+        let caller = super::Caller::full("t");
+        let (mut engine, dir) = test_engine(1);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let shared = engine.head_view("lab").unwrap();
+        assert!(engine.head_views.cached("lab").is_none());
+        let bytes = shared.resident_bytes;
+        engine.global_bytes = bytes + bytes / 2;
+        let on_shared = || {
+            engine.tx_begin_on(
+                &caller,
+                TxBegin {
+                    namespace: "lab".into(),
+                    ..Default::default()
+                },
+                DEFAULT_TX_TIMEOUT_MS,
+                shared.clone(),
+                false,
+                0,
+            )
+        };
+        on_shared().unwrap();
+        on_shared().unwrap();
+        assert_eq!(engine.txs.open(), 2);
+        assert_eq!(engine.tx_pinned_bytes(), bytes);
+        // A third BEGIN building its own copy would pin a second one.
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        drop(engine);
+        drop(shared);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

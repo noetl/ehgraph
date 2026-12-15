@@ -654,17 +654,31 @@ impl HeadViews {
             .and_then(|slot| slot.view.clone())
     }
 
-    /// The cached view of every namespace that has one, copied out under the
-    /// slots lock (which is released before this returns). Holding the `Arc`s
-    /// keeps each cached base alive while the caller compares other views
-    /// against it, so a base pointer is never compared after it was freed and
-    /// reused. Hand them back with [`HeadViews::release`] when done: a view
-    /// evicted meanwhile may be the last reference to its base.
-    pub(crate) fn cached_views(&self) -> HashMap<String, Arc<SessionGraph>> {
-        lock(&self.inner.slots)
+    /// Run `f` on the cached view of every namespace that has one, with the
+    /// slots lock held for the whole call, so the cache cannot replace or drop
+    /// a view while `f` classifies snapshots against it (noetl/ehgraph#43).
+    /// The map holds `Arc` clones of views that stay in their slots until the
+    /// lock is released, so dropping it here only lowers reference counts and
+    /// never frees a view under the lock. `f` must be short and must not touch
+    /// the head-view cache.
+    ///
+    /// Lock order: the transaction registry calls this while it holds its own
+    /// lock (registry, then slots). Nothing in the head-view cache takes the
+    /// registry lock (it never sees the registry), so the order is never
+    /// reversed.
+    pub(crate) fn with_cached_views<R>(
+        &self,
+        f: impl FnOnce(&HashMap<String, Arc<SessionGraph>>) -> R,
+    ) -> R {
+        let slots = lock(&self.inner.slots);
+        let views: HashMap<String, Arc<SessionGraph>> = slots
             .iter()
             .filter_map(|(namespace, slot)| Some((namespace.clone(), slot.view.clone()?)))
-            .collect()
+            .collect();
+        let out = f(&views);
+        drop(views);
+        drop(slots);
+        out
     }
 
     /// Background compactions queued or running right now.
@@ -3590,6 +3604,28 @@ mod tests {
         drop(rebuilt);
         assert_eq!(engine.tx_pinned_bytes(), old_bytes);
 
+        // Pinned memory already over `global_bytes`: even a BEGIN on the cached
+        // view (it adds nothing today) is refused, since a later displacement
+        // would make it one more pinned base. The message names what fills the
+        // budget, not `per_session_bytes` (the snapshot is the cached view).
+        let global = engine.global_bytes;
+        engine.global_bytes = old_bytes - 1;
+        let err = begin_lab(&engine).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
+        assert!(
+            err.message
+                .contains("shares the namespace's cached head view"),
+            "{err:?}"
+        );
+        assert!(!err.message.contains("per_session_bytes"), "{err:?}");
+        assert_eq!(engine.txs.open(), 1);
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+        // Under the budget again, the same BEGIN shares the cached view: admitted, free.
+        engine.global_bytes = global;
+        let shared = begin_lab(&engine).unwrap();
+        assert_eq!(engine.tx_pinned_bytes(), old_bytes);
+        assert!(engine.tx_rollback(&caller, &shared.tx_id, 0).unwrap());
+
         // The next BEGIN builds an uncached copy (the view no longer fits the
         // per-session budget): it alone fits `global_bytes`, but not beside the
         // displaced base the first transaction pins.
@@ -3646,6 +3682,46 @@ mod tests {
         assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{err:?}");
         drop(engine);
         drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// noetl/ehgraph#43: each advance copies the delta, so transactions at
+    /// different versions of one cached base pin distinct deltas. The shared
+    /// base is the cache's (not counted); each snapshot's own delta is, added
+    /// up, except the cached view's own.
+    #[test]
+    fn tx_snapshots_on_one_base_count_each_distinct_delta() {
+        let (engine, dir) = test_engine(64 << 20);
+        write_lab(&engine, &["a", "b"], &[("a", "b")], 1);
+        let v1 = engine.head_view("lab").unwrap();
+
+        write_lab(&engine, &["c"], &[], 2);
+        begin_lab(&engine).unwrap();
+        let v2 = engine.head_views.cached("lab").unwrap();
+        assert_eq!(v2.version, 2);
+        assert!(v2.shares_base(&v1) && v2.delta_bytes() > 0);
+        assert_eq!(engine.tx_pinned_bytes(), 0, "the cached view itself");
+
+        write_lab(&engine, &["d"], &[], 3);
+        begin_lab(&engine).unwrap();
+        begin_lab(&engine).unwrap();
+        let v3 = engine.head_views.cached("lab").unwrap();
+        assert_eq!(v3.version, 3);
+        assert!(v3.shares_base(&v1) && !v3.shares_delta(&v2));
+        assert_eq!(engine.tx_pinned_bytes(), v2.delta_bytes());
+
+        // The cache advances past both: two distinct deltas (the two BEGINs at
+        // version 3 share one) on the still cached base.
+        write_lab(&engine, &["e"], &[], 4);
+        let v4 = engine.head_view("lab").unwrap();
+        assert!(v4.shares_base(&v1));
+        assert_eq!(engine.txs.open(), 3);
+        assert_eq!(
+            engine.tx_pinned_bytes(),
+            v2.delta_bytes() + v3.delta_bytes()
+        );
+        drop((v1, v2, v3, v4));
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -68,36 +68,91 @@ struct TxEntry {
     base: Arc<SessionGraph>,
 }
 
-/// Resident bytes of the snapshots in `bases` that the head-view cache does
-/// not hold (noetl/ehgraph#43): each distinct flat base counted once (snapshots
-/// sharing a base, such as coalesced BEGINs served one uncached view, do not
-/// add up), at the largest `resident_bytes` among the snapshots on it (base
-/// plus its largest delta), and a base that `cached` holds for its namespace
-/// not at all (the cache budget already counts it). Computed on demand from
-/// the open transactions, so there is no counter to drift when the cache later
-/// drops a base a transaction still pins (a compaction, a sync rebuild, an
-/// eviction): from then on that base is counted here. O(open × distinct) with
-/// at most [`MAX_OPEN_TXS`] open.
+/// Resident bytes of the snapshots in `snapshots` that the head-view cache
+/// does not hold (noetl/ehgraph#43). A snapshot is a shared flat base plus its
+/// own delta, and the two are counted apart:
+///
+/// - each distinct **base** once (snapshots sharing a base, such as coalesced
+///   BEGINs served one uncached view, or BEGINs at different versions of one
+///   cached view, do not add up), and not at all when `cached` holds a view on
+///   it for the namespace (the cache budget already counts it);
+/// - each distinct **delta** once, added up: [`SessionGraph::advance`] copies
+///   the delta, so snapshots at different versions on one base hold distinct
+///   deltas, each its own memory. Transactions on the very same snapshot share
+///   its delta and count it once; the delta of the cached view itself counts
+///   nothing.
+///
+/// Computed on demand from the open transactions, so there is no counter to
+/// drift when the cache later drops a base a transaction still pins (a
+/// compaction, a sync rebuild, an eviction): from then on that base is counted
+/// here. O(open × distinct) with at most [`MAX_OPEN_TXS`] open.
 fn pinned_bytes<'a>(
-    bases: impl IntoIterator<Item = (&'a str, &'a SessionGraph)>,
+    snapshots: impl IntoIterator<Item = (&'a str, &'a SessionGraph)>,
     cached: &HashMap<String, Arc<SessionGraph>>,
 ) -> u64 {
-    let mut distinct: Vec<(&SessionGraph, u64)> = Vec::new();
-    for (namespace, base) in bases {
-        if cached
-            .get(namespace)
-            .is_some_and(|view| view.shares_base(base))
+    let mut bases: Vec<&SessionGraph> = Vec::new();
+    let mut deltas: Vec<&SessionGraph> = Vec::new();
+    let mut total = 0u64;
+    for (namespace, snapshot) in snapshots {
+        let view = cached.get(namespace);
+        if !view.is_some_and(|view| view.shares_base(snapshot))
+            && !bases.iter().any(|seen| seen.shares_base(snapshot))
         {
-            continue;
+            bases.push(snapshot);
+            total = total.saturating_add(snapshot.base_bytes());
         }
-        match distinct.iter_mut().find(|(seen, _)| seen.shares_base(base)) {
-            Some((_, bytes)) => *bytes = (*bytes).max(base.resident_bytes),
-            None => distinct.push((base, base.resident_bytes)),
+        if !view.is_some_and(|view| view.shares_delta(snapshot))
+            && !deltas.iter().any(|seen| seen.shares_delta(snapshot))
+        {
+            deltas.push(snapshot);
+            total = total.saturating_add(snapshot.delta_bytes());
         }
     }
-    distinct
-        .iter()
-        .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    total
+}
+
+/// The `MEMORY_BUDGET_EXCEEDED` a BEGIN gets from [`Engine::tx_open`]: what
+/// fills `global_bytes` (sessions, and the bases and deltas open transactions
+/// pin outside the head-view cache), then what this snapshot would add.
+/// `per_session_bytes` is named only when the snapshot itself is an uncached
+/// copy, the one case raising it helps.
+fn budget_refusal(
+    namespace: &str,
+    sessions: u64,
+    pinned: u64,
+    adds: u64,
+    cached_here: bool,
+    global_bytes: u64,
+) -> EhError {
+    let snapshot = if adds == 0 {
+        if cached_here {
+            "this snapshot shares the namespace's cached head view, but would stay pinned \
+             once the cache replaces that view"
+                .to_string()
+        } else {
+            "this snapshot shares a base open transactions already pin".to_string()
+        }
+    } else if cached_here {
+        format!(
+            "this snapshot shares the cached head view's base, and its own delta adds {adds} bytes"
+        )
+    } else {
+        format!(
+            "this snapshot is not the namespace's cached head view (over [budgets] \
+             per_session_bytes), so it would pin its own copy of the whole graph, {adds} bytes"
+        )
+    };
+    EhError::new(
+        ErrorCode::MemoryBudgetExceeded,
+        format!(
+            "transaction on {namespace} refused: sessions hold {sessions} bytes and open \
+             transactions pin {pinned} bytes of snapshots the head-view cache does not hold \
+             (bases it replaced or never cached, and their deltas), {} of [budgets] \
+             global_bytes {global_bytes}; {snapshot}. Commit or roll back open transactions, \
+             close sessions, or raise global_bytes",
+            sessions.saturating_add(pinned)
+        ),
+    )
 }
 
 impl TxRegistry {
@@ -255,28 +310,23 @@ impl Engine {
     }
 
     /// Resident bytes of the snapshots open transactions pin that the head-view
-    /// cache does not hold (each distinct base once; see [`pinned_bytes`]).
-    /// Computed now, from the open transactions and the cached views, so it is
-    /// exact whatever the cache did since each BEGIN.
+    /// cache does not hold (each distinct base and delta once; see
+    /// [`pinned_bytes`]). Computed now, from the open transactions and the
+    /// cached views, so it is exact whatever the cache did since each BEGIN.
+    ///
+    /// Lock order: the registry lock, then the head-view slots lock (inside
+    /// [`HeadViews::with_cached_views`]), as in [`Engine::tx_open`].
     pub fn tx_pinned_bytes(&self) -> u64 {
-        let cached = self.head_views.cached_views();
-        let pinned = match self.txs.txs.lock() {
-            Ok(txs) => pinned_bytes(
+        let Ok(txs) = self.txs.txs.lock() else {
+            return 0;
+        };
+        self.head_views.with_cached_views(|cached| {
+            pinned_bytes(
                 txs.values()
                     .map(|entry| (entry.namespace.as_str(), &*entry.base)),
-                &cached,
-            ),
-            Err(_) => 0,
-        };
-        self.release_views(cached);
-        pinned
-    }
-
-    /// Hand views copied out of the cache back (see [`HeadViews::cached_views`]).
-    fn release_views(&self, views: HashMap<String, Arc<SessionGraph>>) {
-        for view in views.into_values() {
-            self.head_views.release(view);
-        }
+                cached,
+            )
+        })
     }
 
     /// Drop a transaction taken out of the registry, outside its lock: its
@@ -298,88 +348,104 @@ impl Engine {
     /// Register a transaction on `base`, admitting the snapshot it pins against
     /// the global budget (noetl/ehgraph#43).
     ///
-    /// A snapshot that shares the namespace's cached head view costs (almost)
-    /// nothing extra. One that does not (the namespace's view is over
-    /// `per_session_bytes`, so each BEGIN builds its own full copy, kept until
-    /// the transaction ends: up to [`MAX_TX_TIMEOUT_MS`] idle, and up to
-    /// [`MAX_OPEN_TXS`] of them), or whose cached base the cache has since
-    /// dropped, is pinned memory nothing else counts. The pinned total is
-    /// recomputed here, under the registry lock, from every open transaction
-    /// ([`pinned_bytes`]: distinct bases, minus the ones the cache holds), so a
-    /// base the cache dropped after its BEGIN is counted and a base shared by
-    /// several transactions is counted once. A BEGIN whose snapshot would raise
-    /// it is refused with `MEMORY_BUDGET_EXCEEDED` when the open sessions plus
-    /// that total would pass `global_bytes`, the budget sessions (the other
-    /// pinned copies of whole graphs) are held to. The fresh empty graph of a
-    /// namespace that does not exist yet is never refused.
+    /// A snapshot that shares the namespace's cached head view costs nothing
+    /// extra but its delta when that is not the cached view's own. One that
+    /// does not (the namespace's view is over `per_session_bytes`, so each
+    /// BEGIN builds its own full copy, kept until the transaction ends: up to
+    /// [`MAX_TX_TIMEOUT_MS`] idle, and up to [`MAX_OPEN_TXS`] of them), or whose
+    /// cached base the cache has since dropped, is pinned memory nothing else
+    /// counts. The pinned total is recomputed here, under the registry lock,
+    /// from every open transaction ([`pinned_bytes`]: distinct bases minus the
+    /// ones the cache holds, plus distinct deltas), so a base the cache dropped
+    /// after its BEGIN is counted and a base shared by several transactions is
+    /// counted once. Every BEGIN but the fresh empty graph of a namespace that
+    /// does not exist yet is refused with `MEMORY_BUDGET_EXCEEDED` when
     ///
-    /// The cached views are copied out before the registry lock is taken (the
-    /// two locks are never held together), so a cache change in between is seen
-    /// by the next BEGIN. Sessions do not consult these bytes when they open, so
-    /// sessions and transaction snapshots together stay under about twice
+    /// - the open sessions plus that total already pass `global_bytes` (the
+    ///   budget sessions, the other pinned copies of whole graphs, are held
+    ///   to), even if this snapshot adds nothing: it shares the cached base
+    ///   today, but a later compaction or rebuild would turn it into one more
+    ///   pinned base no BEGIN was admitted for; or
+    /// - this snapshot raises the total and the sum would pass `global_bytes`.
+    ///
+    /// So one namespace overshoots by at most about one displaced view (plus
+    /// the deltas of its live snapshots) before BEGINs start failing.
+    ///
+    /// The check and the insert run with the registry lock and then the
+    /// head-view slots lock held ([`HeadViews::with_cached_views`]; this order,
+    /// registry then slots, is the only one: the cache never takes the registry
+    /// lock), so neither another BEGIN nor a cache change can slip between the
+    /// classification and the insert; a change after it is seen by the next
+    /// BEGIN. Sessions do not consult these bytes when they open, so sessions
+    /// and transaction snapshots together stay under about twice
     /// `global_bytes`: bounded, which is the point, without changing the
     /// session registry.
     fn tx_open(&self, tx_id: &str, tx: Tx, fresh: bool) -> Result<(), EhError> {
         let base = tx.base.clone();
         let namespace = tx.namespace.clone();
+        // Taken out only when inserted, so a refused one is dropped below,
+        // after both locks are released.
+        let mut pending = Some(tx);
         let admitted = (|| {
             let sessions = self.sessions.resident_bytes()?;
-            let cached = self.head_views.cached_views();
-            let registered = (|| {
-                let mut txs = self
-                    .txs
-                    .txs
-                    .lock()
-                    .map_err(|_| EhError::unavailable("transaction registry poisoned"))?;
-                if txs.len() >= MAX_OPEN_TXS {
-                    return Err(EhError::new(
-                        ErrorCode::Unavailable,
-                        format!(
-                            "{MAX_OPEN_TXS} transactions are already open; commit or roll back first"
-                        ),
-                    ));
-                }
+            let mut txs = self
+                .txs
+                .txs
+                .lock()
+                .map_err(|_| EhError::unavailable("transaction registry poisoned"))?;
+            if txs.len() >= MAX_OPEN_TXS {
+                return Err(EhError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "{MAX_OPEN_TXS} transactions are already open; commit or roll back first"
+                    ),
+                ));
+            }
+            // Lock order: registry (held), then slots (inside).
+            self.head_views.with_cached_views(|cached| {
                 if !fresh {
                     let open = || {
                         txs.values()
                             .map(|entry| (entry.namespace.as_str(), &*entry.base))
                     };
-                    let before = pinned_bytes(open(), &cached);
-                    let after = pinned_bytes(open().chain([(namespace.as_str(), &*base)]), &cached);
-                    let total = sessions.saturating_add(after);
-                    if after > before && total > self.global_bytes {
-                        return Err(EhError::new(
-                            ErrorCode::MemoryBudgetExceeded,
-                            format!(
-                                "transaction snapshot of {namespace} needs {} bytes: it is not \
-                                 the namespace's cached head view (over [budgets] \
-                                 per_session_bytes), so this BEGIN would pin a copy of the \
-                                 whole graph, and {} of [budgets] global_bytes {} are in use \
-                                 by sessions and open transactions; commit or roll back open \
-                                 transactions, or raise the budgets",
-                                after - before,
-                                sessions.saturating_add(before),
-                                self.global_bytes
-                            ),
+                    let before = pinned_bytes(open(), cached);
+                    let after = pinned_bytes(open().chain([(namespace.as_str(), &*base)]), cached);
+                    let in_use = sessions.saturating_add(before);
+                    let over = in_use > self.global_bytes;
+                    if over
+                        || (after > before && sessions.saturating_add(after) > self.global_bytes)
+                    {
+                        let cached_here = cached
+                            .get(&namespace)
+                            .is_some_and(|view| view.shares_base(&base));
+                        return Err(budget_refusal(
+                            &namespace,
+                            sessions,
+                            before,
+                            after - before,
+                            cached_here,
+                            self.global_bytes,
                         ));
                     }
                 }
-                txs.insert(
-                    tx_id.to_string(),
-                    TxEntry {
-                        tx: Arc::new(Mutex::new(tx)),
-                        namespace: namespace.clone(),
-                        base: base.clone(),
-                    },
-                );
+                if let Some(tx) = pending.take() {
+                    txs.insert(
+                        tx_id.to_string(),
+                        TxEntry {
+                            tx: Arc::new(Mutex::new(tx)),
+                            namespace: namespace.clone(),
+                            base: base.clone(),
+                        },
+                    );
+                }
                 Ok(())
-            })();
-            self.release_views(cached);
-            registered
+            })
         })();
+        // Both locks are released here. A refused transaction (and its clone
+        // of the snapshot) is gone: an uncached view's drop goes off the
+        // request thread.
+        drop(pending);
         if admitted.is_err() {
-            // The refused transaction (and its clone of the snapshot) is gone:
-            // an uncached view's drop goes off the request thread.
             self.head_views.release(base);
         }
         admitted

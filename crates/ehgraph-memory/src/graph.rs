@@ -514,6 +514,24 @@ impl SessionGraph {
         Arc::ptr_eq(&self.base, &other.base)
     }
 
+    /// Whether `self` and `other` hold the very same delta allocation. Each
+    /// [`SessionGraph::advance`] copies the delta, so views at different
+    /// versions on one base hold distinct deltas, each its own memory.
+    pub fn shares_delta(&self, other: &SessionGraph) -> bool {
+        Arc::ptr_eq(&self.delta, &other.delta)
+    }
+
+    /// Estimated resident bytes of the flat base alone (shared by every view
+    /// on it); `resident_bytes` is this plus [`SessionGraph::delta_bytes`].
+    pub fn base_bytes(&self) -> u64 {
+        self.base.bytes
+    }
+
+    /// Estimated resident bytes of this view's own delta.
+    pub fn delta_bytes(&self) -> u64 {
+        self.delta.bytes
+    }
+
     /// Elements (nodes plus edges) changed after the base.
     pub fn delta_len(&self) -> usize {
         self.delta.len()

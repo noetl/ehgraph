@@ -98,6 +98,18 @@ pub struct TxRequest {
     pub ts_ms: i64,
 }
 
+/// What the store keeps about a namespace's head, read in O(1) (see
+/// [`Store::head_footprint`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadFootprint {
+    pub version: u64,
+    pub nodes: u64,
+    pub edges: u64,
+    /// Estimated resident bytes of the materialized graph, as in
+    /// [`NsSummary::graph_bytes`].
+    pub graph_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NsSummary {
     pub namespace: String,
@@ -894,6 +906,24 @@ impl Store {
             )));
         }
         materialize_to(&self.cfg, namespace, &ns.manifest, version)
+    }
+
+    /// The head version of `namespace`, its element counts and the estimated
+    /// resident bytes of its graph, read together under the store lock in O(1)
+    /// (the same values [`Self::summaries`] reports). Lets a caller size a copy
+    /// of the head before making it. Read-only.
+    pub fn head_footprint(&self, namespace: &str) -> Result<HeadFootprint, EhError> {
+        let inner = self.lock()?;
+        let ns = inner
+            .namespaces
+            .get(namespace)
+            .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
+        Ok(HeadFootprint {
+            version: ns.head,
+            nodes: ns.graph.nodes.len() as u64,
+            edges: ns.graph.edges.len() as u64,
+            graph_bytes: ns.graph_bytes,
+        })
     }
 
     /// Run `f` on the live graph at head, under the store lock, without copying it.

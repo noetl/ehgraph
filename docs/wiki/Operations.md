@@ -166,12 +166,15 @@ An instance holds three kinds of memory:
 |---|---|---|
 | Materialized graph, every namespace, always resident | `[budgets] resident_graph_bytes` | A growing write is refused with `MEMORY_BUDGET_EXCEEDED` before it is logged. Writes that don't grow it, and opening, are never refused. |
 | Sessions (Arrow batches) | `global_bytes`, `per_session_bytes` | Ended sessions are evicted first, then the open fails with `MEMORY_BUDGET_EXCEEDED` |
+| Head views (one cached query view per namespace, for sessionless reads) | `per_session_bytes` each | Not cached: each sessionless read or Cypher write builds a temporary copy (`ehgraph_head_view_uncached_total`, a warning per namespace at most once a minute) |
 | Idempotency keys | `[store] idempotency_max_keys` | The oldest keys are forgotten (C23) |
 
 Defaults:
 
 - **Standalone:** 256 MiB for sessions in total, 64 MiB per session, and an unlimited graph.
 - **Embedded:** derived from the host's limit (see the Embedding page). Open refuses budgets that would take more than half the host.
+
+A session's or head view's size counts all the memory it holds: the elements with their strings and properties, the Arrow batches, the id indexes and the CSR (noetl/ehgraph#43). Earlier builds counted only the Arrow batches, ids and CSR, about 15x less, so graphs that used to fit `per_session_bytes` may not now. A view usually takes 0.7–1.3x the namespace's `ehgraph_resident_graph_bytes`, so size `per_session_bytes` from that. A namespace whose view does not fit is still served, just without a cached view (see Performance).
 
 Measured resident sizes come from `ehgraph-store/tests/resident_bytes.rs`, which counts allocations and checks that the estimates stay within 25%. The figures are requested heap; budget about 20% more for allocator overhead.
 

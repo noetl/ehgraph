@@ -330,7 +330,16 @@ impl Node {
     /// the id-keyed map, the id key, and every heap string and property.
     pub fn approx_bytes(&self) -> u64 {
         LARGE_MAP_FACTOR * (std::mem::size_of::<String>() + std::mem::size_of::<Node>()) as u64
-            + 2 * heap(&self.id)
+            + heap(&self.id)
+            + self.heap_bytes()
+    }
+
+    /// Estimated heap bytes this node owns, not counting its own inline
+    /// `size_of::<Node>()`: every string and the property map with its keys and
+    /// values. No share of any container holding it (unlike
+    /// [`Node::approx_bytes`]), so a caller adds its own container's cost.
+    pub fn heap_bytes(&self) -> u64 {
+        heap(&self.id)
             + heap(&self.type_name)
             + opt_heap(&self.origin)
             + heap(&self.source)
@@ -346,17 +355,25 @@ impl Edge {
     pub fn approx_bytes(&self) -> u64 {
         let string = std::mem::size_of::<String>() as u64;
         let element = LARGE_MAP_FACTOR * (string + std::mem::size_of::<Edge>() as u64)
-            + 2 * heap(&self.id)
+            + heap(&self.id)
+            + self.heap_bytes();
+        let ids = 2 * (string + heap(&self.id)) * 3 / 2;
+        let endpoint_keys = 2 * (2 * string) + heap(&self.src) + heap(&self.dst);
+        element + ids + endpoint_keys
+    }
+
+    /// Estimated heap bytes this edge owns, not counting its own inline
+    /// `size_of::<Edge>()`: as for [`Node::heap_bytes`] (no map or adjacency
+    /// share), with the endpoint ids.
+    pub fn heap_bytes(&self) -> u64 {
+        heap(&self.id)
             + heap(&self.src)
             + heap(&self.dst)
             + heap(&self.type_name)
             + opt_heap(&self.origin)
             + heap(&self.source)
             + heap(&self.execution_id)
-            + props_bytes(&self.props);
-        let ids = 2 * (string + heap(&self.id)) * 3 / 2;
-        let endpoint_keys = 2 * (2 * string) + heap(&self.src) + heap(&self.dst);
-        element + ids + endpoint_keys
+            + props_bytes(&self.props)
     }
 }
 

@@ -222,6 +222,11 @@ async fn cypher_writes_advance_the_view_instead_of_rebuilding_it() {
     assert!(rebuilds_end <= rebuilds + 1, "{rebuilds} -> {rebuilds_end}");
     until_compactions_idle(&h.graph).await;
     assert!(metric(&h.graph, "ehgraph_head_view_compactions_total{") >= 1);
+    assert_eq!(
+        metric(&h.graph, "ehgraph_head_view_uncached_total{"),
+        0,
+        "a view within the budget is always cached"
+    );
 }
 
 /// Background compaction keeps a namespace under steady distinct writes off the
@@ -631,6 +636,7 @@ async fn a_view_over_the_per_session_budget_is_served_but_not_cached() {
     let app = &h.app;
     cypher(app, "CREATE (:T {id: 'a', n: 0})", json!({})).await;
     let (before, _, _) = counters(&h.graph);
+    let uncached_before = metric(&h.graph, "ehgraph_head_view_uncached_total{");
     for i in 1..=5 {
         cypher(app, "MATCH (t:T {id: 'a'}) SET t.n = $n", json!({"n": i})).await;
         assert_eq!(
@@ -648,5 +654,11 @@ async fn a_view_over_the_per_session_budget_is_served_but_not_cached() {
     assert!(
         after >= before + 10,
         "every write and read rebuilt: {before} -> {after}"
+    );
+    // Predicted over the budget before building: each rebuild served uncached.
+    let uncached = metric(&h.graph, "ehgraph_head_view_uncached_total{");
+    assert!(
+        uncached >= uncached_before + 10,
+        "served uncached: {uncached_before} -> {uncached}"
     );
 }

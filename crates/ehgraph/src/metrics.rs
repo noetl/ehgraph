@@ -87,6 +87,10 @@ pub fn render(engine: &Engine, mode: &str) -> String {
             "ehgraph_head_view_rebuilds_coalesced_total",
             engine.head_views.rebuilds_coalesced(),
         ),
+        (
+            "ehgraph_head_view_uncached_total",
+            engine.head_views.uncached(),
+        ),
     ] {
         out.push_str(&format!("# TYPE {name} counter\n"));
         out.push_str(&format!(

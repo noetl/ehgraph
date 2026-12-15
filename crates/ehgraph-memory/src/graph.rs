@@ -11,6 +11,32 @@ use ehgraph_store::{
 };
 use serde::Serialize;
 
+/// Estimated bytes of one Arrow batch's schema, fields and array handles (a
+/// few small allocations each, independent of the row count).
+const ARROW_SCHEMA_BYTES: u64 = 2048;
+
+/// Allocator overhead added on top of the requested bytes a base counts, in
+/// percent: see `Base::estimate_bytes`. Modeling glibc's chunking in
+/// `tests/view_bytes.rs` puts real use 15–35% over the requested bytes (most for
+/// many short strings); 8% moves the estimate toward that while keeping it within
+/// the test's 1.25x ceiling over requested bytes for property-heavy graphs, whose
+/// property maps the element estimate already overcounts a little.
+const ALLOCATOR_OVERHEAD_PERCENT: u64 = 8;
+
+/// Arrow bytes per node row that do not depend on its strings: six `Utf8`
+/// offsets (4 bytes each), four 8-byte columns, the `active` bit and the
+/// `origin` validity bit, and an empty `props_json` (`{}`).
+const ARROW_NODE_ROW_BYTES: u64 = 6 * 4 + 4 * 8 + 1 + 2;
+/// The same per edge row: eight `Utf8` offsets.
+const ARROW_EDGE_ROW_BYTES: u64 = 8 * 4 + 4 * 8 + 1 + 2;
+
+/// Scale applied last by [`SessionGraph::estimate_from_store`], in percent:
+/// keeps the prediction under a built view's `resident_bytes` for every shape in
+/// `tests/view_bytes.rs`. Unscaled, graphs of many short-id edges come out a few
+/// percent over (the store charges several copies of each edge id, the view
+/// fewer, and the id lengths are not known here).
+const STORE_PREDICTION_PERCENT: u64 = 96;
+
 /// An immutable query view of one graph version.
 ///
 /// Two levels (noetl/ehgraph#36): a flat **base** (sorted elements, Arrow batches,
@@ -23,7 +49,10 @@ use serde::Serialize;
 #[derive(Debug, Clone)]
 pub struct SessionGraph {
     pub version: u64,
-    /// Estimated resident bytes: base plus delta.
+    /// Estimated resident bytes: base plus delta. The base counts every heap
+    /// allocation it owns (elements, Arrow batches, id indexes, CSR, dangling
+    /// set; see `Base::estimate_bytes`), checked against a counting allocator
+    /// by `tests/view_bytes.rs`.
     pub resident_bytes: u64,
     base_version: u64,
     base: Arc<Base>,
@@ -73,7 +102,64 @@ impl Delta {
     }
 }
 
+/// Heap bytes of a `hashbrown` table (std `HashMap` / `HashSet`) of `capacity`
+/// (as `capacity()` reports it) holding entries of `entry` bytes: its buckets
+/// (a power of two, at most 7/8 full) with one control byte each, plus one
+/// trailing control group. Entries' own heap is not included.
+fn table_bytes(capacity: usize, entry: usize) -> u64 {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = (capacity * 8 / 7).next_power_of_two();
+    (buckets * (entry + 1) + 16) as u64
+}
+
+/// Bytes the `Vec` heap allocation of `v` takes (its capacity, not its length).
+fn vec_bytes<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() * std::mem::size_of::<T>()) as u64
+}
+
 impl Base {
+    /// Estimated heap bytes this base retains (noetl/ehgraph#43), calibrated by
+    /// `tests/view_bytes.rs` against a counting allocator. Every owned
+    /// allocation is counted once:
+    /// - the `Arc<Base>` (and the view's empty `Arc<Delta>`) allocations;
+    /// - `nodes` / `edges` by capacity, plus each element's own heap
+    ///   ([`Node::heap_bytes`] / [`Edge::heap_bytes`]: strings and properties);
+    /// - the Arrow batches (their buffers and arrays), plus their schemas;
+    /// - both id indexes: hash buckets and each cloned id key;
+    /// - the four CSR vectors by capacity;
+    /// - the dangling-endpoint set: buckets and each cloned id.
+    ///
+    /// These are requested bytes. A real process also pays allocator rounding
+    /// and per-allocation headers (glibc: about 8 to 23 bytes per small
+    /// allocation, i.e. per string here), so RSS runs higher;
+    /// [`ALLOCATOR_OVERHEAD_PERCENT`] adds a modest share of that.
+    fn estimate_bytes(&self) -> u64 {
+        let string = std::mem::size_of::<String>();
+        let id_entry = std::mem::size_of::<(String, u32)>();
+        let fixed = (std::mem::size_of::<Base>() + 16) as u64
+            + (std::mem::size_of::<Delta>() + 16) as u64
+            + 2 * ARROW_SCHEMA_BYTES;
+        let elements = vec_bytes(&self.nodes)
+            + self.nodes.iter().map(Node::heap_bytes).sum::<u64>()
+            + vec_bytes(&self.edges)
+            + self.edges.iter().map(Edge::heap_bytes).sum::<u64>();
+        let arrow = batch_memory_size(&self.node_batch) + batch_memory_size(&self.edge_batch);
+        let indexes = table_bytes(self.node_index.capacity(), id_entry)
+            + self.node_index.keys().map(|k| k.len() as u64).sum::<u64>()
+            + table_bytes(self.edge_index.capacity(), id_entry)
+            + self.edge_index.keys().map(|k| k.len() as u64).sum::<u64>();
+        let csr = vec_bytes(&self.out_offsets)
+            + vec_bytes(&self.out_edges)
+            + vec_bytes(&self.in_offsets)
+            + vec_bytes(&self.in_edges);
+        let dangling = table_bytes(self.dangling.capacity(), string)
+            + self.dangling.iter().map(|id| id.len() as u64).sum::<u64>();
+        let requested = fixed + elements + arrow + indexes + csr + dangling;
+        requested + requested * ALLOCATOR_OVERHEAD_PERCENT / 100
+    }
+
     fn node(&self, id: &str) -> Option<&Node> {
         self.node_index
             .get(id)
@@ -158,6 +244,55 @@ impl SessionGraph {
             return Err(EhError::invalid("edge list is not sorted by unique id"));
         }
         Self::from_sorted(version, nodes, edges)
+    }
+
+    /// Predicted `resident_bytes` of the flat view of a graph of `nodes` nodes and
+    /// `edges` edges that the store estimates at `graph_bytes` (the sum of
+    /// [`Node::approx_bytes`] and [`Edge::approx_bytes`], which
+    /// `ehgraph_store::Store::head_footprint` reports), without building it: O(1).
+    ///
+    /// The store's estimate is each element's own heap (strings and properties,
+    /// the [`Node::heap_bytes`] / [`Edge::heap_bytes`] a view holds too) plus a
+    /// per-element share of its maps that depends only on the element type.
+    /// Subtracting that share leaves the heap; the view then adds what it holds
+    /// per element on top: the inline element, the id-index bucket, the CSR and
+    /// the Arrow columns that do not depend on the strings. The Arrow copies of
+    /// the strings and the property JSON are not predicted (their size is not
+    /// known here), which keeps the prediction low: 0.7x–1.0x of the built view
+    /// for the shapes in `tests/view_bytes.rs`. So a caller that skips a build
+    /// when the prediction is over its budget does not skip a view that would
+    /// have fit; the built view's `resident_bytes` stays the final check.
+    pub fn estimate_from_store(graph_bytes: u64, nodes: u64, edges: u64) -> u64 {
+        let string = std::mem::size_of::<String>() as u64;
+        let node = std::mem::size_of::<Node>() as u64;
+        let edge = std::mem::size_of::<Edge>() as u64;
+        // The store's per-element map share (see `Node::approx_bytes` and
+        // `Edge::approx_bytes`), without the parts that scale with id length.
+        let store_node = 2 * (string + node);
+        let store_edge = 2 * (string + edge) + 3 * string + 4 * string;
+        let heap = graph_bytes.saturating_sub(
+            nodes
+                .saturating_mul(store_node)
+                .saturating_add(edges.saturating_mul(store_edge)),
+        );
+        let id_entry = std::mem::size_of::<(String, u32)>();
+        // Capped so the bucket arithmetic cannot overflow (no real graph is near).
+        let to_usize = |n: u64| usize::try_from(n.min(1 << 40)).unwrap_or(1 << 30);
+        let indexes = table_bytes(to_usize(nodes), id_entry)
+            .saturating_add(table_bytes(to_usize(edges), id_entry));
+        let u32_bytes = std::mem::size_of::<u32>() as u64;
+        let csr = (2 * u32_bytes)
+            .saturating_mul(nodes.saturating_add(1))
+            .saturating_add((2 * u32_bytes).saturating_mul(edges));
+        let rows = nodes
+            .saturating_mul(node + ARROW_NODE_ROW_BYTES)
+            .saturating_add(edges.saturating_mul(edge + ARROW_EDGE_ROW_BYTES));
+        let requested = heap
+            .saturating_add(indexes)
+            .saturating_add(csr)
+            .saturating_add(rows);
+        let with_overhead = requested.saturating_add(requested / 100 * ALLOCATOR_OVERHEAD_PERCENT);
+        with_overhead / 100 * STORE_PREDICTION_PERCENT
     }
 
     /// This view rebuilt as a flat base with an empty delta, at the same version.
@@ -321,31 +456,26 @@ impl SessionGraph {
         let Some((in_offsets, in_edges)) = csr_unless(&in_lists, cancelled) else {
             return Ok(None);
         };
-        let arrow_bytes = batch_memory_size(&node_batch) + batch_memory_size(&edge_batch);
-        let id_bytes = nodes.iter().map(|n| n.id.len() as u64).sum::<u64>()
-            + edges.iter().map(|e| e.id.len() as u64).sum::<u64>();
-        let csr_bytes = ((out_edges.len() + in_edges.len() + out_offsets.len() + in_offsets.len())
-            * std::mem::size_of::<u32>()) as u64;
-        let dangling_bytes = dangling.iter().map(|id| id.len() as u64 + 32).sum::<u64>();
-        let resident_bytes = arrow_bytes + id_bytes + csr_bytes + dangling_bytes + 64;
+        let mut base = Base {
+            nodes,
+            edges,
+            node_batch,
+            edge_batch,
+            node_index,
+            edge_index,
+            out_offsets,
+            out_edges,
+            in_offsets,
+            in_edges,
+            dangling,
+            bytes: 0,
+        };
+        base.bytes = base.estimate_bytes();
         Ok(Some(Self {
             version,
-            resident_bytes,
+            resident_bytes: base.bytes,
             base_version: version,
-            base: Arc::new(Base {
-                nodes,
-                edges,
-                node_batch,
-                edge_batch,
-                node_index,
-                edge_index,
-                out_offsets,
-                out_edges,
-                in_offsets,
-                in_edges,
-                dangling,
-                bytes: resident_bytes,
-            }),
+            base: Arc::new(base),
             delta: Arc::new(Delta::default()),
         }))
     }

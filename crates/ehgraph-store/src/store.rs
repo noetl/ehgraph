@@ -183,6 +183,10 @@ pub struct VersionInfo {
     pub graph_version: u64,
     pub nodes: u64,
     pub edges: u64,
+    /// Estimated resident bytes of the materialized graph at this version
+    /// (`approx_bytes` of every element): the same measure as the
+    /// `resident_graph_bytes` budget and metric and [`NsSummary::graph_bytes`].
+    /// Not the on-disk snapshot size, which is [`SnapshotInfo::bytes`].
     pub bytes: u64,
     pub snapshot: Option<SnapshotInfo>,
 }
@@ -987,34 +991,64 @@ impl Store {
         load_snapshot_graph(&self.cfg, namespace, &meta)
     }
 
+    /// Element counts, estimated resident bytes and the matching snapshot (if
+    /// any) of `namespace` at `version` (head when `None`).
+    ///
+    /// At head this reads the counters the store keeps (as
+    /// [`Self::head_footprint`] does) under one short lock: O(1) in graph size
+    /// (only the snapshot list is scanned), no copy of the graph. An older
+    /// version is materialized from snapshots and the change log (as
+    /// [`Self::graph_at`]), measured by reference outside the lock, and dropped
+    /// (noetl/ehgraph#43).
     pub fn version_info(
         &self,
         namespace: &str,
         version: Option<u64>,
     ) -> Result<VersionInfo, EhError> {
-        let graph = self.graph_at(namespace, version)?;
+        let older = {
+            let inner = self.lock()?;
+            let ns = inner
+                .namespaces
+                .get(namespace)
+                .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
+            let version = version.unwrap_or(ns.head);
+            if version > ns.head {
+                return Err(EhError::invalid(format!(
+                    "version {version} is past head {}",
+                    ns.head
+                )));
+            }
+            if version == ns.head {
+                return Ok(VersionInfo {
+                    graph_version: ns.head,
+                    nodes: ns.graph.nodes.len() as u64,
+                    edges: ns.graph.edges.len() as u64,
+                    bytes: ns.graph_bytes,
+                    snapshot: snapshot_info_at(namespace, ns, ns.head),
+                });
+            }
+            version
+        };
+        // Below head: the head only moves forward, so `older` stays below it and
+        // `graph_at` materializes it (with its own floor and existence checks).
+        let graph = self.graph_at(namespace, Some(older))?;
+        let info = VersionInfo {
+            graph_version: graph.version,
+            nodes: graph.nodes.len() as u64,
+            edges: graph.edges.len() as u64,
+            bytes: graph_resident_bytes(&graph),
+            snapshot: None,
+        };
+        drop(graph);
+        // Relocked only to look up the snapshot: the manifest may have changed.
         let inner = self.lock()?;
         let ns = inner
             .namespaces
             .get(namespace)
             .ok_or_else(|| EhError::not_found(format!("namespace {namespace} not found")))?;
-        let snapshot = ns
-            .manifest
-            .snapshots
-            .iter()
-            .rev()
-            .find(|snap| snap.graph_version == graph.version)
-            .map(|snap| to_info(namespace, snap));
-        let nodes = nodes_to_batch(&graph.node_list())?;
-        let edges = edges_to_batch(&graph.edge_list())?;
-        let bytes = crate::arrow_batch::batch_memory_size(&nodes)
-            + crate::arrow_batch::batch_memory_size(&edges);
         Ok(VersionInfo {
-            graph_version: graph.version,
-            nodes: graph.nodes.len() as u64,
-            edges: graph.edges.len() as u64,
-            bytes,
-            snapshot,
+            snapshot: snapshot_info_at(namespace, ns, info.graph_version),
+            ..info
         })
     }
 
@@ -2120,6 +2154,16 @@ fn snapshot_by_id(
         .find(|snap| snap.snapshot_id == snapshot_id)
         .map(|snap| to_info(namespace, snap))
         .ok_or_else(|| EhError::not_found(format!("snapshot {snapshot_id} not found")))
+}
+
+/// The most recent snapshot of `ns` taken at exactly `version`, if any.
+fn snapshot_info_at(namespace: &str, ns: &Namespace, version: u64) -> Option<SnapshotInfo> {
+    ns.manifest
+        .snapshots
+        .iter()
+        .rev()
+        .find(|snap| snap.graph_version == version)
+        .map(|snap| to_info(namespace, snap))
 }
 
 fn to_info(namespace: &str, snap: &SnapshotMeta) -> SnapshotInfo {

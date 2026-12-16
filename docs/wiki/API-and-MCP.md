@@ -63,7 +63,7 @@ Read tools take `namespace` and either `graph_session_id` or `version`. With a s
 | `graph.neighbors` | `node_id`, `direction` (`out`, `in`, `both`), optional `edge_type`. |
 | `graph.subgraph` | Directed k-hop from `seeds`. Optional `edge_types` and `max_nodes`. |
 | `graph.path` | Directed shortest path from `src` to `dst`. |
-| `graph.snapshot.info` | Counts at a version. |
+| `graph.snapshot.info` | Counts and estimated resident `bytes` at a version (head by default), plus the snapshot taken at that version, if any. O(1) in graph size at head (the snapshot list is scanned), no graph copy; an older version is rebuilt from snapshots and the log. |
 | `graph.session.open` | `owner`, `scope`, optional `version` and `idle_timeout_s`. |
 | `graph.session.refresh` | Swap in the head, or `to_version`. |
 | `graph.session.close` | Release. Later reads return `SESSION_EXPIRED`. |

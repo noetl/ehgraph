@@ -1,0 +1,45 @@
+# Local PoC: one warm tenant container with the snapshot directory mounted read-only.
+# Works with `docker compose` and `podman compose` / podman-compose (rootless).
+#   python build_snapshot.py --src <dataset dir>     # creates ./snapshots/tenant-m/{v1,v2}
+#   docker compose up --build -d                     # or: podman compose up --build -d
+#   python3 test_e2e.py --base-url http://127.0.0.1:${HOST_PORT:-8080} --runtime docker
+#   docker compose down
+# Overrides: HOST_PORT=18080, SNAPSHOT_HOST_DIR=/path/to/snapshots.
+# Snapshot files must be world-readable (build_snapshot.py does this): the container runs
+# as uid 10001, which under rootless Podman maps to a subuid, not to your host user.
+services:
+  tenant-graph:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tenant-graph-poc:0.1.0
+    container_name: tenant-graph-poc
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8080}:8080"   # no auth on this API: loopback only
+    environment:
+      SNAPSHOT_ROOT: /snapshots
+      MAX_ROWS: "10000"
+      POLARS_MAX_THREADS: "2"   # match the CPU limit so RSS/latency are comparable across hosts
+      DUCKDB_THREADS: "2"
+    volumes:
+      # ro: snapshots are immutable; z: SELinux relabel (no-op where SELinux is off)
+      - ${SNAPSHOT_HOST_DIR:-./snapshots}:/snapshots:ro,z
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    # Same as the Dockerfile HEALTHCHECK, declared here so Podman Compose gets it even when
+    # the image was built in OCI format (which drops HEALTHCHECK).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/v1/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+    restart: "no"

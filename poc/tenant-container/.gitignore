@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+snapshots/
+results/
+e2e_results*.json
+*.log
+*.pid

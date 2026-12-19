@@ -1,5 +1,7 @@
 # Server dialect (noetl/server >= 3.166.0, noetl/worker >= 6.19.2). T016 (C25 follow-up):
-# a contract walk through `kind: mcp` steps. The executable copy of this walk is
+# a contract walk through `kind: mcp` steps that calls every tool listed in
+# specs/001-ehgraph-mvp/contracts/graphdb.md (SC-007; crates/ehgraph/tests/deploy_manifests.rs
+# checks the coverage). The executable copy of this walk is
 # crates/ehgraph-server/tests/contract.rs; this playbook is not run in ehgraph CI.
 #
 # `kind: mcp` is gated: the server must run with NOETL_TOOL_KIND_MCP=true or it refuses
@@ -12,15 +14,47 @@
 #       '{path: "automation/agents/ehgraph/contract/graph_tools", workload: {mcp_resource: $r}}')"
 #
 # The bearer token comes from the NoETL credential named by workload.credential, which
-# needs a read/write grant on workload.namespace in the instance config.
+# needs a read/write grant on workload.namespace in the instance config. No step needs
+# more: graph.instance.info only needs a known token, and graph.session.list and
+# graph.backup.status are filtered to workload.namespace.
+#
+# Assertions: every step sets `on_provider_error: fail`, so an `ok: false` envelope (MCP
+# `isError`) or a JSON-RPC error fails the step. With NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true
+# on the pool, the execution then ends FAILED (docs/wiki/Operations.md).
+#
+# Re-runs: the elements use fixed `contract:*` ids in workload.namespace. A re-run upserts
+# the same content (a no-op, or a reactivation of `contract:retired`) and deactivates
+# `contract:retired` again, so the namespace does not grow. graph.snapshot.create writes
+# one snapshot per run; the store's snapshot retention bounds them. The session is closed
+# at the end, and it is opened with a short idle timeout so it expires on its own if a
+# later step fails.
+#
+# Session id: session_info, session_refresh and session_close read the graph_session_id
+# that session_open returned with
+#   '{{ (session_open.text | fromjson).data.graph_session_id }}'
+# The server exposes an earlier step's tool data at the top level under the step name
+# (orchestrate-core build_context). For `kind: mcp` that data is the noetl-tools McpTool
+# result {status, server, endpoint, method, tool, arguments, text, result, initialize},
+# not the ehgraph envelope. ehgraph sends the envelope as JSON text in
+# result.content[0].text, and McpTool copies that text to `text`, so the expression
+# parses `text` and reads data.graph_session_id. `{{ session_open.data.graph_session_id }}`
+# does not work: `.data` is the same McpTool map again, so it renders empty and ehgraph
+# gets graph_session_id: null. This was checked offline against the server's
+# orchestrate-core (noetl/server, same build_context and renderer the command builder
+# uses), not yet on a running NoETL. If session_open has no `text`, or the text is not
+# JSON, the server's fromjson raises a template error when it builds the step's command,
+# so the step is never sent. Step names here must not shadow context keys (workload, steps,
+# execution_id, or any workload key), because a step result replaces the key of the same
+# name.
 apiVersion: noetl.io/v2
 kind: Playbook
 metadata:
   name: ehgraph_contract_graph_tools
   path: automation/agents/ehgraph/contract/graph_tools
   description: |
-    Contract walk of tools in specs/001-ehgraph-mvp/contracts/graphdb.md against one
-    ehgraph instance over MCP JSON-RPC: upsert, read back, open a session.
+    Contract walk of every tool in specs/001-ehgraph-mvp/contracts/graphdb.md against one
+    ehgraph instance over MCP JSON-RPC: write, read back (head and point reads), snapshot,
+    instance and backup info, then a session (open, list, info, refresh, close).
   agent: true
   capabilities: [ehgraph, mcp]
 workload:
@@ -40,6 +74,7 @@ workflow:
       arcs:
         - step: upsert
   - step: upsert
+    desc: Write a small fixed topology (site, two switches, a node to retire later).
     tool:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
@@ -54,16 +89,42 @@ workflow:
         source: contract
         # A bare '{{ execution_id }}' renders as a number; ehgraph wants a string.
         execution_id: 'contract-{{ execution_id }}'
+        # A retry of this execution replays as a no-op.
+        idempotency_key: 'contract-{{ execution_id }}-upsert'
         nodes:
-          - id: device:sw1
+          - id: contract:site
+            type: Site
+            props:
+              name: contract
+          - id: contract:sw1
             type: Device
-        edges: []
+            props:
+              role: switch
+              ports: 48
+          - id: contract:sw2
+            type: Device
+            props:
+              role: switch
+              ports: 24
+          - id: contract:retired
+            type: Device
+            props:
+              role: spare
+        edges:
+          - id: contract:site-sw1
+            src: contract:site
+            dst: contract:sw1
+            type: HAS_DEVICE
+          - id: contract:sw1-sw2
+            src: contract:sw1
+            dst: contract:sw2
+            type: CONNECTED_TO
     next:
       spec:
         mode: exclusive
       arcs:
-        - step: read
-  - step: read
+        - step: read_node
+  - step: read_node
     tool:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
@@ -75,13 +136,162 @@ workflow:
       auth: '{{ workload.credential }}'
       arguments:
         namespace: '{{ workload.namespace }}'
-        id: device:sw1
+        id: contract:sw1
     next:
       spec:
         mode: exclusive
       arcs:
-        - step: session
-  - step: session
+        - step: read_edge
+  - step: read_edge
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.edge
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        id: contract:sw1-sw2
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: query
+  - step: query
+    desc: Active switches with at least 24 ports (an equality and a range filter).
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.query
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        type: Device
+        props:
+          role: switch
+          ports:
+            gte: 24
+        active: true
+        limit: 10
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: neighbors
+  - step: neighbors
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.neighbors
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        node_id: contract:sw1
+        direction: both
+        limit: 10
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: subgraph
+  - step: subgraph
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.subgraph
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        seeds:
+          - contract:site
+        k: 2
+        edge_types:
+          - HAS_DEVICE
+          - CONNECTED_TO
+        max_nodes: 10
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: path
+  - step: path
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.path
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        src: contract:site
+        dst: contract:sw2
+        max_hops: 4
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: snapshot_create
+  - step: snapshot_create
+    desc: Snapshot only the contract elements (a k-hop scope), not the whole namespace.
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.snapshot.create
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        scope:
+          kind: khop
+          seeds:
+            - contract:site
+          k: 2
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: snapshot_info
+  - step: snapshot_info
+    desc: Counts and bytes at head.
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.snapshot.info
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session_open
+  - step: session_open
+    desc: Pin the contract k-hop scope at head; it expires after 300 s idle if not closed.
     tool:
       kind: mcp
       endpoint: '{{ workload.mcp_resource.spec.url }}'
@@ -95,7 +305,142 @@ workflow:
         namespace: '{{ workload.namespace }}'
         owner: contract
         scope:
-          kind: full
+          kind: khop
+          seeds:
+            - contract:site
+          k: 2
+        idle_timeout_s: 300
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session_list
+  - step: session_list
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.session.list
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        owner: contract
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: deactivate
+  - step: deactivate
+    desc: Retire one node by id; this writes a new version for session_refresh to move to.
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.deactivate
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+        ids:
+          - contract:retired
+        # A bare '{{ execution_id }}' renders as a number; ehgraph wants a string.
+        execution_id: 'contract-{{ execution_id }}'
+        idempotency_key: 'contract-{{ execution_id }}-deactivate'
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: backup_status
+  - step: backup_status
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.backup.status
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        namespace: '{{ workload.namespace }}'
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: instance_info
+  - step: instance_info
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.instance.info
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments: {}
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session_info
+  - step: session_info
+    desc: Describe the session opened by session_open.
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.session.info
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        # session_open's envelope is JSON text in `text`; see the header.
+        graph_session_id: '{{ (session_open.text | fromjson).data.graph_session_id }}'
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session_refresh
+  - step: session_refresh
+    desc: Swap the session to head (after deactivate).
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.session.refresh
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        # session_open's envelope is JSON text in `text`; see the header.
+        graph_session_id: '{{ (session_open.text | fromjson).data.graph_session_id }}'
+    next:
+      spec:
+        mode: exclusive
+      arcs:
+        - step: session_close
+  - step: session_close
+    desc: Release the session.
+    tool:
+      kind: mcp
+      endpoint: '{{ workload.mcp_resource.spec.url }}'
+      method: tools/call
+      # A JSON-RPC error or an MCP isError result fails the step (the default is to continue).
+      on_provider_error: fail
+      tool: graph.session.close
+      # Keychain alias: the worker looks it up and sends its token as a bearer header.
+      auth: '{{ workload.credential }}'
+      arguments:
+        # session_open's envelope is JSON text in `text`; see the header.
+        graph_session_id: '{{ (session_open.text | fromjson).data.graph_session_id }}'
     next:
       spec:
         mode: exclusive

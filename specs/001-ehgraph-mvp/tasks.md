@@ -78,10 +78,18 @@ Format: `[ID] [P?] [Story] Description`. `[P]` marks tasks that can run in paral
   - noetl/ehgraph#9: `contract/graph_tools.yaml` is ported to the Rust server dialect
     (`kind: mcp` with `endpoint`, needs `NOETL_TOOL_KIND_MCP=true`). Run on local kind on
     2026-12-05 (docs/wiki/Lifecycle-E2E-Kind.md, "Verified run"): runbook step 12 passed,
-    three `tools/call` results `ok: true`. Still open: T016 and SC-007 require every tool
-    in contracts/graphdb.md, but the playbook calls only `graph.upsert`, `graph.node` and
-    `graph.session.open`. The automated noetl/e2e check is tracked in
-    noetl/ehgraph#30.
+    three `tools/call` results `ok: true` (`graph.upsert`, `graph.node`,
+    `graph.session.open`).
+  - noetl/ehgraph#30: the playbook now calls every tool in contracts/graphdb.md (17),
+    checked statically by `contract_playbook_calls_every_graphdb_tool` in
+    `crates/ehgraph/tests/deploy_manifests.rs`. The session info/refresh/close steps read
+    the session id with `{{ (session_open.text | fromjson).data.graph_session_id }}`. The
+    McpTool result has no `graph_session_id` key; ehgraph's envelope is JSON text in
+    `text`. This was checked offline against the NoETL server's orchestrate-core
+    (`build_context` plus the renderer the command builder uses): it renders the id, and
+    the earlier `session_open.data.graph_session_id` renders null. Still open: the expanded
+    playbook has not run on NoETL yet, and the CLI local runtime's step-result context
+    was not checked. The automated noetl/e2e check is tracked in noetl/ehgraph#30.
 
 ## Phase 5: User Story 3 — session-scoped shared-memory graph (P1)
 

@@ -938,6 +938,65 @@ fn contract_mcp_steps_fail_on_provider_errors() {
     );
 }
 
+/// The tools named in the first column of a tool table in contracts/graphdb.md
+/// (`| \`graph.node\` / \`graph.edge\` | ...` names two).
+fn graphdb_contract_tools() -> BTreeSet<String> {
+    let doc = read("specs/001-ehgraph-mvp/contracts/graphdb.md");
+    let mut out = BTreeSet::new();
+    for line in doc.lines() {
+        let Some(first) = line
+            .strip_prefix('|')
+            .and_then(|rest| rest.split('|').next())
+        else {
+            continue;
+        };
+        for name in first.split('`').skip(1).step_by(2) {
+            if name.starts_with("graph.") {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// T016 / SC-007: the contract playbook calls every tool in contracts/graphdb.md, and
+/// only tools that are in the contract and served by the instance (noetl/ehgraph#30).
+#[test]
+fn contract_playbook_calls_every_graphdb_tool() {
+    let documented = graphdb_contract_tools();
+    assert!(
+        documented.len() >= 17,
+        "contracts/graphdb.md tool tables not found: {documented:?}"
+    );
+    let text = read("playbooks/automation/agents/ehgraph/contract/graph_tools.yaml");
+    let called: BTreeSet<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("      tool: "))
+        .map(|t| t.trim().to_string())
+        .collect();
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("      tool: "))
+            .count(),
+        text.matches("      kind: mcp\n").count(),
+        "every kind: mcp step names one tool"
+    );
+    let missing: Vec<_> = documented.difference(&called).collect();
+    assert!(missing.is_empty(), "contract playbook skips {missing:?}");
+    let extra: Vec<_> = called.difference(&documented).collect();
+    assert!(
+        extra.is_empty(),
+        "contract playbook calls tools outside contracts/graphdb.md: {extra:?}"
+    );
+    let served: BTreeSet<&str> = ehgraph_api::tool_specs().iter().map(|s| s.name).collect();
+    for tool in &called {
+        assert!(
+            served.contains(tool.as_str()),
+            "{tool} is not in tools/list"
+        );
+    }
+}
+
 /// The credential names the playbooks expect an operator to register in NoETL.
 #[test]
 fn playbooks_use_the_documented_credential_names() {

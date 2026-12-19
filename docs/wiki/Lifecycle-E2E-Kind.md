@@ -68,7 +68,7 @@ Watch each execution until it is terminal (`noetl status <id> --json`, or the GU
 | 9 | the same five with a hand-edited network resource: `spec.deployment.domain: noetl-cluster`, or `mode: Embedded`, or `metadata.name: noetl`, or `namespace: noetl` | the same refusal |
 | 10 | `run automation/agents/ehgraph/ops/backup network` (credential `ehgraph_admin` registered as a bearer token with an operator grant) | COMPLETED, `graph.backup.status` lag 0 |
 | 11 | with the claim of a throwaway instance deleted (scale to 0, `kubectl delete pvc data-ehgraph-network-0 -n ehgraph`): `run automation/agents/ehgraph/ops/restore network ehgraph-ops` with `workload.confirm: restore-network` added | COMPLETED. An empty claim is created, the restore Job completes, the pod comes back at the backed-up `graph_version`. Without `confirm`: FAILED exit 2, nothing scaled. With the claim still holding data: the Job FAILS with "not empty", the StatefulSet stays at 0 and the data is intact |
-| 12 | `run automation/agents/ehgraph/contract/graph_tools network` (credential `ehgraph_contract`, grant on `lab`) | COMPLETED, three `tools/call` results with `ok: true`; a wrong token must FAIL the step |
+| 12 | `run automation/agents/ehgraph/contract/graph_tools network` (credential `ehgraph_contract`, grant on `lab`) | COMPLETED, one `tools/call` result with `ok: true` per tool in contracts/graphdb.md (17 steps; the 2026-12-05 run had three); a wrong token must FAIL the step |
 | 13 | `run $L/undeploy network ehgraph-ops` | COMPLETED, StatefulSet and Service gone, PVC kept |
 
 ## Verified run (2026-12-05)

@@ -16,18 +16,29 @@ Lifecycle
   still open, health reports status "draining" when unclaimed (and counts its refs in
   active_snapshot_refs), and POST /v1/claim returns 409 even with ALLOW_TENANT_REUSE=1.
 
+Snapshot sources
+----------------
+* SNAPSHOT_SOURCE=local (default): snapshots are read in place from SNAPSHOT_ROOT.
+* SNAPSHOT_SOURCE=s3: claim/reload first pull and verify the version from an S3-compatible
+  object store (s3pull.py) into SNAPSHOT_CACHE_DIR/<tenant_id>/<version>/, then open it the
+  same way. snapshot_dir is refused (400); an optional manifest_sha256 pins the exact
+  manifest. Tenant binding and the 409 locks are enforced before any network call. A cached
+  version dir is deleted once no open snapshot uses it any more (after its handles and
+  in-flight requests are done); the cache dir is wiped at start-up.
+
 Endpoints
 ---------
 GET  /v1/health              status, tenant, snapshot version, RSS (MiB), open handles
 GET  /v1/status              alias of /v1/health
-POST /v1/claim               {tenant_id, snapshot_version | snapshot_dir}
+POST /v1/claim               {tenant_id, snapshot_version | snapshot_dir, manifest_sha256 (s3)}
 POST /v1/cypher              {query, params}  -> LadybugDB read-only openCypher
 POST /v1/sql                 {query, params}  -> DuckDB read-only OLAP over Parquet views
 GET  /v1/history/{entity_id} ?days=30         -> Polars lazy scan of history.parquet
-POST /v1/reload              {snapshot_version | snapshot_dir}  (default: v{seq+1})
+POST /v1/reload              {snapshot_version | snapshot_dir, manifest_sha256 (s3)}  (default: v{seq+1})
 POST /v1/release             close tenant state and return to idle (testing/ops)
 
-Runtime writes go only to TMPDIR (/tmp in the image); SNAPSHOT_ROOT may be read-only.
+Runtime writes go only to TMPDIR (/tmp in the image) and, in s3 mode, SNAPSHOT_CACHE_DIR;
+SNAPSHOT_ROOT may be read-only.
 """
 from __future__ import annotations
 
@@ -35,6 +46,7 @@ import base64
 import datetime as dt
 import decimal
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -55,10 +67,17 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+import s3pull
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tenant-graph")
 
 SNAPSHOT_ROOT = Path(os.environ.get("SNAPSHOT_ROOT", Path(__file__).resolve().parent / "snapshots")).resolve()
+SNAPSHOT_SOURCE = os.environ.get("SNAPSHOT_SOURCE", "local").strip().lower()
+if SNAPSHOT_SOURCE not in ("local", "s3"):
+    raise SystemExit("SNAPSHOT_SOURCE must be 'local' or 's3'")
+S3_MODE = SNAPSHOT_SOURCE == "s3"
+SNAPSHOT_CACHE_DIR = Path(os.environ.get("SNAPSHOT_CACHE_DIR", os.path.join(tempfile.gettempdir(), "snapcache")))
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "10000"))
 ALLOW_TENANT_REUSE = os.environ.get("ALLOW_TENANT_REUSE", "0") == "1"
 # Optional engine tuning (unset = engine defaults). Useful to make RSS comparable across hosts.
@@ -71,6 +90,20 @@ PROC = psutil.Process(os.getpid())
 REQUIRED_FILES = ("manifest.json", "graph.lbdb", "nodes.parquet", "edges.parquet", "history.parquet")
 # tenant ids and snapshot versions are single path components: no '/', no leading '.'.
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+if S3_MODE:
+    # The cache only ever holds versions opened by this process: anything left over (a previous
+    # run, a crash mid-fetch) is stale and is wiped before the first claim.
+    try:
+        _removed = s3pull.prepare_cache_dir(SNAPSHOT_CACHE_DIR)
+    except ValueError as _e:  # relative, broad (/, /tmp, /app, ...) or symlinked cache dir
+        raise SystemExit(f"unsafe SNAPSHOT_CACHE_DIR: {_e}")
+    SNAPSHOT_CACHE_DIR = SNAPSHOT_CACHE_DIR.resolve()
+    log.info("snapshot source s3: cache dir %s (removed %d stale entries)", SNAPSHOT_CACHE_DIR, _removed)
+    try:
+        s3pull.S3Config.from_env()
+    except s3pull.S3PullError as _e:  # messages never contain credentials or the endpoint URL
+        log.warning("S3 snapshot source is misconfigured, claims will fail with 503: %s", _e)
 
 app = FastAPI(title="Tenant Graph Container (LadybugDB + DuckDB + Polars)", version="0.1.0")
 
@@ -130,22 +163,25 @@ def check_name(kind: str, value: str | None) -> str:
     return value
 
 
-def resolve_snapshot_dir(tenant_id: str, snapshot_dir: str | None, snapshot_version: str | None) -> Path:
-    """Resolve and validate SNAPSHOT_ROOT/<tenant_id>/<version>. Any escape -> 400."""
+def resolve_snapshot_dir(tenant_id: str, snapshot_dir: str | None, snapshot_version: str | None,
+                         root: Path | None = None) -> Path:
+    """Resolve and validate <root>/<tenant_id>/<version> (root: SNAPSHOT_ROOT, or
+    SNAPSHOT_CACHE_DIR in s3 mode). Any escape -> 400."""
+    root = SNAPSHOT_ROOT if root is None else root
     check_name("tenant_id", tenant_id)
     try:
         # The tenant dir itself must resolve to exactly SNAPSHOT_ROOT/<tenant_id>: a symlinked
         # tenant dir pointing outside the root (or at another tenant's dir) is rejected, so a
         # matching <version> under the link target cannot pass the parent check below.
-        tenant_root = (SNAPSHOT_ROOT / tenant_id).resolve()
+        tenant_root = (root / tenant_id).resolve()
     except (ValueError, OSError) as e:
         raise HTTPException(400, f"invalid tenant path: {e}")
-    if tenant_root.parent != SNAPSHOT_ROOT or tenant_root.name != tenant_id:
+    if tenant_root.parent != root or tenant_root.name != tenant_id:
         raise HTTPException(400, "tenant dir must be SNAPSHOT_ROOT/<tenant_id> (no symlink escape)")
     try:
         if snapshot_dir:
             p = Path(snapshot_dir)
-            p = p if p.is_absolute() else SNAPSHOT_ROOT / p
+            p = p if p.is_absolute() else root / p
         elif snapshot_version:
             p = tenant_root / check_name("snapshot_version", snapshot_version)
         else:
@@ -263,13 +299,18 @@ def guard_sql(q: str) -> None:
 class Snapshot:
     """All engine handles for one immutable snapshot version of one tenant."""
 
-    def __init__(self, tenant_id: str, path: Path):
+    def __init__(self, tenant_id: str, path: Path, cache_key: Path | None = None):
         t0 = time.perf_counter()
         self.tenant_id = tenant_id
         self.path = path
-        self.manifest = json.loads((path / "manifest.json").read_text())
+        # s3 mode: the SNAPSHOT_CACHE_DIR version dir this snapshot holds a cache pin on. The pin
+        # is dropped (and the dir deleted when it was the last one) by ContainerState.finish_close.
+        self.cache_key = cache_key
+        raw_manifest = (path / "manifest.json").read_bytes()
+        self.manifest_sha256 = hashlib.sha256(raw_manifest).hexdigest()
+        self.manifest = json.loads(raw_manifest)
         if self.manifest.get("tenant_id") != tenant_id:
-            raise HTTPException(400, f"snapshot manifest tenant_id {self.manifest.get('tenant_id')!r} != {tenant_id!r}")
+            raise HTTPException(400, "snapshot manifest tenant_id mismatch")  # never echo the foreign id
         self.version = str(self.manifest.get("snapshot_version", path.name))
         self.seq = int(self.manifest.get("seq", 0))
         self.refs = 0  # guarded by STATE.lock
@@ -357,6 +398,11 @@ class ContainerState:
         # Snapshots swapped out (reload) or released but not yet closed: they stay here until
         # their last in-flight request drops the ref and close() has finished.
         self.retired: list[Snapshot] = []
+        # s3 mode: SNAPSHOT_CACHE_DIR/<tenant>/<version> -> number of users (a claim/reload in
+        # progress, or an open Snapshot). A reload to the version already being served shares the
+        # dir, so it is only deleted when the last user is gone.
+        # The pins share self.lock (s3pull.CachePins documents the rename-under-lock protocol).
+        self.cache = s3pull.CachePins(SNAPSHOT_CACHE_DIR, self.lock, log)
         self.started_at = dt.datetime.now(dt.timezone.utc).isoformat()
 
     def retire(self, snap: Snapshot) -> bool:
@@ -367,12 +413,27 @@ class ContainerState:
         return snap.refs == 0
 
     def finish_close(self, snap: Snapshot) -> None:
-        """Close a retired snapshot (caller must NOT hold the lock), then stop tracking it."""
+        """Close a retired snapshot (caller must NOT hold the lock), then stop tracking it and,
+        in s3 mode, drop its cache pin: the cached files are deleted only after every handle on
+        them is closed and no request holds a reference any more."""
         try:
             snap.close()
         finally:
             with self.lock:
                 self.retired = [s for s in self.retired if s is not snap]
+            if snap.cache_key is not None:
+                self.unpin_cache(snap.cache_key)
+
+    def pin_cache(self, key: Path) -> bool:
+        """Caller holds the lock. Returns True if this is the only user of key, i.e. a stale or
+        non-matching cache entry there may be replaced."""
+        return self.cache.pin(key)
+
+    def unpin_cache(self, key: Path) -> None:
+        """Drop one pin (caller must NOT hold the lock). The last one moves the cached version aside
+        under the lock and deletes it outside; if it cannot be moved it is never deleted in place
+        (that would race a new claim/reload of the same version) but retried later."""
+        self.cache.unpin(key)
 
     def draining(self) -> bool:
         """Caller holds the lock. True while any retired snapshot is not yet closed."""
@@ -403,11 +464,13 @@ class ClaimRequest(BaseModel):
     tenant_id: str = Field(..., min_length=1, max_length=128)
     snapshot_dir: str | None = None
     snapshot_version: str | None = "v1"
+    manifest_sha256: str | None = None  # s3 mode only: pin the exact manifest.json (sha256 hex)
 
 
 class ReloadRequest(BaseModel):
     snapshot_dir: str | None = None
     snapshot_version: str | None = None
+    manifest_sha256: str | None = None  # s3 mode only
 
 
 class QueryRequest(BaseModel):
@@ -449,6 +512,9 @@ def health() -> dict:
         }
     body.update(
         {
+            "snapshot_source": SNAPSHOT_SOURCE,
+            # bytes of regular files in SNAPSHOT_CACHE_DIR (s3 mode); 0 once released and drained
+            "cache_bytes": s3pull.cache_dir_bytes(SNAPSHOT_CACHE_DIR) if S3_MODE else None,
             "rss_mib": rss_mib(),
             "peak_rss_mib": peak_rss_mib(),
             "open_handles": open_handles(),
@@ -464,10 +530,42 @@ def health() -> dict:
     return body
 
 
+def source_checks(snapshot_dir: str | None, manifest_sha256: str | None) -> str | None:
+    """Request validation that depends on SNAPSHOT_SOURCE (no I/O). Returns the normalized pin."""
+    if not S3_MODE:
+        if manifest_sha256 is not None:
+            raise HTTPException(400, "manifest_sha256 is only supported with SNAPSHOT_SOURCE=s3")
+        return None
+    if snapshot_dir is not None:
+        raise HTTPException(400, "snapshot_dir is not supported with SNAPSHOT_SOURCE=s3; use snapshot_version")
+    try:
+        return s3pull.check_sha256(manifest_sha256)
+    except s3pull.S3PullError as e:
+        raise HTTPException(e.status, str(e))
+
+
+def open_from_s3(tenant: str, version: str, manifest_sha256: str | None, cache_key: Path,
+                 sole_user: bool) -> tuple[Snapshot, Path, dict]:
+    """Pull + verify tenant/version into SNAPSHOT_CACHE_DIR, then open it. The caller holds a
+    cache pin on cache_key and drops it if this raises."""
+    try:
+        res = s3pull.pull_snapshot(s3pull.S3Config.from_env(), SNAPSHOT_CACHE_DIR, tenant, version,
+                                   manifest_sha256, allow_replace=sole_user)
+    except s3pull.S3PullError as e:  # messages never contain credentials, headers or the endpoint
+        log.warning("snapshot fetch failed tenant=%s version=%s: HTTP %d %s", tenant, version, e.status, e)
+        raise HTTPException(e.status, f"snapshot fetch failed: {e}")
+    path = resolve_snapshot_dir(tenant, None, version, root=SNAPSHOT_CACHE_DIR)
+    return Snapshot(tenant, path, cache_key=cache_key), path, res.telemetry
+
+
 @app.post("/v1/claim")
 def claim(req: ClaimRequest) -> dict:
     t0 = time.perf_counter()
     check_name("tenant_id", req.tenant_id)
+    manifest_sha = source_checks(req.snapshot_dir, req.manifest_sha256)
+    version = check_name("snapshot_version", req.snapshot_version) if S3_MODE else None
+    cache_key: Path | None = None
+    sole_user = False
     with STATE.lock:
         bound = STATE.tenant_id or (None if ALLOW_TENANT_REUSE else STATE.bound_tenant)
         if bound is not None and bound != req.tenant_id:
@@ -480,11 +578,17 @@ def claim(req: ClaimRequest) -> dict:
             raise HTTPException(409, "a claim is already in progress; retry")
         if STATE.snapshot is not None:
             snap = STATE.snapshot
+            if S3_MODE:  # a manifest_sha256 pin must match what is already being served
+                try:
+                    s3pull.check_active_manifest_pin(snap.manifest_sha256, manifest_sha)
+                except s3pull.S3PullError as e:
+                    raise HTTPException(e.status, str(e))
             return {
                 "status": "claimed",
                 "already_claimed": True,
                 "tenant_id": snap.tenant_id,
                 "snapshot_version": snap.version,
+                "manifest_sha256": snap.manifest_sha256,
                 "claim_latency_ms": round((time.perf_counter() - t0) * 1000, 3),
             }
         if STATE.draining():
@@ -499,10 +603,17 @@ def claim(req: ClaimRequest) -> dict:
         # tenant) are refused until this one finishes or fails.
         STATE.tenant_id = req.tenant_id
         STATE.claiming = True
+        if S3_MODE:  # only now, after the binding/lock checks, may the network be touched
+            cache_key = SNAPSHOT_CACHE_DIR / req.tenant_id / version
+            sole_user = STATE.pin_cache(cache_key)
     snap = None
+    fetch = None
     try:
-        path = resolve_snapshot_dir(req.tenant_id, req.snapshot_dir, req.snapshot_version)
-        snap = Snapshot(req.tenant_id, path)
+        if S3_MODE:
+            snap, path, fetch = open_from_s3(req.tenant_id, version, manifest_sha, cache_key, sole_user)
+        else:
+            path = resolve_snapshot_dir(req.tenant_id, req.snapshot_dir, req.snapshot_version)
+            snap = Snapshot(req.tenant_id, path)
     except HTTPException:
         raise
     except Exception as e:
@@ -517,9 +628,11 @@ def claim(req: ClaimRequest) -> dict:
                 STATE.snapshot = snap
                 STATE.bound_tenant = req.tenant_id
                 STATE.claimed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        if snap is None and cache_key is not None:
+            STATE.unpin_cache(cache_key)  # failed claim: drop whatever was fetched
     claim_ms = round((time.perf_counter() - t0) * 1000, 3)
     log.info("claimed tenant=%s version=%s in %.3f ms", req.tenant_id, snap.version, claim_ms)
-    return {
+    body = {
         "status": "claimed",
         "tenant_id": snap.tenant_id,
         "snapshot_version": snap.version,
@@ -530,12 +643,20 @@ def claim(req: ClaimRequest) -> dict:
         "rss_mib": rss_mib(),
         "open_handles": open_handles(),
     }
+    if S3_MODE:
+        body.update({"snapshot_source": SNAPSHOT_SOURCE, "fetch": fetch})
+    return body
 
 
 @app.post("/v1/reload")
 def reload(req: ReloadRequest | None = None) -> dict:
     req = req or ReloadRequest()
     t0 = time.perf_counter()
+    manifest_sha = source_checks(req.snapshot_dir, req.manifest_sha256)
+    if S3_MODE and req.snapshot_version:
+        check_name("snapshot_version", req.snapshot_version)
+    cache_key: Path | None = None
+    sole_user = False
     with STATE.lock:
         cur = STATE.snapshot
         if cur is None:
@@ -544,15 +665,24 @@ def reload(req: ReloadRequest | None = None) -> dict:
             raise HTTPException(409, "a reload is already in progress; retry")
         STATE.reloading = True
         tenant = STATE.tenant_id
+        if S3_MODE:  # pinned before any network call; a same-version reload shares the cached dir
+            version = req.snapshot_version or f"v{cur.seq + 1}"
+            cache_key = SNAPSHOT_CACHE_DIR / tenant / version
+            sole_user = STATE.pin_cache(cache_key)
     new = None
     close_old = False
+    swapped = False
+    fetch = None
     try:
-        if req.snapshot_dir or req.snapshot_version:
-            path = resolve_snapshot_dir(tenant, req.snapshot_dir, req.snapshot_version)
-        else:
-            path = resolve_snapshot_dir(tenant, None, f"v{cur.seq + 1}")
         try:
-            new = Snapshot(tenant, path)
+            if S3_MODE:
+                new, path, fetch = open_from_s3(tenant, version, manifest_sha, cache_key, sole_user)
+            else:
+                if req.snapshot_dir or req.snapshot_version:
+                    path = resolve_snapshot_dir(tenant, req.snapshot_dir, req.snapshot_version)
+                else:
+                    path = resolve_snapshot_dir(tenant, None, f"v{cur.seq + 1}")
+                new = Snapshot(tenant, path)
         except HTTPException:
             raise
         except Exception as e:
@@ -563,21 +693,24 @@ def reload(req: ReloadRequest | None = None) -> dict:
             if old is not cur:  # released (or swapped) while we were opening
                 raise HTTPException(409, "snapshot changed concurrently; retry reload")
             STATE.snapshot = new  # atomic pointer swap under the lock
+            swapped = True
             STATE.reloads += 1
             old_refs = old.refs
             close_old = STATE.retire(old)
     except BaseException:
-        if new is not None and STATE.snapshot is not new:
+        if new is not None and not swapped:
             new.close()
         raise
     finally:
         with STATE.lock:
             STATE.reloading = False
+        if not swapped and cache_key is not None:
+            STATE.unpin_cache(cache_key)  # failed reload: the new snapshot never took the pin over
     if close_old:
         STATE.finish_close(old)  # outside the lock: closing must not stall other requests
     reload_ms = round((time.perf_counter() - t0) * 1000, 3)
     log.info("reloaded tenant=%s %s -> %s in %.3f ms", tenant, old.version, new.version, reload_ms)
-    return {
+    body = {
         "status": "claimed",
         "tenant_id": tenant,
         "previous_version": old.version,
@@ -589,6 +722,9 @@ def reload(req: ReloadRequest | None = None) -> dict:
         "rss_mib": rss_mib(),
         "open_handles": open_handles(),
     }
+    if S3_MODE:
+        body.update({"snapshot_source": SNAPSHOT_SOURCE, "fetch": fetch})
+    return body
 
 
 @app.post("/v1/release")
@@ -596,18 +732,27 @@ def release() -> dict:
     with STATE.lock:
         if STATE.claiming:
             raise HTTPException(409, "a claim is in progress; retry")
+        if STATE.reloading:  # reload opens the replacement outside the lock; never retire mid-reload
+            raise HTTPException(409, "a reload is in progress; retry")
         snap = STATE.snapshot
-        if snap is None:
+        must_close = False
+        if snap is not None:
+            STATE.snapshot = None
+            STATE.tenant_id = None
+            STATE.claimed_at = None
+            must_close = STATE.retire(snap)
+    if must_close:
+        STATE.finish_close(snap)
+    if S3_MODE:
+        # Every release, idle ones included, retries cached versions that could not be moved aside or
+        # deleted earlier. Outside STATE.lock: sweep() takes the (shared, non-reentrant) lock itself.
+        STATE.cache.sweep()
+    if snap is None:
+        with STATE.lock:
             return {
                 "status": "draining" if STATE.draining() else "idle",
                 "bound_tenant": STATE.bound_tenant,
             }
-        STATE.snapshot = None
-        STATE.tenant_id = None
-        STATE.claimed_at = None
-        must_close = STATE.retire(snap)
-    if must_close:
-        STATE.finish_close(snap)
     with STATE.lock:
         status = "draining" if STATE.draining() else "idle"
     return {

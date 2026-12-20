@@ -3,3 +3,5 @@
 !requirements.txt
 !app.py
 !build_snapshot.py
+!s3pull.py
+!upload_snapshot.py

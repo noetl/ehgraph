@@ -16,6 +16,9 @@ to a newer snapshot version of the same tenant without dropping requests.
 | `Dockerfile`, `.dockerignore` | Slim Python 3.13 image, non-root uid 10001, read-only-root-FS ready, stdlib health check |
 | `docker-compose.yml` | Runs the container with snapshots mounted read-only, read-only root FS, `/tmp` tmpfs, 2 GiB / 2 CPU limits |
 | `requirements.txt` | Pinned server dependencies (the test client needs none) |
+| `router.py` | Warm-pool router in front of a pool of `app.py` containers ([below](#warm-pool-router)) |
+| `test_router.py` | Router unit + integration tests (stdlib `unittest`, fake backends, no containers) |
+| `test_router_e2e.py` | Router E2E + benchmark client against real containers, **stdlib only** |
 
 `snapshots/` (built locally, git-ignored) holds e.g. `tenant-m/{v1,v2}/` built from the Size M dataset
 (100,009 nodes / 999,954 edges / 1,200,000 history rows).
@@ -225,3 +228,335 @@ docker compose down                                     # or: podman compose dow
 ```
 
 `SNAPSHOT_HOST_DIR` overrides the host snapshot directory (default `./snapshots`).
+
+## Warm-pool router
+
+`router.py` sits in front of N warm, unclaimed `app.py` containers ("slots"). It assigns a tenant to a
+free slot, gives the caller a **lease token** for it, and proxies that tenant's queries only to its own
+container, and only for requests that carry the token. It needs FastAPI, Uvicorn and Pydantic from
+`requirements.txt` plus the standard library, and it never imports the engines. Run it as **one
+process**: the pool state is held in memory, so never use `--workers > 1`.
+
+### Authentication
+
+There are three kinds of token. The router keeps only their SHA-256 digests (it hashes them at
+startup and keeps a copy of its config with every plaintext token removed), compares them with
+`hmac.compare_digest` on fixed-length digests, and never logs them or puts them in a response or
+error message. `create_app(config=...)` builds the router right away, so the app and its lifespan
+never hold the caller's config with the plaintext tokens.
+
+Configured claim and admin tokens must be **32 to 512 characters** long, with no whitespace or
+control characters. 32 hex characters is 128 bits, which is `openssl rand -hex 16`;
+`openssl rand -hex 32` (64 characters) is recommended. A shorter token is a startup error, so a weak
+or guessable token cannot be configured by mistake.
+
+* **Claim tokens** (`POST /v1/claim`, `Authorization: Bearer <claim token>`). Claims **fail closed**:
+  the router refuses to start unless at least one claim token is configured.
+  * `ROUTER_CLAIM_TOKENS` is a JSON object that maps each token to the tenant ids it may claim, or
+    `["*"]` for all tenants. Example:
+    `{"<acme token>": ["acme"], "<shop token>": ["shop-eu", "shop-us"], "<control-plane token>": ["*"]}`
+    (each `<... token>` is a 32+ character secret, for example from `openssl rand -hex 32`).
+    Every configured token is compared on every claim (no early exit), so timing does not reveal
+    which token matched.
+  * `ROUTER_CLAIM_TOKEN` is a single control-plane token for all tenants. It is the same as
+    `{"<token>": ["*"]}` and can be combined with `ROUTER_CLAIM_TOKENS`.
+  * A missing, malformed or unknown token gets **401** with `WWW-Authenticate: Bearer`, before the
+    body is read. A valid token used for a tenant outside its scope gets **403**, and no slot is
+    reserved.
+  * Dev-only opt-in: `ROUTER_ALLOW_UNAUTHENTICATED_CLAIM=1` allows claims with no token, but only
+    when `ROUTER_HOST` is loopback (otherwise the router refuses to start), and each claim must
+    come from a loopback client address (otherwise 401). Never use it on a shared host.
+* **Lease tokens** (all `/v1/tenants/{t}/...` calls, `Authorization: Bearer <lease_token>`). Each
+  claim returns a new `secrets.token_urlsafe(32)` lease token. A claim token is never a lease token,
+  and a lease token is never a claim token.
+* **Admin token** (`GET /v1/pool`, `Authorization: Bearer $ROUTER_ADMIN_TOKEN`). If
+  `ROUTER_ADMIN_TOKEN` is unset, `/v1/pool` is disabled (403).
+
+Lease authentication always runs **before** any validation of the path, query or body. A missing
+token, a wrong token, another tenant's token, an unclaimed tenant, and a tenant id that is not a
+valid name all get the same **401** with the same body, even when `entity_id`, `days`, `limit` or
+the JSON body are also invalid. So an unauthenticated caller can neither probe the validation rules
+(no 422/400/413) nor learn whether some other tenant is claimed.
+
+### Transport: TLS for any non-loopback listener
+
+All three token kinds travel in plain `Authorization` / `X-Lease-Token` headers. So the router
+**refuses to start** on a non-loopback `ROUTER_HOST` over plaintext HTTP. Loopback means exactly
+`127.0.0.1`, `::1` or `localhost` (IP literals are normalized, so `[::1]` also counts). Any other
+address is refused, for example `0.0.0.0`, `::`, a LAN IP, a DNS name, other `127.x` addresses or
+IPv4-mapped IPv6. A non-loopback listener needs one of these:
+
+* **TLS in the router.** Set `ROUTER_SSL_CERTFILE` and `ROUTER_SSL_KEYFILE`. They must be set
+  together; only one of them is a startup error. `python router.py` passes them to uvicorn. Under
+  `uvicorn router:app`, pass the same files as `--ssl-certfile` / `--ssl-keyfile`, and set
+  `ROUTER_HOST` to your `--host`. The router validates its config, not uvicorn's flags.
+* **A TLS-terminating proxy.** Set `ROUTER_BEHIND_TLS_PROXY=1` (or `behind_tls_proxy=True`) when a
+  reverse proxy terminates TLS and is the only way to reach the listener. This is your explicit
+  promise that no client can reach the plaintext port directly, for example because a firewall or
+  network policy blocks it.
+
+```bash
+ROUTER_HOST=0.0.0.0 ROUTER_SSL_CERTFILE=/etc/router/tls.crt ROUTER_SSL_KEYFILE=/etc/router/tls.key \
+  ROUTER_CLAIM_TOKEN=$(openssl rand -hex 32) ROUTER_BACKENDS=http://127.0.0.1:18081 .venv/bin/python router.py
+```
+
+### API
+
+| Method & path | Auth | Behaviour |
+|---|---|---|
+| `GET /v1/health` (alias `/v1/status`) | none | `status` (`ok` / `busy` / `down`, 503 when every slot is retired), `pool_size`, `free`, slot counts by state. Never includes backend URLs or tenant ids. |
+| `GET /v1/pool` | admin token | Per-slot `state`, `generation`, `tenant_id`, `snapshot_version`, `inflight`, `idle_s`, `health_failures`, `request_failures`, `recycles`, redacted `last_error`. The top-level counts/status and the per-slot rows come from one consistent snapshot. **403** if `ROUTER_ADMIN_TOKEN` is unset or the token is wrong. |
+| `POST /v1/claim` | claim token for that `tenant_id` | `{"tenant_id", "snapshot_version"}` (default `v1`) -> upstream claim JSON (minus `snapshot_dir`/`pid`) + `lease_token`, `router_latency_ms`, `backend_claim_http_ms`. `snapshot_dir` -> **400**. Names are checked against `app.py`'s `NAME_RE` (full match, so no trailing newline or control characters) before a slot is reserved. No free slot -> **503** + `Retry-After: 1`. Tenant already claimed -> **409** and the lease token is never handed out again, unless the request carries that tenant's lease in `X-Lease-Token` (or as the Bearer token in the unauthenticated dev mode): then an idempotent 200 without a new token, and 409 if the version differs. A backend claim answer that fails verification -> **502** and the slot is quarantined (see below). |
+| `POST /v1/tenants/{t}/cypher`, `/sql` | lease token | `{"query", "params", "max_rows"}`, proxied to the tenant's container. **429** + `Retry-After: 1` when the slot already has `ROUTER_MAX_INFLIGHT_PER_SLOT` requests in flight. |
+| `GET /v1/tenants/{t}/history/{entity_id}` | lease token | `entity_id` int64, `days` 1..3650 (default 30), `limit` 1..100000 (default 1000), validated after the lease check (422 if invalid). 429 as above. |
+| `POST /v1/tenants/{t}/reload` | lease token | `{"snapshot_version"}` only (`snapshot_dir` -> 400). The result is verified like a claim (502 + quarantine on mismatch). A second reload on the same slot while one is running -> **409**. 429 as above. |
+| `POST /v1/tenants/{t}/release` | lease token | Drains, releases and recycles the slot. Returns `slot`: `free` / `recycling` / `quarantined`. |
+
+### Slot lifecycle and isolation
+
+```
+STARTING -> FREE -> CLAIMING -> BOUND -> DRAINING -> FREE                    (ROUTER_ALLOW_REUSE=1)
+                                                  -> RECYCLING -> STARTING   (default: fresh container)
+                                                               -> RETIRED    (static backend, no replace)
+any -> QUARANTINED -> RECYCLING -> ...   (failed health, query/reload failures, claim/reload mismatch)
+```
+
+* **Claim.** A FREE slot is reserved under the lock. Before the claim, the backend must report
+  `idle` with `tenant_id=null`, and also `bound_tenant=null` unless reuse is allowed. A backend
+  200 is accepted only if **both** of these hold, in every mode (including `ROUTER_ALLOW_REUSE=1`):
+  * the claim response is a JSON object with `status="claimed"`, `tenant_id` = the requested
+    tenant, `snapshot_version` = the **requested** version, and no `already_claimed`;
+  * a follow-up `GET /v1/health` reports `status="claimed"`, and `tenant_id`, `bound_tenant` and
+    `snapshot_version` all match the request.
+
+  Anything else, including a malformed body, a non-200 2xx/3xx or a failed health call, means
+  502 `backend claim verification failed` and a quarantined slot. The lease token is never minted.
+  A backend 4xx (for example an unknown snapshot) returns the slot to FREE only if it re-checks
+  idle and unbound. A backend 409, 5xx or timeout quarantines the slot. For a 409 or a failed
+  pre-check, the claim is retried on another slot: each slot is tried at most once per claim, so a
+  slot that recovers to FREE right away is not picked again ahead of untried free slots. Once every
+  free slot has been tried, the claim gets 503 + `Retry-After: 1`.
+* **Reload.** The reload response must be a JSON object with `status="claimed"`, the lease's
+  `tenant_id`, and a valid `snapshot_version` equal to the requested one (when one was given).
+  A follow-up `/v1/health` must then show that tenant claimed and bound at that version. Any
+  mismatch means 502, a quarantined slot and a revoked lease. Only one reload per slot runs at a
+  time, so the health check cannot be confused by a concurrent reload.
+* **Query/reload failures.** Each proxied call (cypher, sql, history, reload) that ends in a backend
+  5xx or a transport error (connect/read timeout, reset, oversized response) adds 1 to the slot's
+  `request_failures`. Any non-5xx answer resets it to 0, a 4xx included. After
+  `ROUTER_MAX_BACKEND_FAILURES` failures in a row (default 3), the slot is quarantined: the lease
+  is revoked (401) and the slot is recycled. A failed reload does not wait for that count (see the
+  next item). Reaper `/v1/health` probes have their own counter
+  (`health_failures`, `ROUTER_UNHEALTHY_THRESHOLD`) and never reset `request_failures`, so a
+  backend whose `/v1/health` still answers 200 while its queries fail is quarantined anyway.
+* **Reload failures with an unknown outcome.** `app.py` swaps its active snapshot before it sends
+  the reload response, so a reload that ends in a backend 5xx or a transport error (timeout,
+  dropped connection) may already have switched the backend to the new version. The router then
+  cannot know which version the slot serves, so it quarantines the slot on that **first** failure,
+  whatever `ROUTER_MAX_BACKEND_FAILURES` is: the lease is revoked (later queries get 401) and the
+  slot is recycled. A clean 4xx (404 unknown version, 409, 422) means the backend did not swap: the
+  error is passed through and the binding stays valid.
+* **Concurrency.** Each slot allows at most `ROUTER_MAX_INFLIGHT_PER_SLOT` (default 8) proxied
+  requests at once. Past that, the router answers 429 + `Retry-After: 1` without contacting the
+  backend. Blocking backend I/O for tenant traffic runs on a dedicated, bounded thread pool
+  (`ROUTER_PROXY_WORKERS`, default 32). `/v1/health`, `/v1/status` and `/v1/pool` are answered on
+  the event loop, and claim and release use Starlette's own worker pool, so slow tenant queries
+  cannot starve the control plane.
+* **Release / idle reaper.** `BOUND -> DRAINING` clears the lease and the tenant mapping, so new
+  requests get 401 at once. The router then waits up to `ROUTER_DRAIN_TIMEOUT_S` for in-flight
+  requests, calls backend `POST /v1/release`, and polls `/v1/health` until it reports `idle`, not
+  draining, with `active_snapshot_refs=0`. If in-flight requests (running or still queued in the
+  proxy pool) do not finish within that timeout, the lease stays revoked and the slot goes to
+  QUARANTINED, not FREE and not recycled. A slot is **never** made FREE, and its backend is never
+  replaced (Podman reuses the same host and port), while any accepted request of an earlier binding
+  is pending; the reaper recovers it once its in-flight count is zero. In addition every proxied job
+  re-checks under the pool lock, right before its backend call, that the slot is still BOUND at the
+  lease's generation, and otherwise answers 401 without contacting any backend. A stale request of
+  tenant A can therefore never reach a backend later assigned to tenant B.
+* **Idle checks are strict.** A backend counts as idle only if its `/v1/health` has `status="idle"`,
+  `tenant_id=null`, `draining` the boolean `false`, `active_snapshot_refs` the integer `0` (no
+  `0.0`, `0.5` or booleans) and a `bound_tenant` key (null unless reuse is allowed). Missing fields
+  fail closed. `app.py` always sends all of them.
+* **Strict JSON.** Backend JSON is parsed strictly: `NaN`, `Infinity`, `-Infinity`, overflowing
+  numbers such as `1e999` and absurdly deep nesting are rejected. A claim or reload success must also
+  serialize as strict JSON **before** the slot is bound and a lease minted (claim) or the active
+  version updated (reload); otherwise 502 and a quarantined slot. The check renders the body the
+  way the response will be rendered (`ensure_ascii=False`, UTF-8), so a string with an unpaired
+  surrogate such as `"\ud800"` is also rejected before the commit instead of failing afterwards.
+* **Recycling.** With the default `ROUTER_ALLOW_REUSE=0`, a released slot is **never** given back
+  without a recycle. The Podman driver destroys the used container and starts a fresh, unbound one
+  under the same name and port, then verifies it. The static driver retires the slot unless it has
+  a replace hook (which must return a loopback backend). A quarantined static backend goes back to
+  FREE only if it proves it was never bound.
+* **Podman ownership.** Every container the router starts carries the labels
+  `ehgraph.router.managed=true`, `ehgraph.router.pool=<ROUTER_PODMAN_NAME_PREFIX>` and
+  `ehgraph.router.slot=<i>`. Before it removes anything (at startup, on a recycle or at shutdown),
+  the router runs `podman container inspect` and checks all three labels. It then removes the
+  container by the 64-hex **ID** that inspect returned, never by name, so a container that later
+  takes over the name is not touched. A container with a slot's name but without matching labels,
+  or with inspect output it cannot verify, is **never removed**: startup refuses to run, a recycle
+  quarantines the slot, and shutdown leaves it in place and logs a warning.
+* **Shutdown.** First the router stops accepting lifecycle work: no new background tasks, and no
+  recycle may start a `podman rm`/`podman run`. Then it stops the reaper and **waits for the reaper
+  thread to exit**. The reaper checks for shutdown before every slot probe, so this wait lasts at
+  most one in-flight health probe, not a full pass over the pool. Then it cancels queued tasks,
+  **waits** for running recycle tasks and any in-flight driver operation, and only then runs the
+  driver's cleanup (`ROUTER_PODMAN_CLEANUP`). Cleanup therefore never races a recycle.
+* **Generations.** Every transition bumps a monotonic per-slot `generation`. Background work (health
+  probes, drains, recycles) changes a slot only if its generation is unchanged, so a late callback
+  cannot act on a slot that has since been reassigned (no ABA). Backend I/O never runs under the pool
+  lock.
+* **Loopback-only backends.** `app.py` speaks unauthenticated plaintext HTTP and has no server
+  identity, so backend URLs must be exactly `http://<127.0.0.1 | ::1 | localhost>:<port>`, with no
+  userinfo, path, query or fragment. Any other host (a DNS name, a LAN IP, `0.0.0.0`, other
+  `127.x` addresses, IPv4-mapped IPv6) is rejected at startup. `ROUTER_ALLOWED_BACKEND_HOSTS` has
+  been removed, and setting it is a startup error. Non-loopback backends would need mTLS and
+  per-slot backend authentication, which this PoC does not implement.
+* **Proxy hygiene.** The client is stdlib `http.client`: no redirects, proxy env vars ignored,
+  connect/read timeouts, and a response size cap. Request bodies are capped at 1 MiB. Only the
+  router's own headers reach a backend; client `Authorization`, `Host`, cookies and hop-by-hop
+  headers are dropped. 5xx becomes a generic 502.
+* **Redaction.** Error messages returned to clients (backend 4xx text, validation errors) and the
+  `last_error` stored per slot have these removed: URLs, `host:port` pairs (IPv4, `[IPv6]`,
+  `localhost` and DNS names such as `pool-1.internal:8080` or `db:5432`), managed container names
+  `<ROUTER_PODMAN_NAME_PREFIX>-<n>`, 64-hex container IDs, absolute paths such as `/snapshots/...`,
+  and tracebacks. Plain text such as `LINE 1:5` or `tenant-m/v9` is kept.
+* **Names.** `tenant_id`, `snapshot_version`, the Podman name prefix, image, limits and env items
+  are all matched with `re.fullmatch` against `\A...\Z` patterns, and control characters are
+  rejected explicitly. So `"tenant-a\n"` is invalid (Python's `$` would have accepted it).
+* **Reaper thread.** Every `ROUTER_REAPER_INTERVAL_S` it releases BOUND slots that have no in-flight
+  requests and have been idle longer than `ROUTER_IDLE_TTL_S`. It probes FREE and BOUND slots and
+  quarantines any that fail `ROUTER_UNHEALTHY_THRESHOLD` checks in a row, and it retries quarantined
+  slots. The failure count, the threshold check and the quarantine (lease revoked) happen under
+  one lock acquisition, as for request failures. So no request can pass the lease check between the
+  failure that reaches the threshold and the revocation. A BOUND probe is as strict as claim/reload
+  verification: `status="claimed"`, and `tenant_id`, `bound_tenant` and `snapshot_version` all
+  equal to the slot's. Probes are skipped while
+  a reload runs, and a probe that overlapped a reload is ignored, so a valid reload never causes a
+  false quarantine. It stops cleanly on shutdown; shutdown also cancels queued proxy requests and
+  waits only a bounded time (connect + read timeout + 1 s) for running ones.
+
+### Router environment
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROUTER_CLAIM_TOKENS` | unset | JSON `{"<token>": ["<tenant_id>", ...] \| ["*"]}`: tenant-scoped claim tokens. Tokens: 32..512 chars (>= 128 bits as hex, e.g. `openssl rand -hex 32`), no whitespace or control characters. |
+| `ROUTER_CLAIM_TOKEN` | unset | One control-plane claim token for all tenants (same as `{"<token>": ["*"]}`). 32..512 chars. |
+| `ROUTER_ALLOW_UNAUTHENTICATED_CLAIM` | `0` | `1` = dev only: claims without a token, allowed only with a loopback `ROUTER_HOST` and from loopback clients. Without this flag and without any claim token, the router refuses to start. |
+| `ROUTER_ADMIN_TOKEN` | unset | Enables `GET /v1/pool`. 32..512 chars, no whitespace or control characters. |
+| `ROUTER_DRIVER` | `static` | `static` (prestarted `ROUTER_BACKENDS`) or `podman` (router manages containers) |
+| `ROUTER_BACKENDS` | | Comma-separated `http://127.0.0.1:<port>` list (static driver). Loopback only (`127.0.0.1`, `::1`, `localhost`). |
+| `ROUTER_ALLOW_REUSE` | `0` | `1` returns a verified-idle backend to FREE after release (backends then need `ALLOW_TENANT_REUSE=1`; tests only) |
+| `ROUTER_IDLE_TTL_S` / `ROUTER_REAPER_INTERVAL_S` | `300` / `5` | Idle lease expiry / reaper period |
+| `ROUTER_DRAIN_TIMEOUT_S` | `10` | Max wait for in-flight requests and for the backend to report idle after release |
+| `ROUTER_MAX_INFLIGHT_PER_SLOT` | `8` | Concurrent proxied requests per slot; more get 429 |
+| `ROUTER_PROXY_WORKERS` | `32` | Threads in the dedicated pool for blocking backend proxy I/O |
+| `ROUTER_MAX_BACKEND_FAILURES` | `3` | Query/history 5xx or transport failures in a row before the slot is quarantined (a reload 5xx or transport failure quarantines at once) |
+| `ROUTER_RECYCLE_WORKERS` | `4` | Threads for slot lifecycle tasks (bring-up, drain, recycle) |
+| `ROUTER_CONNECT_TIMEOUT_S` / `ROUTER_READ_TIMEOUT_S` / `ROUTER_HEALTH_TIMEOUT_S` | `2` / `30` / `2` | Backend timeouts |
+| `ROUTER_START_TIMEOUT_S` / `ROUTER_HEALTH_POLL_S` | `60` / `0.05` | Max wait for a (re)started backend to report idle / health poll interval |
+| `ROUTER_UNHEALTHY_THRESHOLD` / `ROUTER_QUARANTINE_RETRY_S` | `2` / `5` | Failed reaper health probes in a row before quarantine / retry period |
+| `ROUTER_MAX_BODY_BYTES` / `ROUTER_MAX_RESPONSE_BYTES` | 1 MiB / 64 MiB | Request / backend response caps |
+| `ROUTER_PODMAN_BIN` / `ROUTER_PODMAN_TIMEOUT_S` | `podman` / `120` | Podman binary and per-command timeout |
+| `ROUTER_PODMAN_IMAGE`, `ROUTER_PODMAN_SNAPSHOT_DIR` | | Required for the Podman driver (image reference, absolute host snapshot dir mounted read-only) |
+| `ROUTER_PODMAN_POOL_SIZE` / `ROUTER_PODMAN_BASE_PORT` / `ROUTER_PODMAN_NAME_PREFIX` | `2` / `18081` / `tenant-pool` | Slot *i* = container `<prefix>-<i>` on `127.0.0.1:<base+i>`; the prefix must fully match `[a-z0-9][a-z0-9_.-]{0,40}` |
+| `ROUTER_PODMAN_MEMORY` / `_CPUS` / `_TMPFS_SIZE` / `_PIDS_LIMIT` | `2g` / `2` / `512m` / `512` | Validated container limits, all strictly positive: Podman reads `0` (`0m`, `0g`, `0.0`, ...) as "no limit", so zero is a startup error |
+| `ROUTER_PODMAN_ENV` | `POLARS_MAX_THREADS=2,DUCKDB_THREADS=2` | Comma-separated `NAME=value` items (no whitespace or control characters) |
+| `ROUTER_PODMAN_EXTRA_ARGS` | | Shell-quoted extra flags, **allowlist only** (see below) |
+| `ROUTER_PODMAN_CLEANUP` | `1` | Remove the pool's own (label-verified) containers on shutdown |
+| `ROUTER_HOST` / `ROUTER_PORT` | `127.0.0.1` / `8090` | Listen address for `python router.py`. Also set `ROUTER_HOST` to the `--host` you pass when running under `uvicorn`, because the TLS check and the unauthenticated dev mode both check it. A non-loopback host needs TLS (see "Transport"). |
+| `ROUTER_SSL_CERTFILE` / `ROUTER_SSL_KEYFILE` | unset | TLS certificate and key, set together. `python router.py` serves HTTPS with them. Required for a non-loopback `ROUTER_HOST` unless `ROUTER_BEHIND_TLS_PROXY=1`. |
+| `ROUTER_BEHIND_TLS_PROXY` | `0` | `1` = a TLS-terminating proxy fronts the router and is the only way to reach it. Allows a non-loopback `ROUTER_HOST` without router-side TLS. |
+| `ROUTER_ALLOWED_BACKEND_HOSTS` | removed | Setting it is a startup error (loopback-only backends) |
+
+Numeric settings must be finite and at least their minimum (timeouts and intervals > 0, counts and
+worker pools >= 1, `ROUTER_DRAIN_TIMEOUT_S` >= 0). `nan`, `inf`, `-inf`, zero or negative counts are
+startup errors. `RouterConfig.__post_init__` runs these checks, so they apply to `from_env()`, to a
+`RouterConfig(...)` built directly and to `dataclasses.replace()`.
+
+Podman containers run with the same hardening as above (`--read-only`, `--tmpfs /tmp`,
+`--cap-drop ALL`, `no-new-privileges`, snapshots `:ro`) and publish on loopback only.
+`ROUTER_PODMAN_EXTRA_ARGS` cannot weaken that hardening. It accepts only these resource-limit
+flags, as `--flag value` or `--flag=value`, each value checked against a strict pattern:
+`--cpus` (a strictly positive decimal: `0` / `0.0` would mean no CPU limit, the same rule as
+`ROUTER_PODMAN_CPUS`), `--cpu-shares`, `--memory`, `--memory-reservation`, `--memory-swap` (these four
+must be > 0: `0`, `0m`, `0g`, ... would disable the limit; `--memory-swap` also has no `-1`),
+`--pids-limit` (>= 1, no unlimited) and `--oom-score-adj` (0..1000). Any other flag is a startup
+error, for example `--privileged`, `--cap-add`, `--security-opt`, `-v`/`--volume`, `--mount`,
+`--network`, `--user`, `--device`, `--pid`, `--ipc`, `--userns`, `-e`, `-p`, `--tmpfs`,
+`--entrypoint`, `--label` or an extra image.
+
+### Run
+
+```bash
+# Unit + integration tests (fake backends, no containers or engines needed)
+.venv/bin/python -m unittest test_router -v
+
+# Static pool of prestarted containers
+for i in 1 2; do
+  podman run -d --name tenant-graph-$i -p 127.0.0.1:1808$i:8080 --read-only \
+    --tmpfs /tmp:rw,size=512m,mode=1777 -v "$PWD/snapshots:/snapshots:ro,z" \
+    --cap-drop ALL --security-opt no-new-privileges --memory 2g --cpus 2 tenant-graph-poc:0.1.0
+done
+export ROUTER_CLAIM_TOKEN=$(openssl rand -hex 32) ROUTER_ADMIN_TOKEN=$(openssl rand -hex 16)
+ROUTER_BACKENDS=http://127.0.0.1:18081,http://127.0.0.1:18082 \
+  .venv/bin/uvicorn router:app --host 127.0.0.1 --port 8090
+
+# Tenant-scoped claim tokens instead (each caller may claim only its own tenants)
+ROUTER_CLAIM_TOKENS='{"'"$(openssl rand -hex 32)"'": ["tenant-m"], "'"$ROUTER_CLAIM_TOKEN"'": ["*"]}' ...
+
+# Or let the router manage the pool (MS-A2 / AMD box: amd64 image built natively there)
+ROUTER_DRIVER=podman ROUTER_PODMAN_IMAGE=tenant-graph-poc:0.1.0 ROUTER_PODMAN_POOL_SIZE=4 \
+  ROUTER_PODMAN_SNAPSHOT_DIR=$PWD/snapshots ROUTER_IDLE_TTL_S=5 ROUTER_REAPER_INTERVAL_S=1 \
+  ROUTER_PODMAN_EXTRA_ARGS='--memory-swap 2g --oom-score-adj 500' .venv/bin/python router.py
+
+# E2E + benchmark (any python3, no packages); needs >= 2 tenants, each with v1 and v2, and a
+# claim token scoped to ["*"] (the exhaustion check claims synthetic e2e-ghost-* tenants).
+# ROUTER_ALLOW_REUSE=0 needs ROUTER_DRIVER=podman; the static driver needs ROUTER_ALLOW_REUSE=1 (see below)
+python3 test_router_e2e.py --router-url http://127.0.0.1:8090 --tenants tenant-m,tenant-s \
+  --claim-token "$ROUTER_CLAIM_TOKEN" --admin-token "$ROUTER_ADMIN_TOKEN" \
+  --sentinels @sentinels.json --idle-ttl 5 --reaper-interval 1 --expect-distinct
+```
+
+`--sentinels` (or `TENANT_SENTINELS`) gives externally known counts per tenant and version, for
+example `{"tenant-m": {"v1": {"nodes": 100009, "edges": 999954, "history_rows": 1200000}}}`, taken
+from each snapshot's `manifest.json`. The E2E compares them with live SQL counts, so a router that
+bound the wrong tenant or version fails even if it echoes the request back.
+
+`test_router_e2e.py` reports, in `e2e_results_router.json`:
+
+* claim latency p50/p95/p99 as seen by the client;
+* the backend's own `claim_latency_ms` and the router overhead (client time minus backend time);
+* time from release back to a full pool (the recycle cost);
+* auth basics: claims without a token or with a wrong token get 401, and history with no lease and
+  invalid parameters gets 401, not 422;
+* the requested `snapshot_version` equals the claimed version and the version every query on that
+  lease reports, through every phase;
+* tenant isolation: cross-tenant leases get 401, and every live count (`nodes`, `edges`, and
+  `history_rows` when the manifest or a sentinel has it) is compared directly with that tenant's own
+  claim `counts` (with or without `--sentinels`), and with the external sentinels when given;
+* concurrent claims: exactly one 200 per tenant, each at the requested version, and 503 +
+  `Retry-After` once the pool is exhausted;
+* release while a slow query is in flight: the client polls the admin `/v1/pool` view until the
+  tenant's slot shows `inflight >= 1` and only then releases (no blind sleep; needs `--admin-token`).
+  The release runs in the background while the client keeps polling `/v1/pool` until the same slot
+  shows `state` = `draining` with `inflight >= 1`, so the overlap is proven by the router's own
+  state, not by client timestamps. The default `--slow-sql` is a data-independent CPU-bound query
+  (on the order of a second or more with `DUCKDB_THREADS=2`); keep it below `ROUTER_DRAIN_TIMEOUT_S`.
+  The release must drain (`slot` = `recycling`/`free`, not `quarantined`);
+* idle-reaper expiry;
+* a v1 -> v2 reload under concurrent traffic: zero failed requests, only v1/v2 served, and v2
+  sentinels after the swap.
+
+**Driver and reuse mode for the E2E.** With `ROUTER_ALLOW_REUSE=0` (the default) every release
+must recycle a container, and only the **Podman driver** can do that. The static driver
+**retires** each released backend permanently, so the latency, isolation and concurrency phases
+would drain the pool. So:
+
+* to run `test_router_e2e.py` with `ROUTER_ALLOW_REUSE=0`, use `ROUTER_DRIVER=podman`;
+* for a full E2E run with the **static driver**, use `ROUTER_ALLOW_REUSE=1`, with backends started
+  with `ALLOW_TENANT_REUSE=1` (add `-e ALLOW_TENANT_REUSE=1` to the `podman run` loop above).
+
+The preflight phase checks `driver` and `allow_reuse` in the router's `/v1/health`. For a static
+driver with `ROUTER_ALLOW_REUSE=0` it fails one check and stops the run there, instead of failing
+later phases one by one.

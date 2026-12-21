@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "ehgraph-api",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ehgraph-backup",
  "ehgraph-core",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-backup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "ehgraph-backup",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-cypher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ehgraph-core",
  "ehgraph-memory",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "ehgraph-core",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "ehgraph-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",

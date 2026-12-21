@@ -36,6 +36,10 @@ libc = "0.2"
 arrow-array = "53"
 arrow-schema = "53"
 arrow-ipc = "53"
+# Read-only mmap CSR snapshots (STORE_FORMAT 3). flatbuffers matches arrow-ipc 53's.
+memmap2 = "0.9"
+bytemuck = "1"
+flatbuffers = "24"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "net"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }

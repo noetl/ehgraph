@@ -10,7 +10,8 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt64Array,
 };
 use arrow_ipc::reader::FileReader;
-use arrow_ipc::writer::FileWriter;
+use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
+use arrow_ipc::MetadataVersion;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use ehgraph_core::{Edge, EhError, Node};
 
@@ -254,10 +255,15 @@ pub fn batch_to_edges(batch: &RecordBatch) -> Result<Vec<Edge>, EhError> {
     Ok(edges)
 }
 
+/// Write `batch` as an Arrow IPC file with the explicit layout the read-only
+/// `arrow_view` reader requires: 64-byte alignment, no legacy format, metadata V5
+/// (equal to `IpcWriteOptions::default()` in arrow-ipc 53, so the bytes do not change).
 pub fn batches_to_ipc(batch: &RecordBatch) -> Result<Vec<u8>, EhError> {
+    let options = IpcWriteOptions::try_new(64, false, MetadataVersion::V5).map_err(arrow_err)?;
     let mut cursor = Cursor::new(Vec::new());
     {
-        let mut writer = FileWriter::try_new(&mut cursor, &batch.schema()).map_err(arrow_err)?;
+        let mut writer = FileWriter::try_new_with_options(&mut cursor, &batch.schema(), options)
+            .map_err(arrow_err)?;
         writer.write(batch).map_err(arrow_err)?;
         writer.finish().map_err(arrow_err)?;
     }
@@ -275,6 +281,115 @@ pub fn ipc_to_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, EhError> {
         out.push(batch.map_err(arrow_err)?);
     }
     Ok(out)
+}
+
+/// Upper bound of what [`ipc_node_mismatch`] / [`ipc_edge_mismatch`] allocate besides
+/// one copy of the file: arrow-ipc's footer and message buffers (each <= 64 KiB, the
+/// fixed-schema reader's limit), the converted schema and the array headers.
+pub(crate) const IPC_CHECK_SLACK: u64 = 4 * (64 << 10);
+
+/// The first row at which arrow-ipc's own reader of `bytes` differs from the decoded
+/// `rows` (every column; `props_json` compared as the raw text `props_json(row)`
+/// returns), or the row count where the counts differ; `None` if all agree. It
+/// allocates only arrow-ipc's buffers (the footer, each block once: at most the file
+/// size plus [`IPC_CHECK_SLACK`]) and no row values.
+pub(crate) fn ipc_node_mismatch<'v>(
+    bytes: &[u8],
+    rows: &[Node],
+    props_json: impl Fn(u32) -> Result<&'v str, EhError>,
+) -> Result<Option<usize>, EhError> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).map_err(arrow_err)?;
+    let mut base = 0usize;
+    for batch in reader {
+        let batch = batch.map_err(arrow_err)?;
+        let id = strings(&batch, "id")?;
+        let type_name = strings(&batch, "type")?;
+        let props = strings(&batch, "props_json")?;
+        let first_seen = i64s(&batch, "first_seen")?;
+        let last_seen = i64s(&batch, "last_seen")?;
+        let active = bools(&batch, "active")?;
+        let origin = opt_strings(&batch, "origin")?;
+        let source = strings(&batch, "source")?;
+        let execution_id = strings(&batch, "execution_id")?;
+        let version_created = u64s(&batch, "version_created")?;
+        let version_updated = u64s(&batch, "version_updated")?;
+        for i in 0..batch.num_rows() {
+            let row = base + i;
+            let Some(n) = rows.get(row) else {
+                return Ok(Some(row));
+            };
+            let same = n.id == id.value(i)
+                && n.type_name == type_name.value(i)
+                && props.value(i) == props_json(row as u32)?
+                && n.first_seen == first_seen.value(i)
+                && n.last_seen == last_seen.value(i)
+                && n.active == active.value(i)
+                && n.origin.as_deref() == opt_ref(origin, i)
+                && n.source == source.value(i)
+                && n.execution_id == execution_id.value(i)
+                && n.version_created == version_created.value(i)
+                && n.version_updated == version_updated.value(i);
+            if !same {
+                return Ok(Some(row));
+            }
+        }
+        base += batch.num_rows();
+    }
+    Ok((base != rows.len()).then_some(base))
+}
+
+/// [`ipc_node_mismatch`] for edges.
+pub(crate) fn ipc_edge_mismatch<'v>(
+    bytes: &[u8],
+    rows: &[Edge],
+    props_json: impl Fn(u32) -> Result<&'v str, EhError>,
+) -> Result<Option<usize>, EhError> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).map_err(arrow_err)?;
+    let mut base = 0usize;
+    for batch in reader {
+        let batch = batch.map_err(arrow_err)?;
+        let id = strings(&batch, "id")?;
+        let src = strings(&batch, "src")?;
+        let dst = strings(&batch, "dst")?;
+        let type_name = strings(&batch, "type")?;
+        let props = strings(&batch, "props_json")?;
+        let first_seen = i64s(&batch, "first_seen")?;
+        let last_seen = i64s(&batch, "last_seen")?;
+        let active = bools(&batch, "active")?;
+        let origin = opt_strings(&batch, "origin")?;
+        let source = strings(&batch, "source")?;
+        let execution_id = strings(&batch, "execution_id")?;
+        let version_created = u64s(&batch, "version_created")?;
+        let version_updated = u64s(&batch, "version_updated")?;
+        for i in 0..batch.num_rows() {
+            let row = base + i;
+            let Some(e) = rows.get(row) else {
+                return Ok(Some(row));
+            };
+            let same = e.id == id.value(i)
+                && e.src == src.value(i)
+                && e.dst == dst.value(i)
+                && e.type_name == type_name.value(i)
+                && props.value(i) == props_json(row as u32)?
+                && e.first_seen == first_seen.value(i)
+                && e.last_seen == last_seen.value(i)
+                && e.active == active.value(i)
+                && e.origin.as_deref() == opt_ref(origin, i)
+                && e.source == source.value(i)
+                && e.execution_id == execution_id.value(i)
+                && e.version_created == version_created.value(i)
+                && e.version_updated == version_updated.value(i);
+            if !same {
+                return Ok(Some(row));
+            }
+        }
+        base += batch.num_rows();
+    }
+    Ok((base != rows.len()).then_some(base))
+}
+
+fn opt_ref(array: &StringArray, index: usize) -> Option<&str> {
+    (!array.is_null(index)).then(|| array.value(index))
 }
 
 pub fn ipc_to_nodes(bytes: &[u8]) -> Result<Vec<Node>, EhError> {

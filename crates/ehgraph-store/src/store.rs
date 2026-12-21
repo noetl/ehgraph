@@ -9,12 +9,32 @@ use ehgraph_core::{
     canonical_hash, now_ms, validate_namespace, ChangeBatch, EdgeInput, EhError, ErrorCode, Expect,
     FrameBody, IdempotencyNote, NodeInput, SchemaConfig, Scope, StoredOp, WriteRequest,
 };
+use ehgraph_core::decode::{
+    need, once, refuse_str, DecodeBudget, KeySeed, OptStringSeed, ScalarSeed, StringSeed,
+};
+use ehgraph_core::ScopeSeed;
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::arrow_batch::{
     batches_to_ipc, edges_to_batch, ipc_to_edges, ipc_to_nodes, nodes_to_batch,
 };
-use crate::format::{current_format, decode_marked, legacy_format};
+use crate::arrow_view::{ArrowView, TableKind};
+use crate::csr::{validate_full, write_csr, CsrBuild, CsrIdentity, CsrLayout, SliceSource, CSR_LAYOUT_VERSION};
+use crate::format::{current_format, decode_marked, legacy_format, CSR_DIGEST_ALG, CSR_SNAPSHOT_FORMAT};
+use crate::mapped::SnapshotBytes;
+use crate::vdigest::{fsverity_digest, hex};
+
+/// Marker a restore leaves in a data directory until its publication completed
+/// (section 4.2). `Store::open` and every read-only open refuse a directory with it.
+pub const RESTORE_INCOMPLETE: &str = "RESTORE_INCOMPLETE";
+
+/// Default [`StoreConfig::max_snapshot_meta_bytes`]: 1 MiB.
+pub const DEFAULT_SNAPSHOT_META_BYTES: u64 = 1 << 20;
+/// Accepted range of [`StoreConfig::max_snapshot_meta_bytes`]: 64 KiB..=16 MiB (never
+/// above the read-only default admission, `MetadataAdmission::max_meta_bytes`).
+pub const MIN_SNAPSHOT_META_BYTES: u64 = 64 << 10;
+pub const MAX_SNAPSHOT_META_BYTES: u64 = 16 << 20;
 use crate::frame::{self, decode_part};
 use crate::lock::{DirLock, IdentityClaim};
 use crate::state::{
@@ -43,6 +63,11 @@ pub struct StoreConfig {
     /// before anything is logged. `0` is unlimited. Open never refuses: the log is the
     /// authority, so an instance already over the cap opens and only refuses growth.
     pub resident_graph_bytes: u64,
+    /// Largest serialized snapshot `meta.json` (and so manifest entry) a snapshot may
+    /// have; a larger one is refused with `invalid` before any file is written
+    /// (section 4). [`DEFAULT_SNAPSHOT_META_BYTES`], accepted range
+    /// [`MIN_SNAPSHOT_META_BYTES`]..=[`MAX_SNAPSHOT_META_BYTES`].
+    pub max_snapshot_meta_bytes: u64,
 }
 
 impl StoreConfig {
@@ -58,6 +83,7 @@ impl StoreConfig {
             claim_identity: false,
             idempotency: KeyLimits::default(),
             resident_graph_bytes: 0,
+            max_snapshot_meta_bytes: DEFAULT_SNAPSHOT_META_BYTES,
         }
     }
 }
@@ -191,6 +217,8 @@ pub struct VersionInfo {
     pub snapshot: Option<SnapshotInfo>,
 }
 
+/// What one ship publishes (section 4.1). `Clone`, but it carries no pin: cloning a
+/// plan never changes [`BackupPin`]'s count.
 #[derive(Debug, Clone)]
 pub struct BackupPlan {
     pub instance_id: String,
@@ -200,17 +228,168 @@ pub struct BackupPlan {
     pub schema_files: Vec<(PathBuf, PathBuf)>,
 }
 
+impl BackupPlan {
+    /// The highest manifest format the plan ships (the checkpoint fence input).
+    pub fn max_manifest_format(&self) -> u32 {
+        self.namespaces
+            .iter()
+            .map(|ns| ns.manifest_format)
+            .max()
+            .unwrap_or_else(current_format)
+    }
+}
+
+/// One namespace of a [`BackupPlan`]. Everything but `head_version` and
+/// `last_write_ms` (informational, never used by restore) is derived from
+/// `manifest_json`, the exact durable `manifest.json` bytes read under the store lock
+/// (R6-P1-04): the leaves, `sealed_version = cover(manifest)`, the head and the format.
 #[derive(Debug, Clone)]
 pub struct BackupNamespace {
     pub namespace: String,
     pub head_version: u64,
+    /// `cover(manifest)`: the head's `graph_version`/`sealed_version` and the
+    /// checkpoint's `backed_up_version`.
     pub sealed_version: u64,
     pub last_write_ms: i64,
-    /// `(absolute source, path relative to data_dir)` for immutable files.
+    /// `(absolute source, path relative to data_dir)` for every immutable leaf the
+    /// captured manifest names: its sealed parts, and per snapshot `nodes.arrow`,
+    /// `edges.arrow`, `meta.json`, plus `graph.csr` when the entry has a `csr` block.
     pub files: Vec<(PathBuf, PathBuf)>,
+    /// `namespaces/<ns>/manifest.json`, shipped (from `manifest_json`) after the leaves.
+    pub manifest_relative: PathBuf,
+    /// The durable `manifest.json` bytes the plan was derived from. Ship these, never
+    /// a later read of the file.
+    pub manifest_json: Vec<u8>,
+    /// `format` of the decoded `manifest_json`.
+    pub manifest_format: u32,
+    /// `version` of the decoded `manifest_json` (the head's `manifest_version`).
+    pub manifest_version: u64,
     pub head_relative: PathBuf,
     /// Head pointer shipped last. `graph_version` is the sealed version.
     pub head_json: String,
+}
+
+/// [`Store::prepare_backup`]'s result: the plan and the pin that keeps every leaf it
+/// names on disk until the pin drops (section 4.1, R6-P3-02).
+pub struct PreparedBackup<'a> {
+    pub plan: BackupPlan,
+    pub pin: BackupPin<'a>,
+}
+
+/// Defers every deletion of a store-owned immutable file (compaction's sealed parts,
+/// retention's snapshot directories) while held. **Not `Clone`.** Dropping the last
+/// pin of a store performs the deferred removals (a failure is logged and retried at
+/// the next drain).
+pub struct BackupPin<'a> {
+    store: &'a Store,
+}
+
+impl std::fmt::Debug for BackupPin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupPin").finish_non_exhaustive()
+    }
+}
+
+impl Drop for BackupPin<'_> {
+    fn drop(&mut self) {
+        let mut inner = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.removals.unpin();
+    }
+}
+
+/// A deletion [`Removals`] performs or defers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Removal {
+    /// A sealed part (then fsync of its directory).
+    File(PathBuf),
+    /// A retired snapshot directory.
+    Dir(PathBuf),
+}
+
+/// Backup pins and the deletions deferred while any is held (section 4.1).
+#[derive(Default)]
+struct Removals {
+    pins: u32,
+    deferred: Vec<Removal>,
+}
+
+impl Removals {
+    /// Remove `items` now, or defer them while a [`BackupPin`] is held. A failed
+    /// immediate part removal is returned (the caller's error, as before the pin
+    /// existed); a failed directory removal is logged.
+    fn remove_or_defer(&mut self, items: Vec<Removal>) -> Result<(), EhError> {
+        if self.pins > 0 {
+            self.deferred.extend(items);
+            return Ok(());
+        }
+        let mut dirs_to_sync: Vec<PathBuf> = Vec::new();
+        for item in items {
+            match &item {
+                Removal::File(path) => {
+                    fs::remove_file(path)?;
+                    if let Some(parent) = path.parent() {
+                        if !dirs_to_sync.iter().any(|d| d == parent) {
+                            dirs_to_sync.push(parent.to_path_buf());
+                        }
+                    }
+                }
+                Removal::Dir(path) => {
+                    if let Err(err) = fs::remove_dir_all(path) {
+                        tracing::warn!(dir = %path.display(), %err, "could not remove a retired snapshot");
+                    }
+                }
+            }
+        }
+        for dir in dirs_to_sync {
+            fsync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn pin(&mut self) {
+        self.pins += 1;
+    }
+
+    /// Drop one pin; at zero, drain the deferred list. `Drop` cannot fail: a removal
+    /// that fails (other than "already gone") is logged and kept for the next drain.
+    fn unpin(&mut self) {
+        self.pins = self.pins.saturating_sub(1);
+        if self.pins > 0 || self.deferred.is_empty() {
+            return;
+        }
+        let mut kept = Vec::new();
+        let mut dirs_to_sync: Vec<PathBuf> = Vec::new();
+        for item in std::mem::take(&mut self.deferred) {
+            let (path, result) = match &item {
+                Removal::File(path) => (path, fs::remove_file(path)),
+                Removal::Dir(path) => (path, fs::remove_dir_all(path)),
+            };
+            match result {
+                Ok(()) => {
+                    if let (Removal::File(_), Some(parent)) = (&item, path.parent()) {
+                        if !dirs_to_sync.iter().any(|d| d == parent) {
+                            dirs_to_sync.push(parent.to_path_buf());
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), %err, "could not perform a removal deferred by a backup; retrying at the next drain");
+                    kept.push(item);
+                }
+            }
+        }
+        for dir in dirs_to_sync {
+            if let Err(err) = fsync_dir(&dir) {
+                tracing::warn!(dir = %dir.display(), %err, "could not fsync after deferred removals");
+            }
+        }
+        self.deferred = kept;
+    }
 }
 
 /// One instance's durable directory. The process holds `data_dir/LOCK`.
@@ -227,6 +406,8 @@ struct Inner {
     namespaces: BTreeMap<String, Namespace>,
     /// Limits and ordering of the recent-commit rings of every namespace.
     recent: RecentBudget,
+    /// Backup pins and the deletions they defer (section 4.1).
+    removals: Removals,
 }
 
 /// Store-wide state of the recent-commit rings ([`Namespace::recent`]).
@@ -454,19 +635,19 @@ fn batch_bytes(batch: &ChangeBatch) -> u64 {
 // ⚠ Every struct below is read back from disk. `deny_unknown_fields` plus the
 // top-level `format` marker make an older build refuse a file a newer one wrote
 // (E9, see `format.rs`). Any shape change here bumps `STORE_FORMAT`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     #[serde(default = "legacy_format")]
-    format: u32,
-    version: u64,
-    namespace: String,
+    pub(crate) format: u32,
+    pub(crate) version: u64,
+    pub(crate) namespace: String,
     parts: Vec<PartMeta>,
-    snapshots: Vec<SnapshotMeta>,
+    pub(crate) snapshots: Vec<SnapshotMeta>,
     /// Compaction floor (C02, format 2): every version at or below this was folded
     /// into `floor_snapshot` and its sealed parts were removed. `0` = never compacted.
     #[serde(default, skip_serializing_if = "is_zero")]
-    floor_version: u64,
+    pub(crate) floor_version: u64,
     /// The full snapshot the floor rests on. Pinned: retention never removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     floor_snapshot: Option<String>,
@@ -476,7 +657,7 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PartMeta {
     seq: u64,
@@ -488,17 +669,523 @@ struct PartMeta {
     sealed_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One snapshot, as listed in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SnapshotMeta {
-    snapshot_id: String,
+pub struct SnapshotMeta {
+    pub snapshot_id: String,
+    pub graph_version: u64,
+    pub scope: Scope,
+    pub nodes: u64,
+    pub edges: u64,
+    /// `nodes.arrow` + `edges.arrow` length (Arrow only, also for format 3).
+    pub bytes: u64,
+    pub created_at_ms: i64,
+    pub full: bool,
+    /// `graph.csr` and the file digests (format 3). A manifest listing any snapshot
+    /// with it is format 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<CsrMeta>,
+}
+
+/// The `csr` block of a format-3 snapshot (in its `meta.json` and manifest entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsrMeta {
+    /// `graph.csr` layout version (1).
+    pub layout: u32,
+    /// `graph.csr` length in bytes.
+    pub bytes: u64,
+    /// Always [`CSR_DIGEST_ALG`] (`"fsverity-sha256-4k"`).
+    pub digest_alg: String,
+    /// File digests, each exactly 64 lowercase hex characters.
+    pub csr_digest: String,
+    pub nodes_digest: String,
+    pub edges_digest: String,
+}
+
+/// A snapshot directory's `meta.json`: the eight [`SnapshotMeta`] fields plus
+/// `format`, `namespace` and `csr`. Format 3 has `namespace` and `csr`; a v2
+/// `meta.json` (no marker) decodes as format 1 with neither.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotMetaFile {
+    #[serde(default = "legacy_format")]
+    pub format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub snapshot_id: String,
+    pub graph_version: u64,
+    pub scope: Scope,
+    pub nodes: u64,
+    pub edges: u64,
+    pub bytes: u64,
+    pub created_at_ms: i64,
+    pub full: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<CsrMeta>,
+}
+
+impl SnapshotMetaFile {
+    /// The manifest-entry fields.
+    pub fn entry(&self) -> SnapshotMeta {
+        SnapshotMeta {
+            snapshot_id: self.snapshot_id.clone(),
+            graph_version: self.graph_version,
+            scope: self.scope.clone(),
+            nodes: self.nodes,
+            edges: self.edges,
+            bytes: self.bytes,
+            created_at_ms: self.created_at_ms,
+            full: self.full,
+            csr: self.csr.clone(),
+        }
+    }
+
+    /// The manifest-entry fields, moved (no copy).
+    pub fn into_entry(self) -> SnapshotMeta {
+        SnapshotMeta {
+            snapshot_id: self.snapshot_id,
+            graph_version: self.graph_version,
+            scope: self.scope,
+            nodes: self.nodes,
+            edges: self.edges,
+            bytes: self.bytes,
+            created_at_ms: self.created_at_ms,
+            full: self.full,
+            csr: self.csr,
+        }
+    }
+
+    /// Whether this `meta.json` equals manifest entry `entry` field for field.
+    pub fn matches_entry(&self, entry: &SnapshotMeta) -> bool {
+        self.snapshot_id == entry.snapshot_id
+            && self.graph_version == entry.graph_version
+            && self.scope == entry.scope
+            && self.nodes == entry.nodes
+            && self.edges == entry.edges
+            && self.bytes == entry.bytes
+            && self.created_at_ms == entry.created_at_ms
+            && self.full == entry.full
+            && self.csr == entry.csr
+    }
+
+    /// Section 4 rules of a `meta.json`: format 3 has `namespace` and `csr`, either
+    /// present needs format >= 3, plus [`check_snapshot_entry`] for format 3.
+    ///
+    /// Borrows every field (no copy of the possibly large `scope`) and keeps its error
+    /// messages bounded: the read-only path runs it on a budget-charged decode, so it
+    /// must not allocate in proportion to the metadata.
+    pub fn check(&self) -> Result<(), String> {
+        let v3 = self.format >= CSR_SNAPSHOT_FORMAT;
+        if v3 != self.namespace.is_some() || v3 != self.csr.is_some() {
+            return Err(format!(
+                "meta.json is format {} with{} namespace and with{} csr",
+                self.format,
+                if self.namespace.is_some() { "" } else { "out" },
+                if self.csr.is_some() { "" } else { "out" },
+            ));
+        }
+        if let Some(ns) = &self.namespace {
+            // The namespace error quotes the input whole: keep the message bounded.
+            if ehgraph_core::validate_namespace(ns).is_err() {
+                return Err(format!("meta.json namespace {} is not a valid namespace", shown(ns)));
+            }
+        }
+        if v3 {
+            check_entry_fields(
+                &self.snapshot_id,
+                self.graph_version,
+                &self.scope,
+                self.full,
+                self.csr.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Longest untrusted string quoted in a validation message.
+const SHOWN_MAX: usize = 80;
+
+/// `s` quoted for an error message, cut to [`SHOWN_MAX`] bytes (at a char boundary)
+/// so a message never grows with untrusted input.
+pub(crate) fn shown(s: &str) -> String {
+    if s.len() <= SHOWN_MAX {
+        return format!("{s:?}");
+    }
+    let mut end = SHOWN_MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{:?}... ({} bytes)", &s[..end], s.len())
+}
+
+/// The kind of a scope, for messages (never its serialized, possibly large, body).
+fn scope_kind(scope: &Scope) -> &'static str {
+    match scope {
+        Scope::Full => "full",
+        Scope::Filter { .. } => "filter",
+        Scope::Khop { .. } => "khop",
+        Scope::Snapshot { .. } => "snapshot",
+    }
+}
+
+/// The canonical relations of section 4 that a decoded entry carries by itself:
+/// snapshot id `snap-<graph_version>-<n>`; `full == (scope == Full)`; `scope` never
+/// `Snapshot`; digests exactly 64 lowercase hex. Checked on every entry of a
+/// format-3 manifest and on every format-3 `meta.json`.
+pub fn check_snapshot_entry(meta: &SnapshotMeta) -> Result<(), String> {
+    check_entry_fields(
+        &meta.snapshot_id,
+        meta.graph_version,
+        &meta.scope,
+        meta.full,
+        meta.csr.as_ref(),
+    )
+}
+
+/// [`check_snapshot_entry`] over borrowed fields: no allocation beyond a bounded
+/// error message.
+fn check_entry_fields(
+    snapshot_id: &str,
     graph_version: u64,
-    scope: Scope,
-    nodes: u64,
-    edges: u64,
-    bytes: u64,
-    created_at_ms: i64,
+    scope: &Scope,
     full: bool,
+    csr: Option<&CsrMeta>,
+) -> Result<(), String> {
+    match crate::csr::snapshot_id_parts(snapshot_id) {
+        Some((version, _)) if version == graph_version => {}
+        _ => {
+            return Err(format!(
+                "snapshot id {} does not name graph version {graph_version}",
+                shown(snapshot_id)
+            ))
+        }
+    }
+    // From here on the id passed the grammar, so it is short.
+    if matches!(scope, Scope::Snapshot { .. }) {
+        return Err(format!("snapshot {snapshot_id} stores a `snapshot` scope"));
+    }
+    if full != matches!(scope, Scope::Full) {
+        return Err(format!(
+            "snapshot {snapshot_id} has full = {full} with a {} scope",
+            scope_kind(scope)
+        ));
+    }
+    if let Some(csr) = csr {
+        for (name, value) in [
+            ("csr_digest", &csr.csr_digest),
+            ("nodes_digest", &csr.nodes_digest),
+            ("edges_digest", &csr.edges_digest),
+        ] {
+            if crate::vdigest::parse_hex_digest(value).is_none() {
+                return Err(format!(
+                    "snapshot {snapshot_id} {name} is not 64 lowercase hex characters"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The one rule set every manifest reader applies to each snapshot entry (the
+/// writable [`check_manifest`] and the streaming read-only reader alike): a `csr`
+/// block needs a format-3 manifest; a format-3 manifest's entries pass
+/// [`check_snapshot_entry`]; and a `csr` block names `graph.csr` layout 1 and the
+/// [`CSR_DIGEST_ALG`] digest — the only ones a format-3 writer produces, so anything
+/// else in a manifest is refused rather than listed.
+pub(crate) fn check_manifest_entry(format: u32, snap: &SnapshotMeta) -> Result<(), String> {
+    // Every untrusted value is quoted through `shown` (bounded): the read-only path runs
+    // this on budget-charged decodes, so a message must not grow with the input.
+    if snap.csr.is_some() && format < CSR_SNAPSHOT_FORMAT {
+        return Err(format!(
+            "manifest is format {format} but lists snapshot {} with a csr block",
+            shown(&snap.snapshot_id)
+        ));
+    }
+    if format >= CSR_SNAPSHOT_FORMAT {
+        check_snapshot_entry(snap)?;
+    }
+    if let Some(csr) = &snap.csr {
+        check_csr_supported(&snap.snapshot_id, csr)?;
+    }
+    Ok(())
+}
+
+/// `csr.layout == 1` and `csr.digest_alg == "fsverity-sha256-4k"`.
+pub(crate) fn check_csr_supported(snapshot_id: &str, csr: &CsrMeta) -> Result<(), String> {
+    if csr.layout != crate::csr::CSR_LAYOUT_VERSION {
+        return Err(format!(
+            "snapshot {} has unsupported csr layout {} (this build reads layout {})",
+            shown(snapshot_id),
+            csr.layout,
+            crate::csr::CSR_LAYOUT_VERSION
+        ));
+    }
+    if csr.digest_alg != CSR_DIGEST_ALG {
+        return Err(format!(
+            "snapshot {} has unsupported csr digest_alg {} (expected {CSR_DIGEST_ALG:?})",
+            shown(snapshot_id),
+            shown(&csr.digest_alg)
+        ));
+    }
+    Ok(())
+}
+
+/// Format rules of a decoded manifest (section 4): [`check_manifest_entry`] for every
+/// entry.
+pub(crate) fn check_manifest(manifest: &Manifest) -> Result<(), String> {
+    for snap in &manifest.snapshots {
+        check_manifest_entry(manifest.format, snap)?;
+    }
+    Ok(())
+}
+
+/// Whether `dir` holds a [`RESTORE_INCOMPLETE`] entry, by `symlink_metadata`: only
+/// `NotFound` means absent. Any entry — a file, a directory, a symlink (even a
+/// dangling one) — is present; any other error (e.g. permission denied) is returned,
+/// never read as "absent" (`Path::exists` would).
+pub(crate) fn restore_marker_present(dir: &Path) -> Result<bool, EhError> {
+    let marker = dir.join(RESTORE_INCOMPLETE);
+    match fs::symlink_metadata(&marker) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(EhError::unavailable(format!(
+            "could not check for {}: {err}; refusing to open",
+            marker.display()
+        ))),
+    }
+}
+
+/// `cover(manifest) = max(floor_version, max part.last_version)`: the version the
+/// durable sealed parts and the compaction floor together reach (4.1).
+pub(crate) fn cover(manifest: &Manifest) -> u64 {
+    manifest
+        .parts
+        .iter()
+        .map(|part| part.last_version)
+        .max()
+        .unwrap_or(0)
+        .max(manifest.floor_version)
+}
+
+// ---------------------------------------------------------------------------
+// Budget-aware decoding of `SnapshotMeta` / `meta.json` for the read-only path
+// (5.2 step 0, R8-P2-02): the derived impls' field names, `deny_unknown_fields` and
+// defaults, with every retained string, the scope and the struct itself charged to
+// the decode budget before it is allocated.
+
+const META_FIELDS: &[&str] = &[
+    "format",
+    "namespace",
+    "snapshot_id",
+    "graph_version",
+    "scope",
+    "nodes",
+    "edges",
+    "bytes",
+    "created_at_ms",
+    "full",
+    "csr",
+];
+const CSR_FIELDS: &[&str] = &[
+    "layout",
+    "bytes",
+    "digest_alg",
+    "csr_digest",
+    "nodes_digest",
+    "edges_digest",
+];
+
+/// Decodes a manifest snapshot entry (`file = false`) or a `meta.json`
+/// (`file = true`, which also accepts `format` and `namespace`).
+pub(crate) struct SnapshotMetaSeed<'b, 'a> {
+    pub budget: &'b DecodeBudget<'a>,
+    pub file: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for SnapshotMetaSeed<'_, '_> {
+    type Value = SnapshotMetaFile;
+
+    /// `deserialize_any` (not `_map`) so a string in its place reaches the bounded
+    /// `visit_str` below rather than serde_json's `invalid_type`, which quotes it whole.
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<SnapshotMetaFile, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SnapshotMetaSeed<'_, '_> {
+    type Value = SnapshotMetaFile;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a snapshot metadata object")
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<SnapshotMetaFile, E> {
+        Err(refuse_str(&self))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SnapshotMetaFile, A::Error> {
+        let b = self.budget;
+        b.charge::<A::Error>(std::mem::size_of::<SnapshotMetaFile>())?;
+        let mut format: Option<u32> = None;
+        let mut namespace: Option<Option<String>> = None;
+        let mut snapshot_id: Option<String> = None;
+        let mut graph_version: Option<u64> = None;
+        let mut scope: Option<Scope> = None;
+        let mut nodes: Option<u64> = None;
+        let mut edges: Option<u64> = None;
+        let mut bytes: Option<u64> = None;
+        let mut created_at_ms: Option<i64> = None;
+        let mut full: Option<bool> = None;
+        let mut csr: Option<Option<CsrMeta>> = None;
+        while let Some(key) = map.next_key_seed(KeySeed)? {
+            match key.as_str() {
+                "format" if self.file => {
+                    once::<_, A::Error>(&format, "format")?;
+                    format = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "namespace" if self.file => {
+                    once::<_, A::Error>(&namespace, "namespace")?;
+                    namespace = Some(map.next_value_seed(OptStringSeed(b))?);
+                }
+                "snapshot_id" => {
+                    once::<_, A::Error>(&snapshot_id, "snapshot_id")?;
+                    snapshot_id = Some(map.next_value_seed(StringSeed(b))?);
+                }
+                "graph_version" => {
+                    once::<_, A::Error>(&graph_version, "graph_version")?;
+                    graph_version = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "scope" => {
+                    once::<_, A::Error>(&scope, "scope")?;
+                    scope = Some(map.next_value_seed(ScopeSeed(b))?);
+                }
+                "nodes" => {
+                    once::<_, A::Error>(&nodes, "nodes")?;
+                    nodes = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "edges" => {
+                    once::<_, A::Error>(&edges, "edges")?;
+                    edges = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "bytes" => {
+                    once::<_, A::Error>(&bytes, "bytes")?;
+                    bytes = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "created_at_ms" => {
+                    once::<_, A::Error>(&created_at_ms, "created_at_ms")?;
+                    created_at_ms = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "full" => {
+                    once::<_, A::Error>(&full, "full")?;
+                    full = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "csr" => {
+                    once::<_, A::Error>(&csr, "csr")?;
+                    csr = Some(map.next_value_seed(OptCsrSeed(b))?);
+                }
+                other => {
+                    let fields = if self.file { META_FIELDS } else { &META_FIELDS[2..] };
+                    return Err(de::Error::unknown_field(other, fields));
+                }
+            }
+        }
+        Ok(SnapshotMetaFile {
+            format: format.unwrap_or_else(legacy_format),
+            namespace: namespace.flatten(),
+            snapshot_id: need::<_, A::Error>(snapshot_id, "snapshot_id")?,
+            graph_version: need::<_, A::Error>(graph_version, "graph_version")?,
+            scope: need::<_, A::Error>(scope, "scope")?,
+            nodes: need::<_, A::Error>(nodes, "nodes")?,
+            edges: need::<_, A::Error>(edges, "edges")?,
+            bytes: need::<_, A::Error>(bytes, "bytes")?,
+            created_at_ms: need::<_, A::Error>(created_at_ms, "created_at_ms")?,
+            full: need::<_, A::Error>(full, "full")?,
+            csr: csr.flatten(),
+        })
+    }
+}
+
+struct OptCsrSeed<'b, 'a>(&'b DecodeBudget<'a>);
+
+impl<'de> DeserializeSeed<'de> for OptCsrSeed<'_, '_> {
+    type Value = Option<CsrMeta>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptCsrSeed<'_, '_> {
+    type Value = Option<CsrMeta>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a csr object or null")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(CsrVisitor(self.0)).map(Some)
+    }
+}
+
+struct CsrVisitor<'b, 'a>(&'b DecodeBudget<'a>);
+
+impl<'de> Visitor<'de> for CsrVisitor<'_, '_> {
+    type Value = CsrMeta;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a csr object")
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<CsrMeta, E> {
+        Err(refuse_str(&self))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CsrMeta, A::Error> {
+        let b = self.0;
+        let _guard = b.enter::<A::Error>()?;
+        let mut layout: Option<u32> = None;
+        let mut bytes: Option<u64> = None;
+        let mut strings: [Option<String>; 4] = Default::default();
+        while let Some(key) = map.next_key_seed(KeySeed)? {
+            match key.as_str() {
+                "layout" => {
+                    once::<_, A::Error>(&layout, "layout")?;
+                    layout = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                "bytes" => {
+                    once::<_, A::Error>(&bytes, "bytes")?;
+                    bytes = Some(map.next_value_seed(ScalarSeed::new())?);
+                }
+                other => {
+                    let Some(i) = CSR_FIELDS[2..].iter().position(|f| *f == other) else {
+                        return Err(de::Error::unknown_field(other, CSR_FIELDS));
+                    };
+                    once::<_, A::Error>(&strings[i], CSR_FIELDS[i + 2])?;
+                    strings[i] = Some(map.next_value_seed(StringSeed(b))?);
+                }
+            }
+        }
+        let [digest_alg, csr_digest, nodes_digest, edges_digest] = strings;
+        Ok(CsrMeta {
+            layout: need::<_, A::Error>(layout, "layout")?,
+            bytes: need::<_, A::Error>(bytes, "bytes")?,
+            digest_alg: need::<_, A::Error>(digest_alg, "digest_alg")?,
+            csr_digest: need::<_, A::Error>(csr_digest, "csr_digest")?,
+            nodes_digest: need::<_, A::Error>(nodes_digest, "nodes_digest")?,
+            edges_digest: need::<_, A::Error>(edges_digest, "edges_digest")?,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -535,6 +1222,20 @@ impl Store {
         if cfg.instance_id.is_empty() || cfg.domain.is_empty() {
             return Err(EhError::invalid("instance_id and domain are required"));
         }
+        if !(MIN_SNAPSHOT_META_BYTES..=MAX_SNAPSHOT_META_BYTES).contains(&cfg.max_snapshot_meta_bytes) {
+            return Err(EhError::invalid(format!(
+                "max_snapshot_meta_bytes must be {MIN_SNAPSHOT_META_BYTES}..={MAX_SNAPSHOT_META_BYTES}, \
+                 got {}",
+                cfg.max_snapshot_meta_bytes
+            )));
+        }
+        if restore_marker_present(&cfg.data_dir)? {
+            return Err(EhError::unavailable(format!(
+                "{} contains {RESTORE_INCOMPLETE}: a restore into it was interrupted; run the \
+                 restore again before opening it",
+                cfg.data_dir.display()
+            )));
+        }
         let identity = if cfg.claim_identity {
             Some(IdentityClaim::acquire(&cfg.instance_id, &cfg.domain)?)
         } else {
@@ -556,6 +1257,7 @@ impl Store {
             inner: Mutex::new(Inner {
                 namespaces,
                 recent: RecentBudget::default(),
+                removals: Removals::default(),
             }),
         })
     }
@@ -955,7 +1657,8 @@ impl Store {
     }
 
     pub fn create_snapshot(&self, namespace: &str, scope: &Scope) -> Result<SnapshotInfo, EhError> {
-        let mut inner = self.lock()?;
+        let mut guard = self.lock()?;
+        let inner = &mut *guard;
         let ns = inner
             .namespaces
             .get_mut(namespace)
@@ -963,11 +1666,16 @@ impl Store {
         if let Scope::Snapshot { snapshot_id } = scope {
             return snapshot_by_id(namespace, ns, snapshot_id);
         }
-        let info = write_snapshot(&self.cfg, namespace, ns, scope)?;
-        let retired = retain_snapshots(&self.cfg, namespace, &mut ns.manifest);
-        write_manifest(&self.cfg, namespace, &ns.manifest)?;
-        remove_dirs(retired);
+        // Clone, then commit only after the manifest write succeeded (section 4), so a
+        // failed write leaves `ns.manifest` equal to `manifest.json`.
+        let mut candidate = ns.manifest.clone();
+        let info = write_snapshot_of(&self.cfg, namespace, &mut candidate, &ns.graph, scope)?;
+        let retired = retain_snapshots(&self.cfg, namespace, &mut candidate);
+        write_manifest(&self.cfg, namespace, &mut candidate)?;
+        ns.manifest = candidate;
         let _ = write_head_file(&self.cfg, namespace, ns);
+        // Retired directories go only once no backup pin holds them (4.1).
+        inner.removals.remove_or_defer(retired)?;
         Ok(to_info(namespace, &info))
     }
 
@@ -1066,45 +1774,24 @@ impl Store {
         Ok(())
     }
 
-    pub fn prepare_backup(&self) -> Result<BackupPlan, EhError> {
+    /// Seal, then capture one coherent backup plan under the store lock (section 4.1).
+    ///
+    /// Per namespace, the durable `manifest.json` bytes are read and decoded under the
+    /// lock (every manifest write runs under it), and everything the ship publishes is
+    /// derived from those bytes alone: the leaves (parts; per snapshot `nodes.arrow`,
+    /// `edges.arrow`, `meta.json`, and `graph.csr` when it has a `csr` block),
+    /// `sealed_version = cover(manifest)`, the head and the format. If the decoded
+    /// manifest differs from the in-memory one (an earlier manifest write failed), the
+    /// plan is refused with `UNAVAILABLE` and nothing is pinned.
+    ///
+    /// The returned [`BackupPin`] defers every leaf deletion until it drops.
+    pub fn prepare_backup(&self) -> Result<PreparedBackup<'_>, EhError> {
         self.seal_for_backup()?;
-        let inner = self.lock()?;
+        let mut guard = self.lock()?;
+        let inner = &mut *guard;
         let mut namespaces = Vec::new();
         for (name, ns) in &inner.namespaces {
-            let mut files = Vec::new();
-            for part in &ns.manifest.parts {
-                let relative = PathBuf::from("namespaces").join(name).join(&part.file);
-                files.push((self.cfg.data_dir.join(&relative), relative));
-            }
-            for snap in &ns.manifest.snapshots {
-                for leaf in ["nodes.arrow", "edges.arrow", "meta.json"] {
-                    let relative = PathBuf::from("namespaces")
-                        .join(name)
-                        .join("snapshots")
-                        .join(&snap.snapshot_id)
-                        .join(leaf);
-                    files.push((self.cfg.data_dir.join(&relative), relative));
-                }
-            }
-            let manifest_rel = PathBuf::from("namespaces").join(name).join("manifest.json");
-            files.push((self.cfg.data_dir.join(&manifest_rel), manifest_rel));
-            let head_relative = PathBuf::from("namespaces").join(name).join("head.json");
-            let head = HeadFile {
-                format: current_format(),
-                graph_version: ns.sealed_version,
-                sealed_version: ns.sealed_version,
-                manifest_version: ns.manifest.version,
-                last_write_ms: ns.last_write_ms,
-            };
-            namespaces.push(BackupNamespace {
-                namespace: name.clone(),
-                head_version: ns.head,
-                sealed_version: ns.sealed_version,
-                last_write_ms: ns.last_write_ms,
-                files,
-                head_relative,
-                head_json: serde_json::to_string_pretty(&head)?,
-            });
+            namespaces.push(self.backup_namespace(name, ns)?);
         }
         let mut schema_files = Vec::new();
         let schema_dir = self.cfg.data_dir.join("schemas");
@@ -1117,12 +1804,109 @@ impl Store {
                 }
             }
         }
-        Ok(BackupPlan {
+        let plan = BackupPlan {
             instance_id: self.cfg.instance_id.clone(),
             domain: self.cfg.domain.clone(),
             namespaces,
             instance_file: self.cfg.data_dir.join("instance.json"),
             schema_files,
+        };
+        // Pinned under the same lock that captured the plan, and only once nothing
+        // can fail any more (a refused plan leaves no pin behind).
+        inner.removals.pin();
+        drop(guard);
+        Ok(PreparedBackup {
+            plan,
+            pin: BackupPin { store: self },
+        })
+    }
+
+    /// Number of backup pins held (tests).
+    #[doc(hidden)]
+    pub fn testing_backup_pins(&self) -> u32 {
+        self.inner
+            .lock()
+            .map(|inner| inner.removals.pins)
+            .unwrap_or(0)
+    }
+
+    /// Paths of the removals deferred by backup pins (tests).
+    #[doc(hidden)]
+    pub fn testing_deferred_removals(&self) -> Vec<PathBuf> {
+        self.inner
+            .lock()
+            .map(|inner| {
+                inner
+                    .removals
+                    .deferred
+                    .iter()
+                    .map(|r| match r {
+                        Removal::File(p) | Removal::Dir(p) => p.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One namespace of [`Self::prepare_backup`], from its durable `manifest.json`.
+    /// Called under the store lock.
+    fn backup_namespace(&self, name: &str, ns: &Namespace) -> Result<BackupNamespace, EhError> {
+        let ns_rel = PathBuf::from("namespaces").join(name);
+        let manifest_relative = ns_rel.join("manifest.json");
+        let manifest_path = self.cfg.data_dir.join(&manifest_relative);
+        let manifest_json = fs::read(&manifest_path).map_err(|err| {
+            EhError::unavailable(format!(
+                "namespace {name}: could not read {} for the backup plan: {err}",
+                manifest_path.display()
+            ))
+        })?;
+        let durable: Manifest = decode_marked(&manifest_json, &manifest_path)?;
+        check_manifest(&durable).map_err(|detail| {
+            EhError::unavailable(format!("{} is damaged: {detail}", manifest_path.display()))
+        })?;
+        let sealed = cover(&durable);
+        if durable != ns.manifest || sealed != ns.sealed_version {
+            return Err(EhError::unavailable(format!(
+                "namespace {name}: in-memory manifest differs from durable manifest.json (an earlier \
+                 manifest write failed); retry after the next successful write or reopen the store"
+            )));
+        }
+        let mut files = Vec::new();
+        for part in &durable.parts {
+            let relative = ns_rel.join(&part.file);
+            files.push((self.cfg.data_dir.join(&relative), relative));
+        }
+        for snap in &durable.snapshots {
+            let dir = ns_rel.join("snapshots").join(&snap.snapshot_id);
+            let mut leaves = vec!["nodes.arrow", "edges.arrow"];
+            if snap.csr.is_some() {
+                leaves.push("graph.csr");
+            }
+            leaves.push("meta.json");
+            for leaf in leaves {
+                let relative = dir.join(leaf);
+                files.push((self.cfg.data_dir.join(&relative), relative));
+            }
+        }
+        let head = HeadFile {
+            format: current_format(),
+            graph_version: sealed,
+            sealed_version: sealed,
+            manifest_version: durable.version,
+            last_write_ms: ns.last_write_ms,
+        };
+        Ok(BackupNamespace {
+            namespace: name.to_string(),
+            head_version: ns.head,
+            sealed_version: sealed,
+            last_write_ms: ns.last_write_ms,
+            files,
+            manifest_relative,
+            manifest_format: durable.format,
+            manifest_version: durable.version,
+            manifest_json,
+            head_relative: ns_rel.join("head.json"),
+            head_json: serde_json::to_string_pretty(&head)?,
         })
     }
 
@@ -1338,7 +2122,8 @@ impl Store {
         min_parts: usize,
         crash: Option<CompactCrash>,
     ) -> Result<CompactionReport, EhError> {
-        let mut inner = self.lock()?;
+        let mut guard = self.lock()?;
+        let inner = &mut *guard;
         let ns = inner
             .namespaces
             .get_mut(namespace)
@@ -1406,21 +2191,19 @@ impl Store {
             .iter()
             .find(|snap| snap.full && snap.graph_version == new_floor)
             .map(|snap| snap.snapshot_id.clone());
+        // The candidate manifest is committed to memory only after `write_manifest`
+        // succeeded (section 4, R6-P1-04).
+        let mut candidate = ns.manifest.clone();
         let snapshot_id = match existing {
             Some(id) => id,
             None if new_floor == ns.head => {
-                write_snapshot(&self.cfg, namespace, ns, &Scope::Full)?.snapshot_id
+                write_snapshot_of(&self.cfg, namespace, &mut candidate, &ns.graph, &Scope::Full)?
+                    .snapshot_id
             }
             None => {
                 let at_floor = materialize_to(&self.cfg, namespace, &ns.manifest, new_floor)?;
-                write_snapshot_of(
-                    &self.cfg,
-                    namespace,
-                    &mut ns.manifest,
-                    &at_floor,
-                    &Scope::Full,
-                )?
-                .snapshot_id
+                write_snapshot_of(&self.cfg, namespace, &mut candidate, &at_floor, &Scope::Full)?
+                    .snapshot_id
             }
         };
         if crash == Some(CompactCrash::BeforeManifest) {
@@ -1429,29 +2212,32 @@ impl Store {
 
         // 2. The new manifest: parts gone, floor raised, floor snapshot pinned.
         let dropped: Vec<u64> = candidates.iter().map(|p| p.seq).collect();
-        ns.manifest
+        candidate
             .parts
             .retain(|part| !dropped.contains(&part.seq));
-        ns.manifest.floor_version = ns.manifest.floor_version.max(new_floor);
-        ns.manifest.floor_snapshot = Some(snapshot_id.clone());
-        ns.manifest.version += 1;
-        let retired = retain_snapshots(&self.cfg, namespace, &mut ns.manifest);
-        write_manifest(&self.cfg, namespace, &ns.manifest)?;
+        candidate.floor_version = candidate.floor_version.max(new_floor);
+        candidate.floor_snapshot = Some(snapshot_id.clone());
+        candidate.version += 1;
+        let retired = retain_snapshots(&self.cfg, namespace, &mut candidate);
+        write_manifest(&self.cfg, namespace, &mut candidate)?;
+        ns.manifest = candidate;
         write_head_file(&self.cfg, namespace, ns)?;
         if crash == Some(CompactCrash::AfterManifest) {
             return Ok(report);
         }
 
-        // 3. Only now remove the folded parts.
+        // 3. Only now remove the folded parts, and the retired snapshots — or defer
+        //    both while a backup pin holds them (4.1).
         let dir = ns_dir(&self.cfg, namespace);
+        let mut removals = Vec::with_capacity(candidates.len() + retired.len());
         for part in &candidates {
-            fs::remove_file(dir.join(&part.file))?;
+            removals.push(Removal::File(dir.join(&part.file)));
             ns.part_max_ts.remove(&part.seq);
             report.dropped_parts += 1;
             report.dropped_bytes += part.bytes;
         }
-        fsync_dir(&dir.join("changelog"))?;
-        remove_dirs(retired);
+        removals.extend(retired);
+        inner.removals.remove_or_defer(removals)?;
         report.floor_version = ns.manifest.floor_version;
         report.floor_snapshot = Some(snapshot_id);
         tracing::info!(
@@ -1671,12 +2457,9 @@ fn recover_namespace(cfg: &StoreConfig, namespace: &str) -> Result<Namespace, Eh
     let last_write_ms = head_file.map(|head| head.last_write_ms).unwrap_or(0);
     let (active_records, active_bytes, active_opened_ms, next_seq) =
         scan_active(cfg, namespace, &manifest)?;
-    let sealed_version = manifest
-        .parts
-        .iter()
-        .map(|part| part.last_version)
-        .max()
-        .unwrap_or(0);
+    // The same `cover` the backup plan derives from the durable manifest (4.1), so a
+    // compacted manifest with no parts left reopens at its floor, not 0.
+    let sealed_version = cover(&manifest);
     let graph_bytes = graph_resident_bytes(&graph);
     let edge_id_bytes = graph.edges.keys().map(|id| id.len() as u64).sum();
     let replay_ms = started.elapsed().as_millis() as u64;
@@ -1781,7 +2564,9 @@ fn adopt_unlisted_parts(
         manifest.version += 1;
         tracing::warn!(namespace, %name, "adopted a sealed part missing from the manifest");
     }
-    write_manifest(cfg, namespace, manifest)?;
+    let mut candidate = manifest.clone();
+    write_manifest(cfg, namespace, &mut candidate)?;
+    *manifest = candidate;
     Ok(())
 }
 
@@ -1930,7 +2715,7 @@ fn ensure_namespace<'a>(
         fs::create_dir_all(dir.join("changelog"))?;
         fs::create_dir_all(dir.join("snapshots"))?;
         fs::create_dir_all(dir.join("derived"))?;
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             format: current_format(),
             version: 0,
             namespace: namespace.to_string(),
@@ -1939,7 +2724,7 @@ fn ensure_namespace<'a>(
             floor_version: 0,
             floor_snapshot: None,
         };
-        write_manifest(cfg, namespace, &manifest)?;
+        write_manifest(cfg, namespace, &mut manifest)?;
         let active = dir.join("changelog").join("active.part");
         File::create(&active)?.sync_all()?;
         let opened = now_ms();
@@ -2043,7 +2828,7 @@ fn seal_namespace(cfg: &StoreConfig, ns: &mut Namespace, namespace: &str) -> Res
             seq: ns.next_seq,
         })?,
     )?;
-    write_manifest(cfg, namespace, &ns.manifest)?;
+    write_manifest(cfg, namespace, &mut ns.manifest)?;
     write_head_file(cfg, namespace, ns)?;
     tracing::info!(
         namespace,
@@ -2073,7 +2858,7 @@ fn append_raw(
 /// compaction floor's. Returns their directories, for the caller to delete **after**
 /// the new manifest is durable (so a crash never leaves a manifest naming a deleted
 /// snapshot).
-fn retain_snapshots(cfg: &StoreConfig, namespace: &str, manifest: &mut Manifest) -> Vec<PathBuf> {
+fn retain_snapshots(cfg: &StoreConfig, namespace: &str, manifest: &mut Manifest) -> Vec<Removal> {
     let keep = cfg.snapshot_keep.max(1);
     let mut removed = Vec::new();
     while manifest.snapshots.len() > keep {
@@ -2085,34 +2870,25 @@ fn retain_snapshots(cfg: &StoreConfig, namespace: &str, manifest: &mut Manifest)
             break;
         };
         let snap = manifest.snapshots.remove(index);
-        removed.push(
+        removed.push(Removal::Dir(
             ns_dir(cfg, namespace)
                 .join("snapshots")
                 .join(&snap.snapshot_id),
-        );
+        ));
     }
     removed
 }
 
-fn remove_dirs(dirs: Vec<PathBuf>) {
-    for dir in dirs {
-        if let Err(err) = fs::remove_dir_all(&dir) {
-            tracing::warn!(dir = %dir.display(), %err, "could not remove a retired snapshot");
-        }
-    }
-}
-
-/// Write a snapshot of `ns` at its head and add it to the manifest (not yet written).
-fn write_snapshot(
-    cfg: &StoreConfig,
-    namespace: &str,
-    ns: &mut Namespace,
-    scope: &Scope,
-) -> Result<SnapshotMeta, EhError> {
-    write_snapshot_of(cfg, namespace, &mut ns.manifest, &ns.graph, scope)
-}
-
 /// Write a snapshot of `graph` (at `graph.version`) and add it to `manifest`.
+///
+/// Section 1 order: build both Arrow files and `graph.csr` in memory, validate the CSR
+/// against them (2.5, Full), serialize `meta.json` and check it against
+/// `max_snapshot_meta_bytes` and [`ehgraph_core::META_MAX_DEPTH`] — all before any
+/// file is written — then `nodes.arrow` → `edges.arrow` → `graph.csr` → `meta.json`,
+/// each with `atomic_write`. The caller writes the manifest. Any failure before the
+/// first write leaves the disk and `manifest` unchanged; a graph layout 1 cannot
+/// represent fails with `invalid("graph too large for graph.csr layout 1")` (never a
+/// downgrade to a v2 snapshot, O5).
 fn write_snapshot_of(
     cfg: &StoreConfig,
     namespace: &str,
@@ -2122,25 +2898,138 @@ fn write_snapshot_of(
 ) -> Result<SnapshotMeta, EhError> {
     let scoped = graph.apply_scope(scope)?;
     let snapshot_id = format!("snap-{}-{}", graph.version, manifest.version + 1);
-    let node_bytes = batches_to_ipc(&nodes_to_batch(&scoped.node_list())?)?;
-    let edge_bytes = batches_to_ipc(&edges_to_batch(&scoped.edge_list())?)?;
-    let dir = ns_dir(cfg, namespace).join("snapshots").join(&snapshot_id);
-    atomic_write(&dir.join("nodes.arrow"), &node_bytes)?;
-    atomic_write(&dir.join("edges.arrow"), &edge_bytes)?;
+    let nodes = scoped.node_list();
+    let edges = scoped.edge_list();
+    let node_bytes = batches_to_ipc(&nodes_to_batch(&nodes)?)?;
+    let edge_bytes = batches_to_ipc(&edges_to_batch(&edges)?)?;
+    let nodes_digest = fsverity_digest(&node_bytes);
+    let edges_digest = fsverity_digest(&edge_bytes);
+    let csr_bytes = {
+        let source = SliceSource {
+            nodes: &nodes,
+            edges: &edges,
+        };
+        let build = CsrBuild::from_source(&source)?;
+        write_csr(
+            &build,
+            &CsrIdentity {
+                graph_version: graph.version,
+                snapshot_id: &snapshot_id,
+                namespace,
+                nodes_arrow_len: node_bytes.len() as u64,
+                edges_arrow_len: edge_bytes.len() as u64,
+                nodes_arrow_digest: nodes_digest,
+                edges_arrow_digest: edges_digest,
+            },
+        )?
+    };
+    drop((nodes, edges));
+    // Write-time Full validation (section 1): the exact bytes about to be written go
+    // through the same readers and 2.5 checks a read-only open runs.
+    {
+        let label = snapshot_id.as_str();
+        let csr = CsrLayout::open(SnapshotBytes::heap_copy(&csr_bytes), label)
+            .map_err(|err| err.into_eh(&snapshot_id))?;
+        let nodes_view =
+            ArrowView::open(SnapshotBytes::heap_copy(&node_bytes), TableKind::Nodes, label)?;
+        let edges_view =
+            ArrowView::open(SnapshotBytes::heap_copy(&edge_bytes), TableKind::Edges, label)?;
+        validate_full(&csr, &nodes_view, &edges_view)?;
+    }
+    let arrow_bytes = (node_bytes.len() as u64)
+        .checked_add(edge_bytes.len() as u64)
+        .ok_or_else(|| EhError::invalid("graph too large for graph.csr layout 1"))?;
     let info = SnapshotMeta {
         snapshot_id,
         graph_version: graph.version,
         scope: scope.clone(),
         nodes: scoped.nodes.len() as u64,
         edges: scoped.edges.len() as u64,
-        bytes: (node_bytes.len() + edge_bytes.len()) as u64,
+        bytes: arrow_bytes,
         created_at_ms: now_ms(),
         full: matches!(scope, Scope::Full),
+        csr: Some(CsrMeta {
+            layout: CSR_LAYOUT_VERSION,
+            bytes: csr_bytes.len() as u64,
+            digest_alg: CSR_DIGEST_ALG.to_string(),
+            csr_digest: hex(&fsverity_digest(&csr_bytes)),
+            nodes_digest: hex(&nodes_digest),
+            edges_digest: hex(&edges_digest),
+        }),
     };
-    atomic_write(&dir.join("meta.json"), &serde_json::to_vec_pretty(&info)?)?;
+    let meta_file = SnapshotMetaFile {
+        format: CSR_SNAPSHOT_FORMAT,
+        namespace: Some(namespace.to_string()),
+        snapshot_id: info.snapshot_id.clone(),
+        graph_version: info.graph_version,
+        scope: info.scope.clone(),
+        nodes: info.nodes,
+        edges: info.edges,
+        bytes: info.bytes,
+        created_at_ms: info.created_at_ms,
+        full: info.full,
+        csr: info.csr.clone(),
+    };
+    meta_file.check().map_err(EhError::invalid)?;
+    let meta_json = serde_json::to_vec_pretty(&meta_file)?;
+    check_meta_limits(&meta_json, cfg.max_snapshot_meta_bytes)?;
+    let dir = ns_dir(cfg, namespace).join("snapshots").join(&info.snapshot_id);
+    atomic_write(&dir.join("nodes.arrow"), &node_bytes)?;
+    atomic_write(&dir.join("edges.arrow"), &edge_bytes)?;
+    atomic_write(&dir.join("graph.csr"), &csr_bytes)?;
+    atomic_write(&dir.join("meta.json"), &meta_json)?;
     manifest.snapshots.push(info.clone());
     manifest.version += 1;
     Ok(info)
+}
+
+/// The write-side metadata limit (section 4): the serialized `meta.json` (and so the
+/// manifest entry) is at most `limit` bytes and nests less deeply than
+/// [`ehgraph_core::META_MAX_DEPTH`], so every reader can decode it.
+pub(crate) fn check_meta_limits(json: &[u8], limit: u64) -> Result<(), EhError> {
+    if json.len() as u64 > limit {
+        return Err(EhError::invalid(format!(
+            "snapshot metadata is {} bytes, above max_snapshot_meta_bytes ({limit})",
+            json.len()
+        )));
+    }
+    // serde_json refuses a document nesting `META_MAX_DEPTH` containers. The manifest
+    // holds this object two levels deeper (manifest object, `snapshots` list), so the
+    // entry must leave room for both or the manifest would not decode.
+    if json_depth(json) + 2 >= ehgraph_core::META_MAX_DEPTH {
+        return Err(EhError::invalid(format!(
+            "snapshot metadata is nested too deeply (at most {} levels)",
+            ehgraph_core::META_MAX_DEPTH - 3
+        )));
+    }
+    Ok(())
+}
+
+/// Maximum nesting depth of arrays and objects in well-formed JSON `bytes`.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
 }
 
 fn snapshot_by_id(
@@ -2204,22 +3093,42 @@ fn read_manifest(cfg: &StoreConfig, namespace: &str) -> Result<Manifest, EhError
             floor_snapshot: None,
         });
     }
-    decode_marked(&fs::read(&path)?, &path)
+    let manifest: Manifest = decode_marked(&fs::read(&path)?, &path)?;
+    check_manifest(&manifest).map_err(|detail| {
+        EhError::unavailable(format!(
+            "{} is damaged: {detail}",
+            path.display()
+        ))
+    })?;
+    Ok(manifest)
 }
 
-fn write_manifest(cfg: &StoreConfig, namespace: &str, manifest: &Manifest) -> Result<(), EhError> {
-    // The lowest format that describes it: only a compacted manifest is format 2, so
-    // an older build can open the directory until compaction has run (E9).
+/// Write `manifest` at its canonical format ([`manifest_format`]) and, once the write
+/// succeeded, commit that format to `manifest` (R7-P1-01), so the in-memory manifest
+/// always equals the decoded `manifest.json`. On failure `manifest` is unchanged.
+fn write_manifest(cfg: &StoreConfig, namespace: &str, manifest: &mut Manifest) -> Result<(), EhError> {
     let mut out = manifest.clone();
-    out.format = if out.floor_version > 0 {
-        crate::format::COMPACTED_MANIFEST_FORMAT
-    } else {
-        current_format()
-    };
+    out.format = manifest_format(&out);
     atomic_write(
         &ns_dir(cfg, namespace).join("manifest.json"),
         &serde_json::to_vec_pretty(&out)?,
-    )
+    )?;
+    manifest.format = out.format;
+    Ok(())
+}
+
+/// The lowest format that describes `manifest` (E9): 3 while any listed snapshot has
+/// a `graph.csr`, else 2 when compacted, else 1. So an older build can open the
+/// directory until a feature it does not know is actually in use, and again once
+/// retention has dropped the last CSR snapshot.
+pub(crate) fn manifest_format(manifest: &Manifest) -> u32 {
+    if manifest.snapshots.iter().any(|snap| snap.csr.is_some()) {
+        CSR_SNAPSHOT_FORMAT
+    } else if manifest.floor_version > 0 {
+        crate::format::COMPACTED_MANIFEST_FORMAT
+    } else {
+        current_format()
+    }
 }
 
 fn read_head_file(cfg: &StoreConfig, namespace: &str) -> Result<Option<HeadFile>, EhError> {
@@ -2267,7 +3176,7 @@ fn ns_dir(cfg: &StoreConfig, namespace: &str) -> PathBuf {
     cfg.data_dir.join("namespaces").join(namespace)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), EhError> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), EhError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

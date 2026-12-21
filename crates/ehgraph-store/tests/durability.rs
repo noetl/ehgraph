@@ -257,7 +257,8 @@ fn age_seal_bounds_the_open_part() {
         .unwrap();
     assert_eq!(store.sealed_version("lab").unwrap(), 1);
     assert_eq!(store.head("lab").unwrap(), 1);
-    let plan = store.prepare_backup().unwrap();
+    let prepared = store.prepare_backup().unwrap();
+    let plan = &prepared.plan;
     let ns = &plan.namespaces[0];
     assert_eq!(ns.sealed_version, ns.head_version);
     assert!(ns

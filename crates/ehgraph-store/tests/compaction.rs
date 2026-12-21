@@ -178,10 +178,13 @@ fn open_after_compaction_equals_open_before() {
         after.log_parts,
         "files match the manifest"
     );
+    // Compaction writes its floor snapshot with a graph.csr (on by default), so the
+    // manifest is format 3; with CSR snapshots off it is format 2 (see
+    // `readonly_snapshots.rs`, `retention_returns_the_manifest_from_format_3_to_2`).
     assert_eq!(
         manifest_format(dir.path()),
-        2,
-        "a compacted manifest is format 2 (E9)"
+        u64::from(ehgraph_store::format::CSR_SNAPSHOT_FORMAT),
+        "a compacted manifest listing a CSR snapshot is format 3 (E9)"
     );
 
     let reopened = Store::open(cfg(dir.path())).unwrap();

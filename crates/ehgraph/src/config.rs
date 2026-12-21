@@ -139,13 +139,26 @@ pub struct StoreSection {
     #[serde(default = "default_idempotency_max_keys")]
     pub idempotency_max_keys: u64,
     /// Fold shipped, sealed change-log parts into a full snapshot after each
-    /// successful backup (C02). Off by default. Turning it on makes compacted
-    /// manifests format 2, which older builds refuse (E9).
+    /// successful backup (C02). Off by default. A compacted manifest records a
+    /// compaction floor, which older builds refuse (E9): it is format 3 while any
+    /// format-3 (CSR) snapshot remains listed — normally the case, since compaction
+    /// writes its floor snapshot with a `graph.csr` — and format 2 only when no CSR
+    /// snapshot remains listed.
     #[serde(default)]
     pub compaction: bool,
     /// Compact only when at least this many parts can go.
     #[serde(default = "default_compact_min_parts")]
     pub compact_min_parts: usize,
+    /// Largest serialized snapshot `meta.json` (and so manifest entry) a new snapshot
+    /// may have; a larger one (e.g. a huge `Filter`/`Khop` scope) is refused with
+    /// `invalid` before any file is written (piece 3, section 4). Default 1 MiB,
+    /// accepted range 64 KiB..=16 MiB (never above the read-only default admission).
+    #[serde(default = "default_max_snapshot_meta_bytes")]
+    pub max_snapshot_meta_bytes: u64,
+}
+
+fn default_max_snapshot_meta_bytes() -> u64 {
+    ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES
 }
 
 fn default_compact_min_parts() -> usize {
@@ -206,6 +219,7 @@ impl Default for StoreSection {
             idempotency_max_keys: default_idempotency_max_keys(),
             compaction: false,
             compact_min_parts: default_compact_min_parts(),
+            max_snapshot_meta_bytes: default_max_snapshot_meta_bytes(),
         }
     }
 }
@@ -255,6 +269,16 @@ impl GraphConfig {
             return Err(EhError::invalid(
                 "store.idempotency_window_s and store.idempotency_max_keys must be at least 1",
             ));
+        }
+        let meta_range =
+            ehgraph_store::MIN_SNAPSHOT_META_BYTES..=ehgraph_store::MAX_SNAPSHOT_META_BYTES;
+        if !meta_range.contains(&self.store.max_snapshot_meta_bytes) {
+            return Err(EhError::invalid(format!(
+                "store.max_snapshot_meta_bytes must be {}..={}, got {}",
+                ehgraph_store::MIN_SNAPSHOT_META_BYTES,
+                ehgraph_store::MAX_SNAPSHOT_META_BYTES,
+                self.store.max_snapshot_meta_bytes
+            )));
         }
         // A bad backup_prefix or [backup] section is a config error at open, not at
         // the first scheduled ship. Building the target does no I/O.
@@ -309,6 +333,7 @@ impl GraphConfig {
             },
             // Set by open from the resolved budgets (they depend on the mode).
             resident_graph_bytes: 0,
+            max_snapshot_meta_bytes: self.store.max_snapshot_meta_bytes,
         }
     }
 
@@ -378,4 +403,40 @@ fn default_keep() -> usize {
 }
 fn default_auth_mode() -> String {
     "bearer".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(store: &str) -> Result<GraphConfig, EhError> {
+        GraphConfig::from_toml(&format!(
+            "instance_id = \"cfg-test\"\ndomain = \"test\"\ndata_dir = \"/tmp/ehgraph-cfg-test\"\n\
+             backup_prefix = \"/tmp/ehgraph-cfg-test-backup\"\n\n[store]\n{store}\n"
+        ))
+    }
+
+    #[test]
+    fn max_snapshot_meta_bytes_defaults_and_reaches_the_store_config() {
+        let cfg = parse("").unwrap();
+        assert_eq!(cfg.store.max_snapshot_meta_bytes, ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES);
+        assert_eq!(
+            cfg.store_config().max_snapshot_meta_bytes,
+            ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES
+        );
+        assert_eq!(StoreSection::default().max_snapshot_meta_bytes, ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES);
+        let cfg = parse("max_snapshot_meta_bytes = 4194304").unwrap();
+        assert_eq!(cfg.store_config().max_snapshot_meta_bytes, 4 << 20);
+    }
+
+    #[test]
+    fn max_snapshot_meta_bytes_outside_its_range_is_refused_at_load() {
+        for bad in [ehgraph_store::MIN_SNAPSHOT_META_BYTES - 1, ehgraph_store::MAX_SNAPSHOT_META_BYTES + 1] {
+            let err = parse(&format!("max_snapshot_meta_bytes = {bad}")).unwrap_err();
+            assert!(err.message.contains("max_snapshot_meta_bytes"), "{}", err.message);
+        }
+        for good in [ehgraph_store::MIN_SNAPSHOT_META_BYTES, ehgraph_store::MAX_SNAPSHOT_META_BYTES] {
+            parse(&format!("max_snapshot_meta_bytes = {good}")).unwrap();
+        }
+    }
 }

@@ -247,7 +247,11 @@ impl Backup {
     }
 
     fn ship_locked(&self, store: &Store, shipped_at_ms: i64) -> Result<Checkpoint, EhError> {
-        let plan = store.prepare_backup()?;
+        // The pin defers every leaf deletion (compaction, retention) until this ship is
+        // done with the files the plan names; it drops at the end of this function.
+        let prepared = store.prepare_backup()?;
+        let _pin = prepared.pin;
+        let plan = prepared.plan;
         if plan.instance_id != store.instance_id() {
             return Err(EhError::unavailable("backup plan identity mismatch"));
         }
@@ -259,18 +263,12 @@ impl Backup {
         }
         let mut namespaces = BTreeMap::new();
         for ns in &plan.namespaces {
-            let mut manifests = Vec::new();
             for (src, relative) in &ns.files {
-                if relative.ends_with("manifest.json") {
-                    manifests.push((src, relative));
-                } else {
-                    written += target.put_file_if_absent(&key_for(relative), src)? as usize;
-                }
+                written += target.put_file_if_absent(&key_for(relative), src)? as usize;
             }
-            // The manifest names the parts above, so it follows them.
-            for (src, relative) in manifests {
-                target.put(&key_for(relative), &fs::read(src)?)?;
-            }
+            // The manifest names the leaves above, so it follows them. Ship the bytes
+            // captured with the plan, never a later read of the file (4.1).
+            target.put(&key_for(&ns.manifest_relative), &ns.manifest_json)?;
             // Head is written after the immutable objects it names.
             target.put(&key_for(&ns.head_relative), ns.head_json.as_bytes())?;
             namespaces.insert(
@@ -439,7 +437,7 @@ pub fn planned_relative_paths(plan: &BackupPlan) -> Vec<PathBuf> {
             ns.files
                 .iter()
                 .map(|(_, rel)| rel.clone())
-                .chain(std::iter::once(ns.head_relative.clone()))
+                .chain([ns.manifest_relative.clone(), ns.head_relative.clone()])
         })
         .collect()
 }

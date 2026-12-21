@@ -65,6 +65,7 @@ use crate::format::{
 use crate::mapped::{
     for_each_chunk, FileSource, HeapFile, MapProof, MappedFile, Mem, ReadAt, SnapshotBytes,
 };
+use crate::open_timing::{enter, OpenPhase};
 use crate::store::{
     check_csr_supported, CsrMeta, SnapshotMeta, SnapshotMetaFile, RESTORE_INCOMPLETE,
 };
@@ -978,6 +979,17 @@ fn open_data_file(ctx: &Ctx<'_>, name: &str) -> Result<(File, u64), EhError> {
 }
 
 fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<SnapshotFiles, EhError> {
+    let opened = open_snapshot_steps(ctx, reservation);
+    // What the caller does with the files (for `ReadOnlySnapshot`, the session graph)
+    // is timed apart from the open's own steps (`open_timing`, benchmarks only).
+    enter(OpenPhase::AfterFiles);
+    opened
+}
+
+fn open_snapshot_steps(
+    ctx: Ctx<'_>,
+    reservation: Arc<Reservation>,
+) -> Result<SnapshotFiles, EhError> {
     let id = ctx.snapshot_id.clone();
     // Step 1: identity.
     let canonical = fs::canonicalize(&ctx.dir).map_err(|err| {
@@ -998,6 +1010,7 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
     }
 
     // Step 2: meta.json (admission, budgeted decode, section-4 rules, binding).
+    enter(OpenPhase::Meta);
     let meta = read_meta(&ctx, &reservation)?;
     // Post-decode checks: no copy of the decoded value (the `csr` block is borrowed,
     // never cloned) and their errors are formatted under a fixed allowance, released
@@ -1049,6 +1062,7 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
             )));
         }
         drop(allowance);
+        enter(OpenPhase::Rebuild);
         let (nodes, edges, rows_charged) = legacy_rebuild(&ctx, &meta, &reservation)?;
         return Ok(SnapshotFiles {
             backing: SnapshotBacking::LegacyOwned {
@@ -1100,6 +1114,7 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
         Err(Fail::Csr(err)) => {
             // A v3 snapshot keeps the hard budget of O8 on the fallback too: every
             // allocation of the rebuild is charged before it is made (no soft factor).
+            enter(OpenPhase::Rebuild);
             let (nodes, edges, rows_charged) =
                 v3_arrow_rebuild(&ctx, &meta, &reservation, csr_meta)?;
             Ok(SnapshotFiles {
@@ -1212,6 +1227,7 @@ fn open_v3(
 ) -> Result<(SnapshotBacking, OpenKind), Fail> {
     // `check_csr_supported` already ran in `open_snapshot`, under the post-decode
     // error allowance.
+    enter(OpenPhase::Header);
     let id = ctx.snapshot_id.as_str();
     let meta_digest = |hex_text: &str, name: &str| {
         parse_hex_digest(hex_text).ok_or_else(|| damaged(id, format!("{name} digest is not hex")))
@@ -1345,6 +1361,7 @@ fn open_v3(
     )?;
 
     // Step 6: digests of the actual bytes.
+    enter(OpenPhase::Digest);
     let mut chunk = vec![0u8; STREAM_CHUNK];
     let mut heap: Option<[HeapFile; 3]> = None;
     let have: [[u8; 32]; 3] = match profile {
@@ -1374,11 +1391,13 @@ fn open_v3(
                 let len = usize::try_from(len).map_err(|_| damaged(id, "file too large"))?;
                 HeapFile::read_from(file, len, what)
             };
+            enter(OpenPhase::Read);
             let files = [
                 read(&nodes_file, nodes_len, &nodes_what)?,
                 read(&edges_file, edges_len, &edges_what)?,
                 read(&csr_file, csr_len, &csr_what)?,
             ];
+            enter(OpenPhase::Digest);
             let digests = [
                 fsverity_digest(files[0].bytes()),
                 fsverity_digest(files[1].bytes()),
@@ -1420,10 +1439,12 @@ fn open_v3(
     }
 
     // Step 7: pre-map validation by pread (V, H-Mapped) or on the heap images.
+    enter(OpenPhase::Crc);
     let (nodes_layout, edges_layout) = match &heap {
         Some([n, e, c]) => {
             verify_sections(&Mem(c.bytes()), &head, &mut [])
                 .map_err(|err| Fail::Csr(err.into_eh(id)))?;
+            enter(OpenPhase::ArrowStructure);
             (
                 parse_arrow(&Mem(n.bytes()), TableKind::Nodes, id)?,
                 parse_arrow(&Mem(e.bytes()), TableKind::Edges, id)?,
@@ -1432,11 +1453,13 @@ fn open_v3(
         None => {
             verify_sections(&csr_src, &head, &mut chunk)
                 .map_err(|err| Fail::Csr(err.into_eh(id)))?;
+            enter(OpenPhase::ArrowStructure);
             let n = parse_arrow(&nodes_src, TableKind::Nodes, id)?;
             let e = parse_arrow(&edges_src, TableKind::Edges, id)?;
             if ctx.o.verify != VerifyLevel::Structural {
                 // Read the Full columns now so the kernel verifies those pages before
                 // anything is mapped: a bad page is EIO here, not SIGBUS later.
+                enter(OpenPhase::PageVerify);
                 for (src, layout) in [(&nodes_src, &n), (&edges_src, &e)] {
                     for range in layout.full_ranges() {
                         for_each_chunk(src, range, &mut chunk, |_| Ok(()))?;
@@ -1449,6 +1472,7 @@ fn open_v3(
     drop(chunk);
 
     // Step 8: map, only after 6-7 succeeded.
+    enter(OpenPhase::MapBind);
     let to_bytes = |file: &File,
                     len: u64,
                     idx: usize,
@@ -1491,11 +1515,13 @@ fn open_v3(
         .map_err(|err| Fail::Csr(err.into_eh(id)))?;
 
     // Step 10: the verify level.
+    enter(OpenPhase::Invariants);
     match ctx.o.verify {
         VerifyLevel::Structural => {}
         VerifyLevel::Full => validate_full(&csr, &nodes, &edges).map_err(Fail::Csr)?,
         VerifyLevel::Rebuild => {
             validate_full(&csr, &nodes, &edges).map_err(Fail::Csr)?;
+            enter(OpenPhase::RebuildCompare);
             compare_rebuild(ctx, &head, &csr, &nodes, &edges, reservation)?;
         }
     }

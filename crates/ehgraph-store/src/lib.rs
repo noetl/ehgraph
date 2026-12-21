@@ -20,6 +20,8 @@ pub mod format;
 mod frame;
 mod lock;
 pub mod mapped;
+#[doc(hidden)]
+pub mod open_timing;
 pub mod readonly;
 mod state;
 mod store;

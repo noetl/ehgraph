@@ -785,7 +785,8 @@ fn an_interrupted_staging_removal_during_publish_is_recovered_by_the_retry() {
         let data = volume(parent.path());
         let dest = canonical_dest(&data);
         let spy = Spy::new(prefix.path());
-        let seen: Arc<Mutex<Option<(Vec<Left>, bool)>>> = Arc::default();
+        type Seen = (Vec<Left>, bool);
+        let seen: Arc<Mutex<Option<Seen>>> = Arc::default();
         let record = seen.clone();
         let observed = dest.clone();
         let mut checkpoints = 0;

@@ -93,7 +93,8 @@ fn byte_flips_anywhere_are_refused() {
 fn header_values_are_checked_even_with_valid_crcs() {
     let (dir, id, original) = fixture();
     let sdir = snap_dir(dir.path(), &id);
-    let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>, bool)> = vec![
+    type Edit = Box<dyn Fn(&mut Vec<u8>)>;
+    let cases: Vec<(&str, Edit, bool)> = vec![
         ("bad magic", Box::new(|b: &mut Vec<u8>| b[0] = b'X'), false),
         (
             "byte order",

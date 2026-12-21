@@ -157,7 +157,7 @@ impl<T> std::ops::Deref for Rows<T> {
     fn deref(&self) -> &Vec<T> {
         match self {
             Rows::Plain(rows) => rows,
-            Rows::Charged(rows) => &**rows,
+            Rows::Charged(rows) => rows,
         }
     }
 }

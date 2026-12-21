@@ -633,10 +633,13 @@ struct VersionState {
     rng: u64,
     min_lag: u64,
     max_lag: u64,
-    /// key -> versions oldest first: `(tick, bytes)`, `None` while absent.
-    history: HashMap<String, Vec<(u64, Option<Vec<u8>>)>>,
+    /// key -> versions oldest first.
+    history: HashMap<String, Vec<Version>>,
     stale_served: usize,
 }
+
+/// One version of a key: `(tick, bytes)`, `None` while absent.
+type Version = (u64, Option<Vec<u8>>);
 
 impl Versions {
     /// Every read is served at a lag in `min_lag..=max_lag` ticks (seeded).
@@ -690,18 +693,13 @@ impl Versions {
     fn stale(&self, key: &str) -> Option<Option<Vec<u8>>> {
         let mut st = self.state.lock().unwrap();
         let horizon = Self::horizon(&mut st);
-        let (seen, stale) = match st.history.get(key) {
-            None => return None,
-            Some(versions) => {
-                let seen = versions
-                    .iter()
-                    .rev()
-                    .find(|(tick, _)| *tick <= horizon)
-                    .and_then(|(_, bytes)| bytes.clone());
-                let stale = versions.last().map(|(_, bytes)| bytes) != Some(&seen);
-                (seen, stale)
-            }
-        };
+        let versions = st.history.get(key)?;
+        let seen = versions
+            .iter()
+            .rev()
+            .find(|(tick, _)| *tick <= horizon)
+            .and_then(|(_, bytes)| bytes.clone());
+        let stale = versions.last().map(|(_, bytes)| bytes) != Some(&seen);
         if stale {
             st.stale_served += 1;
         }

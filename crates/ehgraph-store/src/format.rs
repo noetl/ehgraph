@@ -1320,7 +1320,7 @@ mod tests {
             h = "ab".repeat(32)
         );
         let (out, _) = select(
-            &manifest(2, &[csr.clone()], 0),
+            &manifest(2, std::slice::from_ref(&csr), 0),
             SnapshotSelector::LatestFull,
             None,
             8 << 20,
@@ -1355,7 +1355,7 @@ mod tests {
         let one = entry("snap-1-1", 1, true, full);
         let limit = one.len() as u64;
         let (out, _) = select(
-            &manifest(1, &[one.clone()], 2),
+            &manifest(1, std::slice::from_ref(&one), 2),
             SnapshotSelector::LatestFull,
             Some(limit),
             8 << 20,

@@ -251,12 +251,11 @@ fn meta_bytes_must_equal_the_arrow_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let (_store, id) = store_with_snapshot(dir.path());
     let sdir = snap_dir(dir.path(), &id);
-    for path in [sdir.join("meta.json")] {
-        edit_json(&path, |m| {
-            let b = m["bytes"].as_u64().unwrap();
-            m["bytes"] = Value::from(b + 1);
-        });
-    }
+    let path = sdir.join("meta.json");
+    edit_json(&path, |m| {
+        let b = m["bytes"].as_u64().unwrap();
+        m["bytes"] = Value::from(b + 1);
+    });
     let expect = ExpectedSnapshot {
         namespace: NS.into(),
         snapshot_id: None,

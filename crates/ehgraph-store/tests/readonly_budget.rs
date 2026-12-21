@@ -193,11 +193,10 @@ fn legacy_admission_refuses_before_decoding_and_underreported_sizes_are_damage()
     assert!(err.message.contains("heuristic"), "{}", err.message);
     assert_eq!(budget.owned_in_use(), 0);
     // meta.bytes below the real sizes: damaged.
-    for path in [sdir.join("meta.json")] {
-        let mut meta = json(&path);
-        meta["bytes"] = serde_json::Value::from(arrow - 10);
-        put_json(&path, &meta);
-    }
+    let path = sdir.join("meta.json");
+    let mut meta = json(&path);
+    meta["bytes"] = serde_json::Value::from(arrow - 10);
+    put_json(&path, &meta);
     let mut manifest = json(&manifest_path(dir.path()));
     manifest["snapshots"][0]["bytes"] = serde_json::Value::from(arrow - 10);
     put_json(&manifest_path(dir.path()), &manifest);

@@ -1324,7 +1324,7 @@ fn open_v3(
             )));
         }
         Pending {
-            res: &**reservation,
+            res: reservation,
             mapped: total,
             owned: 0,
         }
@@ -1342,7 +1342,7 @@ fn open_v3(
             )));
         }
         Pending {
-            res: &**reservation,
+            res: reservation,
             mapped: 0,
             owned: total,
         }

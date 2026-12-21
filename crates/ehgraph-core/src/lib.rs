@@ -3,6 +3,7 @@
 //! These types are the internal model of the server. They are not an embedding API.
 //! Consumers reach ehgraph only over MCP and HTTP.
 
+pub mod decode;
 mod error;
 mod ids;
 mod model;
@@ -10,6 +11,7 @@ mod props;
 mod schema;
 mod scope;
 
+pub use decode::{Charge, DecodeBudget, META_MAX_DEPTH};
 pub use error::{EhError, ErrorBody, ErrorCode};
 pub use ids::{canonical_hash, default_edge_id, validate_id, validate_namespace, validate_owner};
 pub use model::{
@@ -17,9 +19,9 @@ pub use model::{
     Expect, FrameBody, IdempotencyNote, InstanceIdentity, Node, NodeInput, Role, StoredOp,
     WriteRequest,
 };
-pub use props::{PropPredicate, PropValue};
+pub use props::{PropPredicate, PropPredicateSeed, PropValue, PropValueSeed};
 pub use schema::{SchemaConfig, TypeRule};
-pub use scope::Scope;
+pub use scope::{Scope, ScopeSeed};
 
 /// Unix epoch milliseconds.
 pub fn now_ms() -> i64 {

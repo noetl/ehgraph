@@ -76,7 +76,8 @@ fn queries_use_the_resident_graph() {
     let (node_batch, edge_batch) = graph.arrow_batches().unwrap();
     assert_eq!(node_batch.num_rows(), 3);
     assert_eq!(edge_batch.num_rows(), 3);
-    assert_eq!(graph.node("device:sw1").unwrap().type_name, "Device");
+    let sw1 = graph.node("device:sw1").unwrap().unwrap();
+    assert_eq!(sw1.type_name().unwrap(), "Device");
     let neighbors = graph
         .neighbors(&NeighborQuery {
             node_id: "device:sw1".into(),
@@ -107,14 +108,16 @@ fn queries_use_the_resident_graph() {
         })
         .unwrap();
     assert_eq!(sub.nodes.len(), 3);
-    let page = graph.query(&NodeQuery {
-        type_name: Some("Device".into()),
-        origin: None,
-        props: Default::default(),
-        active: Default::default(),
-        limit: 1,
-        cursor: None,
-    });
+    let page = graph
+        .query(&NodeQuery {
+            type_name: Some("Device".into()),
+            origin: None,
+            props: Default::default(),
+            active: Default::default(),
+            limit: 1,
+            cursor: None,
+        })
+        .unwrap();
     assert!(page.truncated);
     assert_eq!(page.items.len(), 1);
 }

@@ -40,6 +40,9 @@ pub enum ErrorKind {
     Semantic,
     Constraint,
     Limit,
+    /// The graph could not be read: a damaged read-only snapshot value (maps to
+    /// `UNAVAILABLE`).
+    Storage,
 }
 
 impl ErrorKind {
@@ -51,6 +54,7 @@ impl ErrorKind {
             Self::Semantic => "semantic",
             Self::Constraint => "constraint",
             Self::Limit => "limit",
+            Self::Storage => "storage",
         }
     }
 
@@ -62,6 +66,7 @@ impl ErrorKind {
             Self::Semantic => "Neo.ClientError.Statement.SemanticError",
             Self::Constraint => "Neo.ClientError.Schema.ConstraintValidationFailed",
             Self::Limit => "Neo.ClientError.Statement.ArgumentError",
+            Self::Storage => "Neo.DatabaseError.General.UnknownError",
         }
     }
 }
@@ -100,6 +105,18 @@ impl CypherError {
     pub fn limit(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Limit, message)
     }
+    /// The graph could not be read (a damaged read-only snapshot).
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Storage, message)
+    }
+}
+
+/// A failed read of the graph (on a viewed read-only snapshot base: `snapshot <id>
+/// is damaged: ...`) is an [`ErrorKind::Storage`] error carrying its message.
+impl From<EhError> for CypherError {
+    fn from(err: EhError) -> Self {
+        Self::storage(err.message)
+    }
 }
 
 impl std::fmt::Display for CypherError {
@@ -114,6 +131,7 @@ impl From<CypherError> for EhError {
     fn from(err: CypherError) -> Self {
         let code = match err.kind {
             ErrorKind::Constraint => ErrorCode::Conflict,
+            ErrorKind::Storage => ErrorCode::Unavailable,
             _ => ErrorCode::InvalidArgument,
         };
         EhError::new(code, err.to_string())
@@ -131,6 +149,7 @@ pub fn kind_of_message(message: &str) -> Option<ErrorKind> {
         ErrorKind::Semantic,
         ErrorKind::Constraint,
         ErrorKind::Limit,
+        ErrorKind::Storage,
     ]
     .into_iter()
     .find(|k| k.as_str() == kind)

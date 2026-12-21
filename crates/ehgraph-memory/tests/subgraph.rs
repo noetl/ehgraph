@@ -75,20 +75,31 @@ fn topology() -> SessionGraph {
 }
 
 fn all_ids(graph: &SessionGraph) -> Vec<String> {
-    let mut ids: Vec<String> = graph.nodes().map(|n| n.id.clone()).collect();
+    let mut ids = scan_ids(graph);
     ids.sort();
     ids
+}
+
+fn scan_ids(graph: &SessionGraph) -> Vec<String> {
+    graph
+        .nodes()
+        .map(|n| n.and_then(|n| n.id().map(str::to_string)))
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 #[test]
 fn every_seed_at_k1_returns_every_active_edge() {
     let graph = topology();
-    let active_edges = graph.edges().filter(|e| e.active).count();
+    let active_edges = graph
+        .edges()
+        .filter(|e| e.as_ref().unwrap().active().unwrap())
+        .count();
     // Seed order matters for the bug: a seed processed early must not demote a later
     // seed. Try sorted, reversed, and topology order.
     let mut orders = vec![all_ids(&graph)];
     orders.push(orders[0].iter().rev().cloned().collect());
-    orders.push(graph.nodes().map(|n| n.id.clone()).collect());
+    orders.push(scan_ids(&graph));
     for seeds in orders {
         let sub = graph
             .subgraph(&SubgraphQuery {

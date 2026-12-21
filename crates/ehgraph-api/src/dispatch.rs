@@ -45,6 +45,27 @@ impl Caller {
     pub fn can_write(&self, namespace: &str) -> bool {
         self.write_all || self.write.contains(namespace)
     }
+
+    /// `UNAUTHORIZED` unless this caller may read (`write == false`) or write
+    /// `namespace`. Every tool of the engine and every read-only snapshot query
+    /// (`ehgraph::ReadOnlySnapshot::cypher_as`) authorizes through this one check,
+    /// so the code and message are the same everywhere.
+    pub fn require(&self, namespace: &str, write: bool) -> Result<(), EhError> {
+        let allowed = if write {
+            self.can_write(namespace)
+        } else {
+            self.can_read(namespace)
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(EhError::unauthorized(format!(
+                "principal {} lacks {} access to namespace {namespace}",
+                self.principal,
+                if write { "write" } else { "read" }
+            )))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1262,8 +1283,9 @@ impl Engine {
         }
         let (version, node) = self.with_graph(&located, now_ms, |graph| {
             graph
-                .node(&located.id.clone().unwrap_or_default())
-                .cloned()
+                .node(&located.id.clone().unwrap_or_default())?
+                .map(|node| node.to_node())
+                .transpose()?
                 .ok_or_else(|| {
                     EhError::not_found(format!(
                         "node {} not found",
@@ -1288,8 +1310,9 @@ impl Engine {
         }
         let (version, edge) = self.with_graph(&located, now_ms, |graph| {
             graph
-                .edge(&id)
-                .cloned()
+                .edge(&id)?
+                .map(|edge| edge.to_edge())
+                .transpose()?
                 .ok_or_else(|| EhError::not_found(format!("edge {id} not found")))
         })?;
         Ok(self.done(version, serde_json::to_value(edge)?))
@@ -1333,7 +1356,7 @@ impl Engine {
             limit: parsed.limit,
             cursor: parsed.cursor,
         };
-        let (version, page) = self.with_graph(&located, now_ms, |graph| Ok(graph.query(&query)))?;
+        let (version, page) = self.with_graph(&located, now_ms, |graph| graph.query(&query))?;
         Ok(self.page(
             version,
             json!({"nodes": page.items}),
@@ -2058,26 +2081,14 @@ impl Engine {
         )
     }
 
+    /// [`Caller::require`]: the one authorization check of every tool.
     pub(crate) fn require(
         &self,
         caller: &Caller,
         namespace: &str,
         write: bool,
     ) -> Result<(), EhError> {
-        let allowed = if write {
-            caller.can_write(namespace)
-        } else {
-            caller.can_read(namespace)
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(EhError::unauthorized(format!(
-                "principal {} lacks {} access to namespace {namespace}",
-                caller.principal,
-                if write { "write" } else { "read" }
-            )))
-        }
+        caller.require(namespace, write)
     }
 
     pub(crate) fn done(&self, version: u64, data: Value) -> Envelope {
@@ -2740,10 +2751,13 @@ mod tests {
         let cached = views.cached("lab").unwrap();
         assert_eq!(cached.version, big.version);
         assert_eq!(cached.delta_len(), 0, "the compacted base replaced it");
-        assert_eq!(
-            cached.nodes().cloned().collect::<Vec<_>>(),
-            big.nodes().cloned().collect::<Vec<_>>()
-        );
+        let owned = |g: &SessionGraph| {
+            g.nodes()
+                .map(|n| n.and_then(|n| n.to_node()))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(owned(&cached), owned(&big));
         assert!(!lock(&views.inner.slots)["lab"].compacting);
         // Dropping joins the (idle) worker.
         drop(views);

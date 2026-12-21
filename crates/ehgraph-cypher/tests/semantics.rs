@@ -1,12 +1,30 @@
 //! Semantics of the openCypher subset over an in-memory view (no server).
+//!
+//! Every statement runs over each session-graph backing of the same graph (codex
+//! review r1, P2#6): an owned base, a viewed heap image and a viewed mapping of a
+//! v3 snapshot directory, and each of the three again as an older snapshot
+//! advanced to the same version through a delta. All of them must return the same
+//! columns, the same rows in the same order, the same errors and the same net
+//! changes.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use ehgraph_core::{ChangeBatch, Edge, Node, PropValue, StoredOp};
-use ehgraph_cypher::{execute, parse, ExecOptions, Val};
+use ehgraph_core::{
+    ChangeBatch, Edge, EdgeInput, Node, NodeInput, PropValue, Scope, StoredOp, WriteRequest,
+};
+use ehgraph_cypher::{execute, parse, ExecOptions, Query, Val};
 use ehgraph_memory::SessionGraph;
-use ehgraph_store::MaterializedGraph;
+use ehgraph_store::{
+    ExpectedSnapshot, ImmutableDir, MaterializedGraph, ReadOnlyBudget, ReadOnlyOptions,
+    SnapshotBacking, SnapshotFiles, Store, StoreConfig,
+};
 use serde_json::{json, Value};
+
+const NS: &str = "lab";
 
 fn node(id: &str, t: &str, props: &[(&str, PropValue)]) -> Node {
     Node {
@@ -45,41 +63,243 @@ fn edge(src: &str, t: &str, dst: &str) -> Edge {
     }
 }
 
-/// a -> b -> c -> a (a cycle), plus a self-loop on c.
-fn graph() -> SessionGraph {
-    let nodes = vec![
-        node("a", "N", &[("v", PropValue::Int(1))]),
-        node("b", "N", &[("v", PropValue::Int(2))]),
-        node("c", "M", &[("v", PropValue::Float(2.5))]),
-    ];
-    let edges = vec![
-        edge("a", "R", "b"),
-        edge("b", "R", "c"),
-        edge("c", "R", "a"),
-        edge("c", "SELF", "c"),
-    ];
-    SessionGraph::from_materialized(&MaterializedGraph::from_elements(1, nodes, edges)).unwrap()
+// ---------------------------------------------------------------------------
+// The graph under test, over every backing
+
+/// One session graph of the test graph and how it is held.
+struct Backing {
+    name: &'static str,
+    graph: SessionGraph,
+}
+
+fn input_node(id: &str, t: &str, props: &[(&str, PropValue)]) -> NodeInput {
+    NodeInput {
+        id: id.into(),
+        type_name: t.into(),
+        props: props
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+        origin: None,
+        first_seen: None,
+        last_seen: None,
+    }
+}
+
+fn input_edge(src: &str, t: &str, dst: &str) -> EdgeInput {
+    EdgeInput {
+        id: None,
+        src: src.into(),
+        dst: dst.into(),
+        type_name: t.into(),
+        props: BTreeMap::new(),
+        origin: None,
+        first_seen: None,
+        last_seen: None,
+    }
+}
+
+fn write(store: &Store, nodes: Vec<NodeInput>, edges: Vec<EdgeInput>) {
+    store
+        .upsert(WriteRequest {
+            namespace: NS.into(),
+            nodes,
+            edges,
+            idempotency_key: None,
+            source: "t".into(),
+            execution_id: "t".into(),
+            ts_ms: 1,
+        })
+        .unwrap();
+}
+
+/// The session graphs of a snapshot's heap image and of its mapping. The directory
+/// is copied first (fresh inodes: no fs-verity, so `open_dir` reads it into the
+/// heap).
+fn opened(data: &Path, copies: &Path, snapshot_id: &str) -> (SessionGraph, SessionGraph) {
+    let source = data
+        .join("namespaces")
+        .join(NS)
+        .join("snapshots")
+        .join(snapshot_id);
+    let dir = copies.join(snapshot_id);
+    fs::create_dir_all(&dir).unwrap();
+    for entry in fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let expect = ExpectedSnapshot {
+        namespace: NS.into(),
+        snapshot_id: None,
+        digests: None,
+    };
+    let o = ReadOnlyOptions::new(ReadOnlyBudget::unlimited());
+    let heap = SnapshotFiles::open_dir(&dir, &expect, &o).unwrap();
+    assert!(matches!(heap.backing(), SnapshotBacking::Heap(_)));
+    // SAFETY: a private copy in this test's temp dir that nothing writes; removing
+    // the directory later only unlinks the mapped files.
+    let immutable = unsafe { ImmutableDir::assert(&dir) };
+    let mapped = SnapshotFiles::open_dir_mapped(immutable, &expect, &o).unwrap();
+    assert!(matches!(mapped.backing(), SnapshotBacking::Mapped(_)));
+    (
+        SessionGraph::from_snapshot_files(heap).unwrap(),
+        SessionGraph::from_snapshot_files(mapped).unwrap(),
+    )
+}
+
+/// a -> b -> c -> a (a cycle), plus a self-loop on c, over every backing.
+///
+/// Version 1 has c without its property and without its outgoing edges; version 2
+/// adds them. The "+ delta" backings are version-1 snapshots advanced to version 2,
+/// so c, its property and its adjacency are read through the delta.
+fn backings() -> &'static [Backing] {
+    static ALL: OnceLock<Vec<Backing>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let data = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::for_tests(data.path().to_path_buf());
+        cfg.seal_max_age = Duration::ZERO;
+        let store = Store::open(cfg).unwrap();
+        write(
+            &store,
+            vec![
+                input_node("a", "N", &[("v", PropValue::Int(1))]),
+                input_node("b", "N", &[("v", PropValue::Int(2))]),
+                input_node("c", "M", &[]),
+            ],
+            vec![input_edge("a", "R", "b"), input_edge("b", "R", "c")],
+        );
+        let v1 = store.create_snapshot(NS, &Scope::Full).unwrap();
+        store.track_recent_commits(NS, true).unwrap();
+        write(
+            &store,
+            vec![input_node("c", "M", &[("v", PropValue::Float(2.5))])],
+            vec![input_edge("c", "R", "a"), input_edge("c", "SELF", "c")],
+        );
+        let v2 = store.create_snapshot(NS, &Scope::Full).unwrap();
+        let (head, batches) = store
+            .changes_since(NS, v1.graph_version)
+            .unwrap()
+            .expect("the commits after version 1 are kept");
+        assert_eq!(head, v2.graph_version);
+
+        let owned = |id: &str| {
+            SessionGraph::from_materialized(&store.load_snapshot(NS, id).unwrap()).unwrap()
+        };
+        let advanced = |base: SessionGraph| {
+            let next = base.advance(&batches, 1 << 20).expect("advanced");
+            assert_eq!(next.version, v2.graph_version);
+            assert!(next.delta_len() > 0, "read through a delta");
+            next
+        };
+        let (heap, mapped) = opened(data.path(), copies.path(), &v2.snapshot_id);
+        let (old_heap, old_mapped) = opened(data.path(), copies.path(), &v1.snapshot_id);
+        let all = vec![
+            Backing {
+                name: "owned",
+                graph: owned(&v2.snapshot_id),
+            },
+            Backing {
+                name: "heap",
+                graph: heap,
+            },
+            Backing {
+                name: "mapped",
+                graph: mapped,
+            },
+            Backing {
+                name: "owned + delta",
+                graph: advanced(owned(&v1.snapshot_id)),
+            },
+            Backing {
+                name: "heap + delta",
+                graph: advanced(old_heap),
+            },
+            Backing {
+                name: "mapped + delta",
+                graph: advanced(old_mapped),
+            },
+        ];
+        for b in &all {
+            assert_eq!(b.graph.version, v2.graph_version, "{}", b.name);
+            assert_eq!(
+                b.graph.is_viewed(),
+                !b.name.starts_with("owned"),
+                "{}",
+                b.name
+            );
+        }
+        all
+    })
+}
+
+fn parsed(q: &str) -> Query {
+    parse(q).unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+/// `q` over one backing: its columns and rows, or its error.
+fn answer(b: &Backing, query: &Query) -> Result<(Vec<String>, Vec<Value>), String> {
+    execute(&b.graph, query, &BTreeMap::new(), &ExecOptions::default())
+        .map(|out| (out.columns.clone(), out.rows_json()))
+        .map_err(|e| e.to_string())
+}
+
+/// `q` over every backing; all must give the same answer (rows in the same order,
+/// or the same error), which is returned.
+fn answer_all(q: &str, query: &Query) -> Result<(Vec<String>, Vec<Value>), String> {
+    let all = backings();
+    let want = answer(&all[0], query);
+    for b in &all[1..] {
+        assert_eq!(
+            answer(b, query),
+            want,
+            "{q}: {} differs from {}",
+            b.name,
+            all[0].name
+        );
+    }
+    want
 }
 
 fn run(q: &str) -> Vec<Value> {
-    let out = execute(
-        &graph(),
-        &parse(q).unwrap(),
-        &BTreeMap::new(),
-        &ExecOptions::default(),
-    )
-    .unwrap_or_else(|e| panic!("{q}: {e}"));
-    out.rows_json()
+    answer_all(q, &parsed(q))
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .1
 }
 
 fn err(q: &str) -> String {
     match parse(q) {
         Err(e) => e.to_string(),
-        Ok(query) => execute(&graph(), &query, &BTreeMap::new(), &ExecOptions::default())
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| panic!("{q} should fail")),
+        Ok(query) => match answer_all(q, &query) {
+            Err(e) => e,
+            Ok(_) => panic!("{q} should fail"),
+        },
     }
+}
+
+#[test]
+fn every_backing_holds_the_same_graph() {
+    for b in backings() {
+        assert_eq!(
+            (b.graph.node_count(), b.graph.edge_count()),
+            (3, 4),
+            "{}",
+            b.name
+        );
+    }
+    assert_eq!(
+        run("MATCH (n) RETURN n.id, labels(n), properties(n) ORDER BY n.id"),
+        vec![
+            json!(["a", ["N"], {"v": 1}]),
+            json!(["b", ["N"], {"v": 2}]),
+            json!(["c", ["M"], {"v": 2.5}]),
+        ]
+    );
+    // Unordered scans and expansions come back in the same order on every backing.
+    run("MATCH (n) RETURN n.id");
+    run("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id");
+    run("MATCH (a)-[r]-(b) RETURN a.id, r, b.id");
+    run("MATCH p = (a {id:'a'})-[*]-(b) RETURN p");
 }
 
 #[test]
@@ -190,32 +410,56 @@ fn expressions_functions_and_comprehensions() {
     );
 }
 
+/// The net changes of `q` with `params`, identical (`Debug`, so order included) on
+/// every backing.
+fn changes(q: &str, params: &BTreeMap<String, Val>) -> ehgraph_cypher::Changes {
+    let query = parsed(q);
+    let opts = ExecOptions::default();
+    let all = backings();
+    let each = |b: &Backing| {
+        execute(&b.graph, &query, params, &opts)
+            .unwrap_or_else(|e| panic!("{q} ({}): {e}", b.name))
+            .changes
+    };
+    let want = each(&all[0]);
+    for b in &all[1..] {
+        let got = each(b);
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{q}: {}", b.name);
+    }
+    want
+}
+
 #[test]
 fn writes_produce_net_changes_only() {
-    let g = graph();
-    let opts = ExecOptions::default();
     let params = BTreeMap::from([(
         "rows".to_string(),
         Val::from_json(&json!([{"id": "a", "v": 1}, {"id": "z", "v": 9}])),
     )]);
-    let q = parse("UNWIND $rows AS r MERGE (n:N {id: r.id}) SET n.v = r.v").unwrap();
-    let out = execute(&g, &q, &params, &opts).unwrap();
+    let out = changes(
+        "UNWIND $rows AS r MERGE (n:N {id: r.id}) SET n.v = r.v",
+        &params,
+    );
     // `a` already has v = 1: no change. Only `z` is written.
-    assert_eq!(out.changes.nodes.len(), 1);
-    assert_eq!(out.changes.nodes[0].id, "z");
-    assert!(out.changes.deactivate.is_empty());
+    assert_eq!(out.nodes.len(), 1);
+    assert_eq!(out.nodes[0].id, "z");
+    assert!(out.deactivate.is_empty());
 
     // Create-then-delete inside one query nets to nothing.
-    let q = parse("CREATE (t:T {id: 'tmp'}) WITH t DELETE t").unwrap();
-    assert!(execute(&g, &q, &BTreeMap::new(), &opts)
-        .unwrap()
-        .changes
-        .is_empty());
+    let none = BTreeMap::new();
+    assert!(changes("CREATE (t:T {id: 'tmp'}) WITH t DELETE t", &none).is_empty());
 
     // DETACH DELETE: node + every incident edge, as deactivations.
-    let q = parse("MATCH (c {id: 'c'}) DETACH DELETE c").unwrap();
-    let out = execute(&g, &q, &BTreeMap::new(), &opts).unwrap();
-    assert_eq!(out.changes.deactivate.len(), 4);
+    let out = changes("MATCH (c {id: 'c'}) DETACH DELETE c", &none);
+    assert_eq!(out.deactivate.len(), 4);
+
+    // A property write over the delta-held node and an edge write between base nodes.
+    let out = changes("MATCH (c {id: 'c'}) SET c.v = 3 RETURN c.v", &none);
+    assert_eq!(out.nodes.len(), 1);
+    let out = changes(
+        "MATCH (a {id: 'a'}) MATCH (b {id: 'b'}) MERGE (b)-[:R]->(a)",
+        &none,
+    );
+    assert_eq!(out.edges.len(), 1);
 }
 
 #[test]
@@ -253,11 +497,16 @@ fn union_and_union_all() {
 
 #[test]
 fn rand_is_a_float_in_unit_interval() {
-    let rows = run("UNWIND range(1, 50) AS i RETURN rand() AS r");
-    assert_eq!(rows.len(), 50);
-    let vals: Vec<f64> = rows.iter().map(|r| r[0].as_f64().unwrap()).collect();
-    assert!(vals.iter().all(|v| (0.0..1.0).contains(v)));
-    assert!(vals.windows(2).any(|w| w[0] != w[1]));
+    // Random values differ between backings: each is checked on its own.
+    let query = parsed("UNWIND range(1, 50) AS i RETURN rand() AS r");
+    for b in backings() {
+        let (columns, rows) = answer(b, &query).unwrap();
+        assert_eq!(columns, vec!["r"], "{}", b.name);
+        assert_eq!(rows.len(), 50, "{}", b.name);
+        let vals: Vec<f64> = rows.iter().map(|r| r[0].as_f64().unwrap()).collect();
+        assert!(vals.iter().all(|v| (0.0..1.0).contains(v)), "{}", b.name);
+        assert!(vals.windows(2).any(|w| w[0] != w[1]), "{}", b.name);
+    }
     // An aggregate over rand() is rejected before anything runs (TCK Return6 [15]).
     assert!(err("RETURN count(rand())").contains("non-constant expression"));
     assert!(err("UNWIND [1, 2] AS x RETURN sum(x + rand())").contains("non-constant"));
@@ -366,12 +615,13 @@ fn literals_operators_and_with_where_scope() {
         vec![json!(["b"])]
     );
     // SET (n).k
-    let q = parse("MATCH (n {id: 'a'}) SET (n).w = 1").unwrap();
-    assert!(execute(&graph(), &q, &BTreeMap::new(), &ExecOptions::default()).is_ok());
+    let q = "MATCH (n {id: 'a'}) SET (n).w = 1";
+    assert_eq!(changes(q, &BTreeMap::new()).nodes.len(), 1);
     // RETURN * has its columns even with no rows.
-    let q = parse("MATCH (n:Nope) WITH n, 1 AS one RETURN *").unwrap();
-    let out = execute(&graph(), &q, &BTreeMap::new(), &ExecOptions::default()).unwrap();
-    assert_eq!(out.columns, vec!["n", "one"]);
+    let q = "MATCH (n:Nope) WITH n, 1 AS one RETURN *";
+    let (columns, rows) = answer_all(q, &parsed(q)).unwrap();
+    assert_eq!(columns, vec!["n", "one"]);
+    assert!(rows.is_empty());
     // Aggregation placement.
     assert!(err("MATCH (n) WHERE count(n) > 1 RETURN n").contains("invalid aggregation"));
     assert!(err("MATCH (n) RETURN n.v AS v ORDER BY count(*)").contains("invalid aggregation"));
@@ -491,7 +741,10 @@ fn a_node_activated_at_a_read_adjacency_is_a_conflict() {
         vec![ab.clone()],
     ))
     .unwrap();
-    assert!(snapshot.out_edges("a").is_empty(), "b does not exist yet");
+    assert!(
+        snapshot.out_edges("a").unwrap().is_empty(),
+        "b does not exist yet"
+    );
     let mut b = at(node("b", "N", &[]), 2);
     b.version_created = 2;
     let head = MaterializedGraph::from_elements(

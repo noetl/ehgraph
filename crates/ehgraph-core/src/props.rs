@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::decode::{charged_insert, charged_push, DecodeBudget, StringSeed};
 use crate::EhError;
 
 /// Typed property value.
@@ -125,9 +127,11 @@ impl Serialize for PropValue {
 }
 
 impl<'de> Deserialize<'de> for PropValue {
+    /// A streaming visitor with exactly [`PropValue::from_json`]'s semantics and no
+    /// intermediate `serde_json::Value` (piece 3, R7-P2-02).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        PropValue::from_json(&value).map_err(serde::de::Error::custom)
+        let budget = DecodeBudget::unlimited();
+        PropValueSeed(&budget).deserialize(deserializer)
     }
 }
 
@@ -227,9 +231,223 @@ impl Serialize for PropPredicate {
 }
 
 impl<'de> Deserialize<'de> for PropPredicate {
+    /// A streaming visitor with exactly [`PropPredicate::from_json`]'s semantics and
+    /// no intermediate `serde_json::Value`.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        PropPredicate::from_json(&value).map_err(serde::de::Error::custom)
+        let budget = DecodeBudget::unlimited();
+        PropPredicateSeed(&budget).deserialize(deserializer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming, budget-accounted decoding (no `serde_json::Value`).
+//
+// Syntax, depth and budget failures fail the serde decode. Semantic failures (a
+// `null`, a non-finite float, a bad `$timestamp`) are carried as `Err(String)` up to
+// the value that `from_json` would have refused, so a range predicate's ignored `eq`
+// bound is never judged, exactly as in `from_json`.
+
+type Sem<T> = Result<T, String>;
+
+/// A decoded JSON value before map finalization.
+enum Loose {
+    Value(Sem<PropValue>),
+    /// Object entries that decoded, and the semantic errors of the others, by key
+    /// (disjoint; a later duplicate key replaces an earlier one, as in `Value`).
+    Map(BTreeMap<String, PropValue>, BTreeMap<String, String>),
+}
+
+impl Loose {
+    fn into_value(self) -> Sem<PropValue> {
+        match self {
+            Self::Value(value) => value,
+            Self::Map(map, errors) => finalize_map(map, errors),
+        }
+    }
+}
+
+fn finalize_map(
+    mut map: BTreeMap<String, PropValue>,
+    errors: BTreeMap<String, String>,
+) -> Sem<PropValue> {
+    if map.len() + errors.len() == 1 {
+        if let Some(err) = errors.get("$timestamp") {
+            return Err(err.clone());
+        }
+        if let Some(value) = map.remove("$timestamp") {
+            return timestamp_of(value);
+        }
+    }
+    if let Some((_, err)) = errors.into_iter().next() {
+        return Err(err);
+    }
+    Ok(PropValue::Map(map))
+}
+
+fn timestamp_of(value: PropValue) -> Sem<PropValue> {
+    match value {
+        PropValue::Int(ms) => Ok(PropValue::Timestamp(ms)),
+        PropValue::Float(_) => Err("timestamp millis must be an integer".to_string()),
+        PropValue::String(s) => DateTime::parse_from_rfc3339(&s)
+            .map(|dt| PropValue::Timestamp(dt.timestamp_millis()))
+            .map_err(|err| format!("bad timestamp: {err}")),
+        _ => Err("$timestamp must be an RFC3339 string or unix millis".to_string()),
+    }
+}
+
+struct LooseSeed<'b, 'a>(&'b DecodeBudget<'a>);
+
+impl<'de> DeserializeSeed<'de> for LooseSeed<'_, '_> {
+    type Value = Loose;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Loose, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LooseSeed<'_, '_> {
+    type Value = Loose;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a property value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Loose, E> {
+        Ok(Loose::Value(Ok(PropValue::Bool(v))))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Loose, E> {
+        Ok(Loose::Value(Ok(PropValue::Int(v))))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Loose, E> {
+        // `Number::as_i64` fails above i64::MAX and `as_f64` then succeeds.
+        Ok(Loose::Value(Ok(match i64::try_from(v) {
+            Ok(i) => PropValue::Int(i),
+            Err(_) => PropValue::Float(v as f64),
+        })))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Loose, E> {
+        Ok(Loose::Value(if v.is_finite() {
+            Ok(PropValue::Float(v))
+        } else {
+            Err("property floats must be finite".to_string())
+        }))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Loose, E> {
+        self.0.charge::<E>(v.len())?;
+        Ok(Loose::Value(Ok(PropValue::String(v.to_owned()))))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Loose, E> {
+        Ok(Loose::Value(Err(
+            "property values must not be null".to_string()
+        )))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Loose, E> {
+        self.visit_unit()
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Loose, D::Error> {
+        LooseSeed(self.0).deserialize(de)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
+        let _guard = self.0.enter::<A::Error>()?;
+        let mut items = Vec::new();
+        let mut first_err = None;
+        while let Some(item) = seq.next_element_seed(LooseSeed(self.0))? {
+            match item.into_value() {
+                Ok(value) => charged_push::<_, A::Error>(self.0, &mut items, value)?,
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        Ok(Loose::Value(match first_err {
+            Some(err) => Err(err),
+            None => Ok(PropValue::List(items)),
+        }))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Loose, A::Error> {
+        let _guard = self.0.enter::<A::Error>()?;
+        let mut map = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        while let Some(key) = access.next_key_seed(StringSeed(self.0))? {
+            let value = access.next_value_seed(LooseSeed(self.0))?.into_value();
+            map.remove(&key);
+            errors.remove(&key);
+            match value {
+                Ok(value) => charged_insert::<_, A::Error>(self.0, &mut map, key, value)?,
+                Err(err) => {
+                    self.0.charge::<A::Error>(err.len())?;
+                    charged_insert::<_, A::Error>(self.0, &mut errors, key, err)?;
+                }
+            }
+        }
+        Ok(Loose::Map(map, errors))
+    }
+}
+
+/// A [`PropValue`] decoded with every allocation charged to the budget first.
+pub struct PropValueSeed<'b, 'a>(pub &'b DecodeBudget<'a>);
+
+impl<'de> DeserializeSeed<'de> for PropValueSeed<'_, '_> {
+    type Value = PropValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<PropValue, D::Error> {
+        LooseSeed(self.0)
+            .deserialize(de)?
+            .into_value()
+            .map_err(de::Error::custom)
+    }
+}
+
+/// A [`PropPredicate`] decoded with every allocation charged to the budget first.
+pub struct PropPredicateSeed<'b, 'a>(pub &'b DecodeBudget<'a>);
+
+impl<'de> DeserializeSeed<'de> for PropPredicateSeed<'_, '_> {
+    type Value = PropPredicate;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<PropPredicate, D::Error> {
+        const KEYS: [&str; 5] = ["eq", "gte", "gt", "lte", "lt"];
+        let predicate = match LooseSeed(self.0).deserialize(de)? {
+            Loose::Map(mut map, mut errors) => {
+                let len = map.len() + errors.len();
+                let is_range = len <= KEYS.len()
+                    && len > 0
+                    && map
+                        .keys()
+                        .chain(errors.keys())
+                        .all(|k| KEYS.contains(&k.as_str()));
+                if is_range {
+                    // `eq` is accepted and ignored, never judged (as in `from_json`).
+                    let mut one = |key: &str| -> Sem<Option<PropValue>> {
+                        if let Some(err) = errors.remove(key) {
+                            return Err(err);
+                        }
+                        Ok(map.remove(key))
+                    };
+                    match (one("gte"), one("gt"), one("lte"), one("lt")) {
+                        (Ok(gte), Ok(gt), Ok(lte), Ok(lt)) => {
+                            Ok(PropPredicate::Range { gte, gt, lte, lt })
+                        }
+                        (Err(e), _, _, _)
+                        | (_, Err(e), _, _)
+                        | (_, _, Err(e), _)
+                        | (_, _, _, Err(e)) => Err(e),
+                    }
+                } else {
+                    finalize_map(map, errors).map(PropPredicate::Eq)
+                }
+            }
+            Loose::Value(value) => value.map(PropPredicate::Eq),
+        };
+        predicate.map_err(de::Error::custom)
     }
 }
 
@@ -254,5 +472,64 @@ mod tests {
         let raw = serde_json::json!({"site": "s1", "tags": ["a", "b"]});
         let parsed = PropValue::from_json(&raw).unwrap();
         assert_eq!(parsed.to_json(), raw);
+    }
+
+    /// The streaming visitors decide exactly what `from_json` decides.
+    #[test]
+    fn streaming_visitors_equal_from_json() {
+        let cases = [
+            "1500",
+            "-3",
+            "18446744073709551615",
+            "1.5",
+            "1e3",
+            "true",
+            "\"s\"",
+            "null",
+            "[]",
+            "[1,[2,[3]],\"x\"]",
+            "[1,null]",
+            "{}",
+            "{\"a\":1,\"b\":{\"c\":[true]}}",
+            "{\"a\":null}",
+            "{\"$timestamp\":\"2026-11-03T00:00:00Z\"}",
+            "{\"$timestamp\":1700000000000}",
+            "{\"$timestamp\":1.5}",
+            "{\"$timestamp\":\"bad\"}",
+            "{\"$timestamp\":{\"$timestamp\":1}}",
+            "{\"$timestamp\":null}",
+            "{\"$timestamp\":1,\"other\":2}",
+            "{\"a\":1,\"a\":2}",
+            "{\"a\":null,\"a\":2}",
+            "{\"gte\":1,\"lt\":9}",
+            "{\"eq\":null,\"gt\":2}",
+            "{\"eq\":[null]}",
+            "{\"gte\":null}",
+            "{\"gte\":1,\"x\":2}",
+            "{\"lte\":{\"$timestamp\":5},\"gt\":{\"k\":[1]}}",
+        ];
+        for text in cases {
+            let value: Value = serde_json::from_str(text).unwrap();
+            let want = PropValue::from_json(&value).ok();
+            let have = serde_json::from_str::<PropValue>(text).ok();
+            assert_eq!(have, want, "PropValue {text}");
+            let want = PropPredicate::from_json(&value).ok();
+            let have = serde_json::from_str::<PropPredicate>(text).ok();
+            assert_eq!(have, want, "PropPredicate {text}");
+        }
+    }
+
+    #[test]
+    fn depth_is_bounded() {
+        let ok = format!("{}0{}", "[".repeat(126), "]".repeat(126));
+        assert!(serde_json::from_str::<PropValue>(&ok).is_ok());
+        // A `Value` deserializer has no recursion limit of its own.
+        let mut deep = Value::from(0);
+        for _ in 0..200 {
+            deep = Value::Array(vec![deep]);
+        }
+        let budget = DecodeBudget::unlimited();
+        assert!(PropValueSeed(&budget).deserialize(deep).is_err());
+        assert!(budget.too_deep());
     }
 }

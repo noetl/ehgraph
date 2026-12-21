@@ -45,6 +45,7 @@ pub mod budgets;
 mod config;
 mod http;
 mod metrics;
+mod readonly;
 
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -65,6 +66,13 @@ pub use ehgraph_api::{Caller, CypherRun, ToolSpec, TxBegin, TxCommitted, TxInfo}
 pub use ehgraph_backup::{
     restore, Backup, Checkpoint, ObjectStore, TargetConfig as BackupTargetConfig, TokenProvider,
 };
+pub use ehgraph_core::ActiveFilter;
+pub use ehgraph_store::{
+    CsrPolicy, DigestAlg, ExpectedDigests, ExpectedSnapshot, ImmutableDir, Integrity,
+    LegacyBinding, MetadataAdmission, OpenKind, ReadOnlyBudget, ReadOnlyOptions, RebuildReason,
+    SnapshotSelector, VerifyLevel,
+};
+pub use readonly::{ReadOnlyQuery, ReadOnlySnapshot, ReadOnlySnapshotInfo};
 
 /// Host-supplied pieces for [`EhGraph::open_embedded_with`].
 #[derive(Clone, Default)]

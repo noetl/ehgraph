@@ -11,14 +11,27 @@ description = "Durable change log, snapshots, and single-writer data directory f
 arrow-array = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+bytemuck = { workspace = true }
 crc32fast = { workspace = true }
 ehgraph-core = { workspace = true }
+flatbuffers = { workspace = true }
 libc = { workspace = true }
+memmap2 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# Test-only: compiles `sys::simulate_big_endian_host`, which makes the read-only open
+# take its big-endian path on a little-endian host. Not a default feature and enabled
+# by no other feature: only this crate's own dev-dependency on itself (below) turns it
+# on, for its integration tests, so dependents and normal builds never contain it.
+test-endian-hook = []
+
 [dev-dependencies]
+crc32fast = { workspace = true }
+ehgraph-store = { path = ".", features = ["test-endian-hook"] }
 tempfile = { workspace = true }
 
 [[bin]]

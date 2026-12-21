@@ -15,11 +15,27 @@
 //! A crash at any point leaves the previous checkpoint naming objects that all
 //! exist. Restore reads and format-checks (E9) the checkpoint before it writes
 //! anything.
+//!
+//! **Ship** (piece 3, 4.1) publishes exactly one coherent durable state per namespace:
+//! everything comes from the plan [`Store::prepare_backup`] built from the
+//! `manifest.json` bytes captured under the store lock, and the plan's
+//! [`ehgraph_store::BackupPin`] defers every leaf deletion until the ship is done.
+//! Existing leaves are verified against the remote SHA-256 (with a per-handle
+//! `key -> verified remote digest` cache checked against the current local digest),
+//! and the checkpoint carries a v3-only, sticky format fence.
+//!
+//! **Restore** (4.2) is an ordered, once-only read of the prefix, a preflight on the
+//! captured bytes, a staged and validated download, and an atomic publish; see
+//! [`restore`](crate::restore()).
+//!
+//! **Single shipper per prefix** is a precondition (one [`Backup`] per instance); it is
+//! documented, not enforced.
 
 pub mod gcs;
 pub mod object;
+mod restore;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,13 +43,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ehgraph_core::EhError;
-use ehgraph_store::{BackupPlan, Store};
+use ehgraph_store::format::CSR_SNAPSHOT_FORMAT;
+use ehgraph_store::{BackupManifest, BackupPlan, PreparedBackup, Store};
 use serde::{Deserialize, Serialize};
 
 pub use gcs::{
     AdcToken, EnvToken, FileToken, GcsLocation, GcsStore, MetadataToken, NoAuth, TokenProvider,
 };
-pub use object::{key_for, FsStore, ObjectStore};
+pub use object::{key_for, sha256_file, FsStore, ObjectStore};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use restore::{
+    testing_fail_publish_stat_of, testing_fail_publish_sync_at,
+    testing_fail_staging_discards_after, testing_fail_staging_removal_at,
+    testing_restore_crashing_at, CrashPoint, PublishSync, RemovalPoint,
+};
+pub use restore::{STAGING_MAGIC, STAGING_SENTINEL, STAGING_TOMBSTONE_SUFFIX};
 
 pub const CHECKPOINT_KEY: &str = "checkpoint.json";
 
@@ -163,6 +188,10 @@ enum Cached {
 
 /// One instance's backup target, with the last checkpoint cached so metrics and
 /// `graph.backup.status` do not read the bucket on every call.
+///
+/// **Single shipper per prefix:** one `Backup` per instance and prefix. The `shipping`
+/// mutex serializes ships through this handle; nothing serializes two handles (or two
+/// processes) shipping to one prefix, and that is not supported.
 #[derive(Debug)]
 pub struct Backup {
     target: Arc<dyn ObjectStore>,
@@ -170,6 +199,12 @@ pub struct Backup {
     /// One ship at a time per instance (the scheduler and the admin route can race).
     shipping: Mutex<()>,
     failures: AtomicU64,
+    /// Object key -> SHA-256 of the **remote** object, as last verified or written by
+    /// this handle (4.1, R5-P1-03, R6-P1-01). Sound for any store this handle ships,
+    /// because a leaf key's remote bytes never change once present (single shipper,
+    /// put-if-absent); a remote read is skipped only when the current local digest
+    /// equals the cached one.
+    verified: Mutex<HashMap<String, [u8; 32]>>,
 }
 
 impl Backup {
@@ -179,7 +214,18 @@ impl Backup {
             cached: Mutex::new(Cached::Unknown),
             shipping: Mutex::new(()),
             failures: AtomicU64::new(0),
+            verified: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn verified(&self) -> std::sync::MutexGuard<'_, HashMap<String, [u8; 32]>> {
+        self.verified.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Number of leaf keys whose remote digest this handle has verified or written.
+    #[doc(hidden)]
+    pub fn testing_verified_keys(&self) -> usize {
+        self.verified().len()
     }
 
     pub fn target(&self) -> &Arc<dyn ObjectStore> {
@@ -247,30 +293,57 @@ impl Backup {
     }
 
     fn ship_locked(&self, store: &Store, shipped_at_ms: i64) -> Result<Checkpoint, EhError> {
-        let plan = store.prepare_backup()?;
+        // The whole `PreparedBackup` is held to the end of this function: `pin` defers
+        // every leaf deletion (compaction, retention) until the ship is done with the
+        // files `plan` names, or has failed (4.1, R4-P1-01, R5-P2-01).
+        let PreparedBackup { plan, pin } = store.prepare_backup()?;
+        let _pin = pin;
         if plan.instance_id != store.instance_id() {
             return Err(EhError::unavailable("backup plan identity mismatch"));
         }
         let target = self.target.as_ref();
         let mut written = 0usize;
+        // `instance.json` and schema files keep their behaviour (put-if-absent, not
+        // verified): schema files are mutable by name, outside this change.
         written += target.put_file_if_absent("instance.json", &plan.instance_file)? as usize;
         for (src, relative) in &plan.schema_files {
             written += target.put_file_if_absent(&key_for(relative), src)? as usize;
         }
+        // Every namespace's leaves are put (or verified) before any manifest, so a
+        // refused leaf publishes no manifest, head or checkpoint at all.
+        for ns in &plan.namespaces {
+            let manifest_key = key_for(&ns.manifest_relative);
+            for (src, relative) in &ns.files {
+                written += self.ship_leaf(&key_for(relative), src, &manifest_key)? as usize;
+            }
+        }
+        // Format fence (format >= 3 only), from the captured durable manifests and the
+        // previous checkpoint as the target holds it now (never the cache).
+        let fence = plan.max_manifest_format();
+        let previous = read_checkpoint_from(target)?;
+        let previous_format = previous.as_ref().map_or(0, |c| c.format);
+        if fence >= CSR_SNAPSHOT_FORMAT {
+            if let Some(previous) = previous.filter(|c| c.format < CSR_SNAPSHOT_FORMAT) {
+                // Raise the format only: its versions still name existing objects (the
+                // prefix is never pruned). From here on an older build refuses the
+                // prefix before any format-3 manifest is in it.
+                let raised = Checkpoint {
+                    format: CSR_SNAPSHOT_FORMAT,
+                    ..previous
+                };
+                target.put(CHECKPOINT_KEY, &serde_json::to_vec_pretty(&raised)?)?;
+            }
+        }
+        let format = if fence >= CSR_SNAPSHOT_FORMAT || previous_format >= CSR_SNAPSHOT_FORMAT {
+            CSR_SNAPSHOT_FORMAT
+        } else {
+            ehgraph_store::format::current_format()
+        };
         let mut namespaces = BTreeMap::new();
         for ns in &plan.namespaces {
-            let mut manifests = Vec::new();
-            for (src, relative) in &ns.files {
-                if relative.ends_with("manifest.json") {
-                    manifests.push((src, relative));
-                } else {
-                    written += target.put_file_if_absent(&key_for(relative), src)? as usize;
-                }
-            }
-            // The manifest names the parts above, so it follows them.
-            for (src, relative) in manifests {
-                target.put(&key_for(relative), &fs::read(src)?)?;
-            }
+            // The manifest names the leaves above, so it follows them. Ship the bytes
+            // captured with the plan, never a later read of the file (4.1).
+            target.put(&key_for(&ns.manifest_relative), &ns.manifest_json)?;
             // Head is written after the immutable objects it names.
             target.put(&key_for(&ns.head_relative), ns.head_json.as_bytes())?;
             namespaces.insert(
@@ -283,7 +356,7 @@ impl Backup {
             );
         }
         let checkpoint = Checkpoint {
-            format: ehgraph_store::format::current_format(),
+            format,
             instance_id: plan.instance_id,
             domain: plan.domain,
             shipped_at_ms,
@@ -304,10 +377,70 @@ impl Backup {
         Ok(checkpoint)
     }
 
-    /// Restore into an empty data directory. The caller then opens the store,
+    /// Put one immutable leaf if absent, or verify the existing object (4.1, R5-P1-03,
+    /// R6-P1-01). Returns whether this call wrote it.
+    ///
+    /// The current local SHA-256 is always computed (streamed). A written key is
+    /// recorded with that digest. For a key that already exists, the remote read is
+    /// skipped only when this handle's cached remote digest equals the local one;
+    /// otherwise the remote digest is read and compared: equal is recorded, different
+    /// (or unreadable) is `UNAVAILABLE` naming the key, before any manifest or the
+    /// checkpoint is put.
+    fn ship_leaf(&self, key: &str, src: &Path, manifest_key: &str) -> Result<bool, EhError> {
+        let local = sha256_file(src)?;
+        let target = self.target.as_ref();
+        if target.put_file_if_absent(key, src)? {
+            self.verified().insert(key.to_string(), local);
+            return Ok(true);
+        }
+        if self.verified().get(key) == Some(&local) {
+            return Ok(false);
+        }
+        match target.sha256(key)? {
+            Some(remote) if remote == local => {
+                self.verified().insert(key.to_string(), local);
+                Ok(false)
+            }
+            remote => {
+                let named = match self.published_names(manifest_key, key) {
+                    Ok(true) => "the published manifest of this namespace names it",
+                    Ok(false) => {
+                        "the published manifest of this namespace does not name it (a \
+                         partial-ship leftover: delete that object, or ship to a fresh prefix)"
+                    }
+                    Err(_) => "the published manifest of this namespace could not be read",
+                };
+                let what = if remote.is_some() {
+                    "exists with different bytes"
+                } else {
+                    "was reported present but cannot be read back"
+                };
+                Err(EhError::unavailable(format!(
+                    "backup object {key} {what}; {named} (local source {}). Nothing was \
+                     published by this ship (no manifest, head or checkpoint)",
+                    src.display()
+                )))
+            }
+        }
+    }
+
+    /// Whether the namespace manifest currently published at `manifest_key` names
+    /// leaf `key`.
+    fn published_names(&self, manifest_key: &str, key: &str) -> Result<bool, EhError> {
+        let Some(bytes) = self.target.get(manifest_key)? else {
+            return Ok(false);
+        };
+        let manifest = BackupManifest::decode(&bytes, Path::new(manifest_key))?;
+        let ns_prefix = manifest_key.trim_end_matches("manifest.json");
+        Ok(key
+            .strip_prefix(ns_prefix)
+            .is_some_and(|leaf| manifest.leaves().iter().any(|named| named == leaf)))
+    }
+
+    /// Restore into an empty data directory (4.2). The caller then opens the store,
     /// which rebuilds from what was restored.
     pub fn restore(&self, data_dir: &Path) -> Result<Checkpoint, EhError> {
-        restore_from(self.target.as_ref(), data_dir)
+        restore::restore_from(self.target.as_ref(), data_dir)
     }
 }
 
@@ -315,11 +448,13 @@ fn read_checkpoint_from(target: &dyn ObjectStore) -> Result<Option<Checkpoint>, 
     let Some(bytes) = target.get(CHECKPOINT_KEY)? else {
         return Ok(None);
     };
+    decode_checkpoint(target, &bytes).map(Some)
+}
+
+/// Decode and format-check (E9) checkpoint bytes read from `target`.
+fn decode_checkpoint(target: &dyn ObjectStore, bytes: &[u8]) -> Result<Checkpoint, EhError> {
     let label = checkpoint_label(target);
-    Ok(Some(ehgraph_store::format::decode_marked(
-        &bytes,
-        Path::new(&label),
-    )?))
+    ehgraph_store::format::decode_marked(bytes, Path::new(&label))
 }
 
 fn checkpoint_label(target: &dyn ObjectStore) -> String {
@@ -329,71 +464,16 @@ fn checkpoint_label(target: &dyn ObjectStore) -> String {
     )
 }
 
-/// Is the data directory empty, as a freshly provisioned volume is? A filesystem
-/// formatted by the platform (ext4) leaves a `lost+found` directory at the root of the
-/// mount. It is not instance data, so a restore into a new volume must not refuse because
-/// of it. Anything else, including a file called `lost+found`, is content.
-fn is_empty_volume(data_dir: &Path) -> Result<bool, EhError> {
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
-        let is_lost_and_found = entry.file_name() == "lost+found" && entry.file_type()?.is_dir();
-        if !is_lost_and_found {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn restore_from(target: &dyn ObjectStore, data_dir: &Path) -> Result<Checkpoint, EhError> {
-    // Read (and format-check, E9) the checkpoint BEFORE writing anything, so an older
-    // build refuses a newer backup without leaving a half-restored directory.
-    let Some(checkpoint) = read_checkpoint_from(target)? else {
-        return Err(EhError::not_found(format!(
-            "no checkpoint in {}",
-            target.describe()
-        )));
-    };
-    if data_dir.exists() && !is_empty_volume(data_dir)? {
-        return Err(EhError::conflict(format!(
-            "restore target {} is not empty",
-            data_dir.display()
-        )));
-    }
-    fs::create_dir_all(data_dir)?;
-    let mut restored = 0usize;
-    for key in target.list()? {
-        if key == CHECKPOINT_KEY {
-            continue;
-        }
-        object::check_key(&key)?;
-        let Some(bytes) = target.get(&key)? else {
-            // Listed then gone: only a concurrent delete does this, and nothing
-            // ehgraph runs deletes from a backup prefix.
-            return Err(EhError::unavailable(format!(
-                "{key} was listed in {} but could not be read",
-                target.describe()
-            )));
-        };
-        object::atomic_write(&data_dir.join(&key), &bytes)?;
-        restored += 1;
-    }
-    tracing::info!(
-        instance_id = %checkpoint.instance_id,
-        domain = %checkpoint.domain,
-        objects = restored,
-        source = %target.describe(),
-        "backup restored into empty data dir"
-    );
-    Ok(checkpoint)
-}
-
-/// [`Backup::ship`] to a directory prefix.
+/// [`Backup::ship`] to a directory prefix. A missing prefix (and any missing ancestor)
+/// is created by [`FsStore`] itself, one directory at a time with each parent fsynced,
+/// and the entries of pre-existing components are fsynced too, before the first
+/// object write succeeds (P1#1, Codex round 2): never with `create_dir_all`, whose
+/// directories' entries would not be durable.
 pub fn ship(
     store: &Store,
     backup_prefix: &Path,
     shipped_at_ms: i64,
 ) -> Result<Checkpoint, EhError> {
-    fs::create_dir_all(backup_prefix)?;
     Backup::new(Arc::new(FsStore::new(backup_prefix))).ship(store, shipped_at_ms)
 }
 
@@ -409,9 +489,24 @@ pub fn read_checkpoint(backup_prefix: &Path) -> Result<Option<Checkpoint>, EhErr
     )?))
 }
 
-/// Restore a directory prefix into an empty data directory.
+/// Restore a directory prefix into an empty data directory (or an absent one).
+///
+/// Section 4.2, in order: (1) `C0 = checkpoint`; (2) per namespace of `C0`, `head.json`
+/// then `manifest.json` into memory; (3) one `list`; (4) `C1 = checkpoint`, whose
+/// namespaces are the restore set; (5) a preflight on those captured bytes (decode,
+/// identity, coverage, head <= manifest, heads reach `C1`, the format fence, every named
+/// leaf listed), retried up to 3 times when the prefix is changing; (6) a staged
+/// download of only the named leaves into a `.restore-*` directory owned through its
+/// [`STAGING_SENTINEL`], each leaf validated (sizes, fs-verity digests); (7) an atomic
+/// publish (one rename for an absent destination; `RESTORE_INCOMPLETE`-guarded renames
+/// into an existing empty directory). Returns `C1`.
 pub fn restore(backup_prefix: &Path, data_dir: &Path) -> Result<Checkpoint, EhError> {
-    restore_from(&FsStore::new(backup_prefix), data_dir)
+    restore::restore_from(&FsStore::new(backup_prefix), data_dir)
+}
+
+/// [`restore`] from any target.
+pub fn restore_from(target: &dyn ObjectStore, data_dir: &Path) -> Result<Checkpoint, EhError> {
+    restore::restore_from(target, data_dir)
 }
 
 /// Lag of the live head behind the last shipped version.
@@ -439,7 +534,7 @@ pub fn planned_relative_paths(plan: &BackupPlan) -> Vec<PathBuf> {
             ns.files
                 .iter()
                 .map(|(_, rel)| rel.clone())
-                .chain(std::iter::once(ns.head_relative.clone()))
+                .chain([ns.manifest_relative.clone(), ns.head_relative.clone()])
         })
         .collect()
 }

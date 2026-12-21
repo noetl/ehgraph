@@ -11,6 +11,12 @@
 //!   readers see the old or the new generation, never a mix.
 //! - The ordering (immutable objects, then manifest and head, then `checkpoint.json`)
 //!   is the caller's, in [`crate::Backup::ship`], and is the same on every target.
+//! - **Consistency contract** ([`crate::object`]): object reads (`alt=media`), stats
+//!   and listing use the authenticated JSON API, for which Google documents strong
+//!   global consistency of read-after-write and of object listing
+//!   (<https://cloud.google.com/storage/docs/consistency>). This store relies on that
+//!   documentation; it is an external claim, not verified here.
+//! - [`ObjectStore::sha256`] streams the `alt=media` download through the hash.
 //!
 //! # Credentials
 //!
@@ -40,7 +46,7 @@
 //! `GCE_METADATA_HOST` overrides the metadata host, as in Google's own libraries.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -579,6 +585,52 @@ impl ObjectStore for GcsStore {
                     .map_err(|err| EhError::unavailable(format!("GCS read of {key}: {err}")))?;
                 Ok(Some(bytes))
             }
+            Outcome::Status(404, _) => Ok(None),
+            Outcome::Status(code, text) => {
+                Err(status_error("download", key, &self.location, code, &text))
+            }
+        }
+    }
+
+    /// Streams the `alt=media` download into `writer` in 64 KiB chunks (the object is
+    /// never held whole in memory). A 404 is `None`; other statuses keep the
+    /// classification of [`status_error`] (401/403 `UNAUTHORIZED`, else
+    /// `UNAVAILABLE`), and a body read error is `UNAVAILABLE`.
+    fn get_to_writer(&self, key: &str, writer: &mut dyn Write) -> Result<Option<u64>, EhError> {
+        check_key(key)?;
+        let url = self.object_url(&self.location.object(key));
+        match self.send(
+            &format!("download of {key}"),
+            || self.agent.get(&url).query("alt", "media"),
+            None,
+        )? {
+            Outcome::Ok(resp) => {
+                let mut reader = resp.into_reader();
+                crate::object::copy_stream(&mut reader, writer, key, |err| {
+                    EhError::unavailable(format!("GCS read of {key}: {err}"))
+                })
+                .map(Some)
+            }
+            Outcome::Status(404, _) => Ok(None),
+            Outcome::Status(code, text) => {
+                Err(status_error("download", key, &self.location, code, &text))
+            }
+        }
+    }
+
+    /// Streams the `alt=media` download through SHA-256 (the object is never held
+    /// whole in memory).
+    fn sha256(&self, key: &str) -> Result<Option<[u8; 32]>, EhError> {
+        check_key(key)?;
+        let url = self.object_url(&self.location.object(key));
+        match self.send(
+            &format!("download of {key}"),
+            || self.agent.get(&url).query("alt", "media"),
+            None,
+        )? {
+            Outcome::Ok(resp) => crate::object::sha256_reader(resp.into_reader())
+                .map(Some)
+                .map_err(|err| EhError::unavailable(format!("GCS read of {key}: {err}"))),
             Outcome::Status(404, _) => Ok(None),
             Outcome::Status(code, text) => {
                 Err(status_error("download", key, &self.location, code, &text))

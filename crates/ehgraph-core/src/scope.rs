@@ -204,7 +204,9 @@ impl<'de> Visitor<'de> for ScopeSeed<'_, '_> {
             Kind::Full => (Scope::Full, "unit variant Scope::Full", 0),
             Kind::Filter => {
                 let type_name = seq.next_element_seed(OptStringSeed(budget))?.flatten();
-                let props = seq.next_element_seed(PredicateMapSeed(budget))?.unwrap_or_default();
+                let props = seq
+                    .next_element_seed(PredicateMapSeed(budget))?
+                    .unwrap_or_default();
                 (
                     Scope::Filter { type_name, props },
                     "struct variant Scope::Filter with 2 elements",
@@ -214,13 +216,26 @@ impl<'de> Visitor<'de> for ScopeSeed<'_, '_> {
             Kind::Khop => {
                 const EXPECTED: &str = "struct variant Scope::Khop with 3 elements";
                 let seeds = required(seq.next_element_seed(VecStringSeed(budget))?, 0, EXPECTED)?;
-                let k = required(seq.next_element_seed(ScalarSeed::<u32>::new())?, 1, EXPECTED)?;
+                let k = required(
+                    seq.next_element_seed(ScalarSeed::<u32>::new())?,
+                    1,
+                    EXPECTED,
+                )?;
                 let edge_types = seq.next_element_seed(OptVecStringSeed(budget))?.flatten();
-                (Scope::Khop { seeds, k, edge_types }, EXPECTED, 3)
+                (
+                    Scope::Khop {
+                        seeds,
+                        k,
+                        edge_types,
+                    },
+                    EXPECTED,
+                    3,
+                )
             }
             Kind::Snapshot => {
                 const EXPECTED: &str = "struct variant Scope::Snapshot with 1 element";
-                let snapshot_id = required(seq.next_element_seed(StringSeed(budget))?, 0, EXPECTED)?;
+                let snapshot_id =
+                    required(seq.next_element_seed(StringSeed(budget))?, 0, EXPECTED)?;
                 (Scope::Snapshot { snapshot_id }, EXPECTED, 1)
             }
         };
@@ -375,7 +390,10 @@ mod tests {
             r#"{"kind":"filter","props":{"a":{"$timestamp":true}}}"#,
             r#"{"kind":"khop","seeds":["a"],"k":1,"k":2}"#,
         ] {
-            assert!(serde_json::from_str::<Scope>(text).is_err(), "derived accepted {text}");
+            assert!(
+                serde_json::from_str::<Scope>(text).is_err(),
+                "derived accepted {text}"
+            );
             assert!(seeded(text).is_err(), "seed accepted {text}");
         }
     }
@@ -397,8 +415,13 @@ mod tests {
             r#"{"unknown":[[[{"deep":1}]]],"props":-1,"kind":"snapshot","snapshot_id":"snap-1-1"}"#,
             r#"{"k":"not a number","kind":"filter"}"#,
         ] {
-            let derived: Scope = serde_json::from_str(text).unwrap_or_else(|e| panic!("derived {text}: {e}"));
-            assert_eq!(seeded(text).unwrap_or_else(|e| panic!("seed {text}: {e}")), derived, "{text}");
+            let derived: Scope =
+                serde_json::from_str(text).unwrap_or_else(|e| panic!("derived {text}: {e}"));
+            assert_eq!(
+                seeded(text).unwrap_or_else(|e| panic!("seed {text}: {e}")),
+                derived,
+                "{text}"
+            );
         }
         for text in [
             // A buffered field of the chosen variant is still type-checked...
@@ -412,7 +435,10 @@ mod tests {
             r#"{"kind":"full","kind":"full"}"#,
             r#"{"seeds":[],"k":1}"#,
         ] {
-            assert!(serde_json::from_str::<Scope>(text).is_err(), "derived accepted {text}");
+            assert!(
+                serde_json::from_str::<Scope>(text).is_err(),
+                "derived accepted {text}"
+            );
             assert!(seeded(text).is_err(), "seed accepted {text}");
         }
     }
@@ -434,8 +460,13 @@ mod tests {
             r#"["khop",["a"],4294967295,["LINK"]]"#,
             r#"["snapshot","snap-1-1"]"#,
         ] {
-            let derived: Scope = serde_json::from_str(text).unwrap_or_else(|e| panic!("derived {text}: {e}"));
-            assert_eq!(seeded(text).unwrap_or_else(|e| panic!("seed {text}: {e}")), derived, "{text}");
+            let derived: Scope =
+                serde_json::from_str(text).unwrap_or_else(|e| panic!("derived {text}: {e}"));
+            assert_eq!(
+                seeded(text).unwrap_or_else(|e| panic!("seed {text}: {e}")),
+                derived,
+                "{text}"
+            );
         }
         for text in [
             r#"[]"#,
@@ -459,7 +490,10 @@ mod tests {
             r#""full""#,
             r#"7"#,
         ] {
-            assert!(serde_json::from_str::<Scope>(text).is_err(), "derived accepted {text}");
+            assert!(
+                serde_json::from_str::<Scope>(text).is_err(),
+                "derived accepted {text}"
+            );
             assert!(seeded(text).is_err(), "seed accepted {text}");
         }
     }
@@ -468,7 +502,10 @@ mod tests {
     #[test]
     fn every_key_order_decodes_like_the_derived_impl() {
         let mut props = BTreeMap::new();
-        props.insert("site".to_string(), PropPredicate::Eq(crate::PropValue::String("s1".into())));
+        props.insert(
+            "site".to_string(),
+            PropPredicate::Eq(crate::PropValue::String("s1".into())),
+        );
         let scopes = [
             Scope::Full,
             Scope::Filter {
@@ -545,7 +582,12 @@ mod tests {
             format!(r#"["khop",[],"{long}"]"#),
         ] {
             let err = seeded(&text).unwrap_err().to_string();
-            assert!(err.len() < 300, "{} bytes: {}", err.len(), &err[..300.min(err.len())]);
+            assert!(
+                err.len() < 300,
+                "{} bytes: {}",
+                err.len(),
+                &err[..300.min(err.len())]
+            );
         }
     }
 

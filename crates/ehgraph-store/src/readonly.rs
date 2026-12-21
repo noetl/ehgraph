@@ -49,20 +49,25 @@ use ehgraph_core::{validate_namespace, Edge, EhError, ErrorCode, Node, PropValue
 use serde::de::{self, DeserializeSeed};
 use serde::{Deserialize, Serialize};
 
-use crate::arrow_batch::{ipc_edge_mismatch, ipc_node_mismatch, ipc_to_edges, ipc_to_nodes, IPC_CHECK_SLACK};
+use crate::arrow_batch::{
+    ipc_edge_mismatch, ipc_node_mismatch, ipc_to_edges, ipc_to_nodes, IPC_CHECK_SLACK,
+};
 use crate::arrow_view::{ArrowLayout, ArrowView, TableKind};
 use crate::csr::{
-    build_heap_bound, full_scratch_bytes, read_head, serialized_len, snapshot_id_parts, validate_full,
-    verify_sections, write_csr, CsrBuild, CsrHead, CsrIdentity, CsrLayout, SliceSource,
+    build_heap_bound, full_scratch_bytes, read_head, serialized_len, snapshot_id_parts,
+    validate_full, verify_sections, write_csr, CsrBuild, CsrHead, CsrIdentity, CsrLayout,
+    SliceSource,
 };
 use crate::format::{
-    decode_meta_json, error_reserve, scratch_capacity_bound, select_manifest_entry, slice_scratch_bound,
-    ManifestSelection, MetaBudget, META_ERROR_TEXT_MAX,
+    decode_meta_json, error_reserve, scratch_capacity_bound, select_manifest_entry,
+    slice_scratch_bound, ManifestSelection, MetaBudget, META_ERROR_TEXT_MAX,
 };
 use crate::mapped::{
     for_each_chunk, FileSource, HeapFile, MapProof, MappedFile, Mem, ReadAt, SnapshotBytes,
 };
-use crate::store::{check_csr_supported, CsrMeta, SnapshotMeta, SnapshotMetaFile, RESTORE_INCOMPLETE};
+use crate::store::{
+    check_csr_supported, CsrMeta, SnapshotMeta, SnapshotMetaFile, RESTORE_INCOMPLETE,
+};
 use crate::vdigest::{digest_source, fsverity_digest, hex, parse_hex_digest};
 
 // ---------------------------------------------------------------------------
@@ -159,7 +164,11 @@ fn try_grow(counter: &AtomicU64, max: Option<u64>, bytes: u64) -> bool {
 impl ReadOnlyBudget {
     /// `legacy_admission_factor` is the heuristic multiplier of the v2 soft admission
     /// (6.2, O8b): **not a memory bound**.
-    pub fn new(max_mapped: Option<u64>, max_owned: Option<u64>, legacy_admission_factor: u32) -> Arc<Self> {
+    pub fn new(
+        max_mapped: Option<u64>,
+        max_owned: Option<u64>,
+        legacy_admission_factor: u32,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_mapped,
             max_owned,
@@ -239,6 +248,27 @@ impl Reservation {
     pub fn owned(&self) -> u64 {
         self.owned.load(Ordering::Acquire)
     }
+
+    /// Charge `bytes` more owned memory to this open, against `max_owned`; `false`
+    /// (nothing charged) when it does not fit. For a structure built on the open's
+    /// bytes and kept for its lifetime (the session base of a `LegacyOwned` backing:
+    /// its Arrow batches, id indexes and CSR, beyond the rows already charged here).
+    pub fn try_charge_owned(&self, bytes: u64) -> bool {
+        self.try_owned(bytes)
+    }
+
+    /// Give back `bytes` charged by [`Reservation::try_charge_owned`] (never more than
+    /// this open holds).
+    pub fn release_charged_owned(&self, bytes: u64) {
+        let bytes = bytes.min(self.owned());
+        self.release_owned(bytes);
+    }
+
+    /// The heuristic multiplier of the v2 soft admission (O8b) of the budget this open
+    /// reserves against: **not a memory bound**.
+    pub fn legacy_admission_factor(&self) -> u32 {
+        self.budget.legacy_admission_factor
+    }
 }
 
 impl Drop for Reservation {
@@ -305,7 +335,11 @@ impl Drop for Pending<'_> {
 }
 
 /// `a + b + ...` with overflow as a validation error (never a wrapped reservation).
-fn checked_total(id: &str, what: &str, values: impl IntoIterator<Item = u64>) -> Result<u64, EhError> {
+fn checked_total(
+    id: &str,
+    what: &str,
+    values: impl IntoIterator<Item = u64>,
+) -> Result<u64, EhError> {
     values
         .into_iter()
         .try_fold(0u64, u64::checked_add)
@@ -529,7 +563,30 @@ pub enum SnapshotBacking {
         nodes: Charged<Vec<Node>>,
         edges: Charged<Vec<Edge>>,
         reservation: Arc<Reservation>,
+        /// Where the rows came from, and so how anything built on them is admitted:
+        /// [`LegacyAdmission::Soft`] for a v2 snapshot (O8b), [`LegacyAdmission::Hard`]
+        /// for the Arrow fallback of a v3 snapshot (O8).
+        admission: LegacyAdmission,
+        /// The owned bytes `reservation` holds for `nodes` and `edges` exactly as the
+        /// open charged them (the v2 true-up estimate, or every allocation the v3
+        /// decoder charged), so a session base built on the rows charges only what it
+        /// adds and never subtracts a different estimate of the rows.
+        rows_charged: u64,
     },
+}
+
+/// How the owned rows of a [`SnapshotBacking::LegacyOwned`] were admitted, and so how a
+/// session base built on them must be (6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyAdmission {
+    /// A v2 snapshot: soft, heuristic admission (O8b): reserved from the Arrow sizes,
+    /// trued up after the build. **Not a memory bound.**
+    Soft,
+    /// The [`CsrPolicy::FallbackToArrow`] rebuild of a v3 snapshot: the hard budget of
+    /// O8. Every allocation was charged before it was made, and every allocation of a
+    /// base built on the rows must be too (no heuristic factor, no after-the-fact
+    /// true-up).
+    Hard,
 }
 
 impl SnapshotBacking {
@@ -556,7 +613,11 @@ impl SnapshotFiles {
     /// Bundle mode. Maps only fs-verity files (kernel-enforced immutability);
     /// otherwise reads into `Heap`. A v2 directory is refused unless `expect.digests`
     /// authenticates both Arrow files (the error names `open_v2_snapshot_dir`).
-    pub fn open_dir(dir: &Path, expect: &ExpectedSnapshot, o: &ReadOnlyOptions) -> Result<Self, EhError> {
+    pub fn open_dir(
+        dir: &Path,
+        expect: &ExpectedSnapshot,
+        o: &ReadOnlyOptions,
+    ) -> Result<Self, EhError> {
         open_bundle(dir, expect, o, Mapping::VerityOnly)
     }
 
@@ -614,7 +675,9 @@ impl SnapshotFiles {
         drop(listed_ns);
         let Some(entry) = entry else {
             return Err(EhError::not_found(match &at {
-                SnapshotSelector::Id(id) => format!("snapshot {id} is not listed in namespace {ns}"),
+                SnapshotSelector::Id(id) => {
+                    format!("snapshot {id} is not listed in namespace {ns}")
+                }
                 SnapshotSelector::LatestFull => format!("namespace {ns} lists no full snapshot"),
             }));
         };
@@ -640,14 +703,22 @@ impl SnapshotFiles {
 
     /// Maps without verity under the [`ImmutableDir`] contract. Still hashes the actual
     /// bytes (H) or measures them (V).
-    pub fn open_dir_mapped(dir: ImmutableDir, expect: &ExpectedSnapshot, o: &ReadOnlyOptions) -> Result<Self, EhError> {
+    pub fn open_dir_mapped(
+        dir: ImmutableDir,
+        expect: &ExpectedSnapshot,
+        o: &ReadOnlyOptions,
+    ) -> Result<Self, EhError> {
         open_bundle(&dir.path, expect, o, Mapping::Immutable)
     }
 
     /// A standalone v2 directory (`nodes.arrow`, `edges.arrow`, a `meta.json` with no
     /// marker or `format <= 2`, no `namespace`, no `csr`, no `graph.csr`), bound to the
     /// caller's namespace; Arrow rebuild. Refuses every v3 directory (O2).
-    pub fn open_v2_snapshot_dir(dir: &Path, bind: &LegacyBinding, o: &ReadOnlyOptions) -> Result<Self, EhError> {
+    pub fn open_v2_snapshot_dir(
+        dir: &Path,
+        bind: &LegacyBinding,
+        o: &ReadOnlyOptions,
+    ) -> Result<Self, EhError> {
         validate_namespace(&bind.namespace)?;
         let reservation = Reservation::new(o.budget.clone());
         let snapshot_id = expected_id(dir, bind.snapshot_id.as_deref())?;
@@ -681,6 +752,12 @@ impl SnapshotFiles {
 
     pub fn kind(&self) -> OpenKind {
         self.kind.clone()
+    }
+
+    /// [`SnapshotFiles::kind`] without the copy (a caller can size what it will
+    /// copy, and charge it, before allocating).
+    pub fn kind_ref(&self) -> &OpenKind {
+        &self.kind
     }
 
     pub fn backing(&self) -> &SnapshotBacking {
@@ -753,7 +830,12 @@ const META_SLACK: u64 = 64 << 10;
 /// [`META_ERROR_TEXT_MAX`], four copies live at once, covers them (codex review r4, P1).
 const POST_DECODE_ERROR_RESERVE: u64 = 4 * META_ERROR_TEXT_MAX;
 
-fn open_bundle(dir: &Path, expect: &ExpectedSnapshot, o: &ReadOnlyOptions, mapping: Mapping) -> Result<SnapshotFiles, EhError> {
+fn open_bundle(
+    dir: &Path,
+    expect: &ExpectedSnapshot,
+    o: &ReadOnlyOptions,
+    mapping: Mapping,
+) -> Result<SnapshotFiles, EhError> {
     if expect.namespace.is_empty() {
         return Err(EhError::invalid("ExpectedSnapshot.namespace is required"));
     }
@@ -794,8 +876,9 @@ fn check_id_grammar(id: &str) -> Result<(), EhError> {
 /// The expected snapshot id: given, or the directory name; and the directory name
 /// must equal it (step 1).
 fn expected_id(dir: &Path, given: Option<&str>) -> Result<String, EhError> {
-    let canonical = fs::canonicalize(dir)
-        .map_err(|err| EhError::not_found(format!("snapshot directory {}: {err}", dir.display())))?;
+    let canonical = fs::canonicalize(dir).map_err(|err| {
+        EhError::not_found(format!("snapshot directory {}: {err}", dir.display()))
+    })?;
     let name = canonical
         .file_name()
         .and_then(|n| n.to_str())
@@ -866,12 +949,18 @@ fn open_regular(path: &Path) -> Result<(File, u64), OpenFail> {
         if err.kind() == std::io::ErrorKind::NotFound {
             OpenFail::Missing
         } else {
-            OpenFail::Error(EhError::unavailable(format!("could not open {}: {err}", path.display())))
+            OpenFail::Error(EhError::unavailable(format!(
+                "could not open {}: {err}",
+                path.display()
+            )))
         }
     })?;
-    let stat = file
-        .metadata()
-        .map_err(|err| OpenFail::Error(EhError::unavailable(format!("could not stat {}: {err}", path.display()))))?;
+    let stat = file.metadata().map_err(|err| {
+        OpenFail::Error(EhError::unavailable(format!(
+            "could not stat {}: {err}",
+            path.display()
+        )))
+    })?;
     if !stat.is_file() {
         return Err(OpenFail::Error(EhError::unavailable(format!(
             "{} is not a regular file; refusing to open it",
@@ -891,8 +980,9 @@ fn open_data_file(ctx: &Ctx<'_>, name: &str) -> Result<(File, u64), EhError> {
 fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<SnapshotFiles, EhError> {
     let id = ctx.snapshot_id.clone();
     // Step 1: identity.
-    let canonical = fs::canonicalize(&ctx.dir)
-        .map_err(|err| EhError::not_found(format!("snapshot directory {}: {err}", ctx.dir.display())))?;
+    let canonical = fs::canonicalize(&ctx.dir).map_err(|err| {
+        EhError::not_found(format!("snapshot directory {}: {err}", ctx.dir.display()))
+    })?;
     if ctx.mode != Mode::DataDir {
         refuse_restore_incomplete(&canonical)?;
     }
@@ -912,11 +1002,18 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
     // Post-decode checks: no copy of the decoded value (the `csr` block is borrowed,
     // never cloned) and their errors are formatted under a fixed allowance, released
     // before any later step reserves (codex review r4, P1).
-    let allowance = Transient::reserve(&reservation, POST_DECODE_ERROR_RESERVE, "checking meta.json")?;
+    let allowance = Transient::reserve(
+        &reservation,
+        POST_DECODE_ERROR_RESERVE,
+        "checking meta.json",
+    )?;
     if meta.snapshot_id != id {
         return Err(identity(
             &id,
-            format!("meta.json names snapshot {}", crate::store::shown(&meta.snapshot_id)),
+            format!(
+                "meta.json names snapshot {}",
+                crate::store::shown(&meta.snapshot_id)
+            ),
         ));
     }
     if let Some(entry) = &ctx.manifest_entry {
@@ -928,7 +1025,11 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
         if *ns != ctx.namespace {
             return Err(identity(
                 &id,
-                format!("it belongs to namespace {}, not {:?}", crate::store::shown(ns), ctx.namespace),
+                format!(
+                    "it belongs to namespace {}, not {:?}",
+                    crate::store::shown(ns),
+                    ctx.namespace
+                ),
             ));
         }
     }
@@ -948,12 +1049,14 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
             )));
         }
         drop(allowance);
-        let (nodes, edges) = legacy_rebuild(&ctx, &meta, &reservation)?;
+        let (nodes, edges, rows_charged) = legacy_rebuild(&ctx, &meta, &reservation)?;
         return Ok(SnapshotFiles {
             backing: SnapshotBacking::LegacyOwned {
                 nodes: Charged::new(nodes, reservation.clone()),
                 edges: Charged::new(edges, reservation.clone()),
                 reservation: reservation.clone(),
+                admission: LegacyAdmission::Soft,
+                rows_charged,
             },
             meta: Charged::new(meta, reservation.clone()),
             namespace: ctx.namespace,
@@ -972,9 +1075,11 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
 
     // Step 4 begins with the CSR-support check, still under the allowance: an
     // unsupported (possibly huge) `digest_alg` is quoted through `shown`, never copied.
-    let unsupported = check_csr_supported(&id, csr_meta)
-        .err()
-        .map(|detail| EhError::unavailable(format!("snapshot {id} is unsupported by this build: {detail}")));
+    let unsupported = check_csr_supported(&id, csr_meta).err().map(|detail| {
+        EhError::unavailable(format!(
+            "snapshot {id} is unsupported by this build: {detail}"
+        ))
+    });
     drop(allowance);
 
     // Steps 4-10.
@@ -995,12 +1100,15 @@ fn open_snapshot(ctx: Ctx<'_>, reservation: Arc<Reservation>) -> Result<Snapshot
         Err(Fail::Csr(err)) => {
             // A v3 snapshot keeps the hard budget of O8 on the fallback too: every
             // allocation of the rebuild is charged before it is made (no soft factor).
-            let (nodes, edges) = v3_arrow_rebuild(&ctx, &meta, &reservation, csr_meta)?;
+            let (nodes, edges, rows_charged) =
+                v3_arrow_rebuild(&ctx, &meta, &reservation, csr_meta)?;
             Ok(SnapshotFiles {
                 backing: SnapshotBacking::LegacyOwned {
                     nodes: Charged::new(nodes, reservation.clone()),
                     edges: Charged::new(edges, reservation.clone()),
                     reservation: reservation.clone(),
+                    admission: LegacyAdmission::Hard,
+                    rows_charged,
                 },
                 meta: Charged::new(meta, reservation.clone()),
                 namespace: ctx.namespace,
@@ -1030,17 +1138,29 @@ fn read_meta(ctx: &Ctx<'_>, reservation: &Reservation) -> Result<SnapshotMetaFil
             ));
         }
     }
-    let len_usize = usize::try_from(len).map_err(|_| damaged(&ctx.snapshot_id, "meta.json is too large"))?;
-    let _buffer = Transient::reserve(reservation, len.saturating_add(META_SLACK), "reading meta.json")?;
+    let len_usize =
+        usize::try_from(len).map_err(|_| damaged(&ctx.snapshot_id, "meta.json is too large"))?;
+    let _buffer = Transient::reserve(
+        reservation,
+        len.saturating_add(META_SLACK),
+        "reading meta.json",
+    )?;
     let what = format!("snapshot {} meta.json", ctx.snapshot_id);
     let bytes = HeapFile::read_from(&file, len_usize, &what)?;
     decode_meta_json(bytes.bytes(), &path, reservation)
 }
 
-fn check_expected_against_meta(id: &str, digests: &ExpectedDigests, csr: Option<&CsrMeta>) -> Result<(), EhError> {
+fn check_expected_against_meta(
+    id: &str,
+    digests: &ExpectedDigests,
+    csr: Option<&CsrMeta>,
+) -> Result<(), EhError> {
     let Some(csr) = csr else {
         if digests.csr.is_some() {
-            return Err(identity(id, "expect.digests names a graph.csr but the snapshot is v2"));
+            return Err(identity(
+                id,
+                "expect.digests names a graph.csr but the snapshot is v2",
+            ));
         }
         return Ok(());
     };
@@ -1055,7 +1175,10 @@ fn check_expected_against_meta(id: &str, digests: &ExpectedDigests, csr: Option<
         ("graph.csr", expected_csr, &csr.csr_digest),
     ] {
         if parse_hex_digest(have) != Some(want) {
-            return Err(identity(id, format!("{name} digest differs from expect.digests")));
+            return Err(identity(
+                id,
+                format!("{name} digest differs from expect.digests"),
+            ));
         }
     }
     Ok(())
@@ -1102,7 +1225,9 @@ fn open_v3(
     let (edges_file, edges_len) = open_data_file(ctx, "edges.arrow")?;
     let (csr_file, csr_len) = match open_regular(&ctx.dir.join("graph.csr")) {
         Ok(v) => v,
-        Err(OpenFail::Missing) => return Err(Fail::Csr(damaged(id, "graph.csr is listed but missing"))),
+        Err(OpenFail::Missing) => {
+            return Err(Fail::Csr(damaged(id, "graph.csr is listed but missing")))
+        }
         Err(OpenFail::Error(err)) => return Err(Fail::Fatal(err)),
     };
     let arrow_sum = nodes_len
@@ -1111,24 +1236,45 @@ fn open_v3(
     if arrow_sum != meta.bytes {
         return Err(Fail::Fatal(damaged(
             id,
-            format!("nodes.arrow + edges.arrow are {arrow_sum} bytes, meta.json records {}", meta.bytes),
+            format!(
+                "nodes.arrow + edges.arrow are {arrow_sum} bytes, meta.json records {}",
+                meta.bytes
+            ),
         )));
     }
     if csr_len != csr_meta.bytes {
         return Err(Fail::Csr(damaged(
             id,
-            format!("graph.csr is {csr_len} bytes, meta.json records {}", csr_meta.bytes),
+            format!(
+                "graph.csr is {csr_len} bytes, meta.json records {}",
+                csr_meta.bytes
+            ),
         )));
     }
     let nodes_what = format!("snapshot {id} nodes.arrow");
     let edges_what = format!("snapshot {id} edges.arrow");
     let csr_what = format!("snapshot {id} graph.csr");
-    let nodes_src = FileSource { file: &nodes_file, len: nodes_len, what: &nodes_what };
-    let edges_src = FileSource { file: &edges_file, len: edges_len, what: &edges_what };
-    let csr_src = FileSource { file: &csr_file, len: csr_len, what: &csr_what };
+    let nodes_src = FileSource {
+        file: &nodes_file,
+        len: nodes_len,
+        what: &nodes_what,
+    };
+    let edges_src = FileSource {
+        file: &edges_file,
+        len: edges_len,
+        what: &edges_what,
+    };
+    let csr_src = FileSource {
+        file: &csr_file,
+        len: csr_len,
+        what: &csr_what,
+    };
     let head = read_head(&csr_src).map_err(|err| Fail::Csr(err.into_eh(id)))?;
     if head.header.nodes_arrow_len != nodes_len || head.header.edges_arrow_len != edges_len {
-        return Err(Fail::Csr(damaged(id, "graph.csr records other Arrow file sizes")));
+        return Err(Fail::Csr(damaged(
+            id,
+            "graph.csr records other Arrow file sizes",
+        )));
     }
     check_arrow_trailer(&nodes_src, id, "nodes.arrow")?;
     check_arrow_trailer(&edges_src, id, "edges.arrow")?;
@@ -1155,7 +1301,11 @@ fn open_v3(
     let files_reserved = if mapped {
         let total = checked_total(id, "the mapped file sizes", file_lens)?;
         if !reservation.try_mapped(total) {
-            return Err(Fail::Fatal(over_budget(&format!("mapping snapshot {id}"), total, "max_mapped")));
+            return Err(Fail::Fatal(over_budget(
+                &format!("mapping snapshot {id}"),
+                total,
+                "max_mapped",
+            )));
         }
         Pending {
             res: &**reservation,
@@ -1163,9 +1313,17 @@ fn open_v3(
             owned: 0,
         }
     } else {
-        let total = checked_total(id, "the heap file sizes", file_lens.map(HeapFile::reserved_len))?;
+        let total = checked_total(
+            id,
+            "the heap file sizes",
+            file_lens.map(HeapFile::reserved_len),
+        )?;
         if !reservation.try_owned(total) {
-            return Err(Fail::Fatal(over_budget(&format!("reading snapshot {id} into memory"), total, "max_owned")));
+            return Err(Fail::Fatal(over_budget(
+                &format!("reading snapshot {id} into memory"),
+                total,
+                "max_owned",
+            )));
         }
         Pending {
             res: &**reservation,
@@ -1193,8 +1351,12 @@ fn open_v3(
         Profile::Verity => {
             let measure = |file: &File, name: &str| -> Result<[u8; 32], EhError> {
                 crate::sys::measure_verity(file)
-                    .map_err(|err| damaged(id, format!("{name}: FS_IOC_MEASURE_VERITY failed: {err}")))?
-                    .ok_or_else(|| damaged(id, format!("{name}: fs-verity digest is not SHA-256/4K")))
+                    .map_err(|err| {
+                        damaged(id, format!("{name}: FS_IOC_MEASURE_VERITY failed: {err}"))
+                    })?
+                    .ok_or_else(|| {
+                        damaged(id, format!("{name}: fs-verity digest is not SHA-256/4K"))
+                    })
             };
             [
                 measure(&nodes_file, "nodes.arrow")?,
@@ -1234,30 +1396,42 @@ fn open_v3(
         if have != want {
             return Err(Fail::Fatal(identity(
                 id,
-                format!("the digest of {name} ({}) differs from meta.json ({})", hex(&have), hex(&want)),
+                format!(
+                    "the digest of {name} ({}) differs from meta.json ({})",
+                    hex(&have),
+                    hex(&want)
+                ),
             )));
         }
     }
     if let Some(digests) = &ctx.digests {
         if have[0] != digests.nodes || have[1] != digests.edges || Some(have[2]) != digests.csr {
-            return Err(Fail::Fatal(identity(id, "the file digests differ from expect.digests")));
+            return Err(Fail::Fatal(identity(
+                id,
+                "the file digests differ from expect.digests",
+            )));
         }
     }
     if head.header.nodes_arrow_digest != have[0] || head.header.edges_arrow_digest != have[1] {
-        return Err(Fail::Csr(damaged(id, "graph.csr records other Arrow digests")));
+        return Err(Fail::Csr(damaged(
+            id,
+            "graph.csr records other Arrow digests",
+        )));
     }
 
     // Step 7: pre-map validation by pread (V, H-Mapped) or on the heap images.
     let (nodes_layout, edges_layout) = match &heap {
         Some([n, e, c]) => {
-            verify_sections(&Mem(c.bytes()), &head, &mut []).map_err(|err| Fail::Csr(err.into_eh(id)))?;
+            verify_sections(&Mem(c.bytes()), &head, &mut [])
+                .map_err(|err| Fail::Csr(err.into_eh(id)))?;
             (
                 parse_arrow(&Mem(n.bytes()), TableKind::Nodes, id)?,
                 parse_arrow(&Mem(e.bytes()), TableKind::Edges, id)?,
             )
         }
         None => {
-            verify_sections(&csr_src, &head, &mut chunk).map_err(|err| Fail::Csr(err.into_eh(id)))?;
+            verify_sections(&csr_src, &head, &mut chunk)
+                .map_err(|err| Fail::Csr(err.into_eh(id)))?;
             let n = parse_arrow(&nodes_src, TableKind::Nodes, id)?;
             let e = parse_arrow(&edges_src, TableKind::Edges, id)?;
             if ctx.o.verify != VerifyLevel::Structural {
@@ -1275,16 +1449,31 @@ fn open_v3(
     drop(chunk);
 
     // Step 8: map, only after 6-7 succeeded.
-    let to_bytes = |file: &File, len: u64, idx: usize, heap: &mut Option<[HeapFile; 3]>| -> Result<SnapshotBytes, EhError> {
+    let to_bytes = |file: &File,
+                    len: u64,
+                    idx: usize,
+                    heap: &mut Option<[HeapFile; 3]>|
+     -> Result<SnapshotBytes, EhError> {
         // Each file holds the reservation itself, so no clone of its bytes (a
         // `SnapshotBytes`, `ArrowView` or `CsrLayout`) can outlive the charge.
         if let Some(files) = heap.as_mut() {
             let taken = std::mem::replace(&mut files[idx], HeapFile::from_bytes(&[]));
-            return Ok(SnapshotBytes::Heap(Arc::new(taken.held_by(reservation.clone()))));
+            return Ok(SnapshotBytes::Heap(Arc::new(
+                taken.held_by(reservation.clone()),
+            )));
         }
-        let proof = if profile == Profile::Verity { MapProof::Verity } else { MapProof::Immutable };
+        let proof = if profile == Profile::Verity {
+            MapProof::Verity
+        } else {
+            MapProof::Immutable
+        };
         let len = usize::try_from(len).map_err(|_| damaged(id, "file too large to map"))?;
-        Ok(SnapshotBytes::Map(Arc::new(MappedFile::map(file, len, proof, reservation.clone())?)))
+        Ok(SnapshotBytes::Map(Arc::new(MappedFile::map(
+            file,
+            len,
+            proof,
+            reservation.clone(),
+        )?)))
     };
     let nodes_bytes = to_bytes(&nodes_file, nodes_len, 0, &mut heap)?;
     let edges_bytes = to_bytes(&edges_file, edges_len, 1, &mut heap)?;
@@ -1298,7 +1487,8 @@ fn open_v3(
     // (fatal, never a fallback) and header damage exactly as a little-endian one, and
     // only a snapshot that passes them is refused as `Unsupported` there.
     check_binding(ctx, meta, &head, &nodes, &edges)?;
-    let csr = CsrLayout::from_verified(csr_bytes, head.clone(), id).map_err(|err| Fail::Csr(err.into_eh(id)))?;
+    let csr = CsrLayout::from_verified(csr_bytes, head.clone(), id)
+        .map_err(|err| Fail::Csr(err.into_eh(id)))?;
 
     // Step 10: the verify level.
     match ctx.o.verify {
@@ -1330,14 +1520,18 @@ fn open_v3(
 }
 
 fn parse_arrow(src: &dyn ReadAt, kind: TableKind, id: &str) -> Result<ArrowLayout, Fail> {
-    ArrowLayout::parse(src, kind).map_err(|detail| Fail::Csr(damaged(id, format!("{}: {detail}", kind.file_name()))))
+    ArrowLayout::parse(src, kind)
+        .map_err(|detail| Fail::Csr(damaged(id, format!("{}: {detail}", kind.file_name()))))
 }
 
 /// The 10-byte Arrow trailer (`footer_len`, `ARROW1`) by `pread` into a stack buffer:
 /// `footer_len <= 64 KiB` before anything is allocated for it (step 4, 2.6).
 fn check_arrow_trailer(src: &FileSource<'_>, id: &str, name: &str) -> Result<(), Fail> {
     if src.len < 10 + 8 {
-        return Err(Fail::Csr(damaged(id, format!("{name} is too short for an Arrow file"))));
+        return Err(Fail::Csr(damaged(
+            id,
+            format!("{name} is too short for an Arrow file"),
+        )));
     }
     let mut trailer = [0u8; 10];
     src.read_exact_at(&mut trailer, src.len - 10)?;
@@ -1346,7 +1540,10 @@ fn check_arrow_trailer(src: &FileSource<'_>, id: &str, name: &str) -> Result<(),
     }
     let footer = i32::from_le_bytes(trailer[..4].try_into().expect("4 bytes"));
     if footer <= 0 || footer > 64 << 10 || footer as u64 + 18 > src.len {
-        return Err(Fail::Csr(damaged(id, format!("{name} footer length {footer} is out of range"))));
+        return Err(Fail::Csr(damaged(
+            id,
+            format!("{name} footer length {footer} is out of range"),
+        )));
     }
     Ok(())
 }
@@ -1370,11 +1567,20 @@ fn check_binding(
             ),
         )));
     }
-    if h.graph_version != meta.graph_version || h.node_count != meta.nodes || h.edge_count != meta.edges {
-        return Err(Fail::Csr(damaged(id, "the graph.csr header differs from meta.json")));
+    if h.graph_version != meta.graph_version
+        || h.node_count != meta.nodes
+        || h.edge_count != meta.edges
+    {
+        return Err(Fail::Csr(damaged(
+            id,
+            "the graph.csr header differs from meta.json",
+        )));
     }
     if nodes.rows() as u64 != meta.nodes || edges.rows() as u64 != meta.edges {
-        return Err(Fail::Csr(damaged(id, "the Arrow row counts differ from meta.json")));
+        return Err(Fail::Csr(damaged(
+            id,
+            "the Arrow row counts differ from meta.json",
+        )));
     }
     Ok(())
 }
@@ -1416,7 +1622,11 @@ fn compare_rebuild(
 
     // Independent cross-check of the fixed-schema reader by arrow-ipc's reader.
     for kind in [TableKind::Nodes, TableKind::Edges] {
-        let view = if kind == TableKind::Nodes { nodes } else { edges };
+        let view = if kind == TableKind::Nodes {
+            nodes
+        } else {
+            edges
+        };
         let bytes = view.bytes().bytes();
         let need = (bytes.len() as u64).saturating_add(IPC_CHECK_SLACK);
         let _ipc = Transient::reserve(reservation, need, &what)?;
@@ -1424,11 +1634,19 @@ fn compare_rebuild(
             TableKind::Nodes => ipc_node_mismatch(bytes, &owned_nodes, |row| nodes.props_json(row)),
             TableKind::Edges => ipc_edge_mismatch(bytes, &owned_edges, |row| edges.props_json(row)),
         }
-        .map_err(|err| Fail::Csr(damaged(id, format!("{}: {}", kind.file_name(), err.message))))?;
+        .map_err(|err| {
+            Fail::Csr(damaged(
+                id,
+                format!("{}: {}", kind.file_name(), err.message),
+            ))
+        })?;
         if let Some(row) = mismatch {
             return Err(Fail::Csr(damaged(
                 id,
-                format!("{} row {row} differs from the arrow-ipc decode", kind.file_name()),
+                format!(
+                    "{} row {row} differs from the arrow-ipc decode",
+                    kind.file_name()
+                ),
             )));
         }
     }
@@ -1457,7 +1675,10 @@ fn compare_rebuild(
     )
     .map_err(Fail::Csr)?;
     if rebuilt != csr.bytes().bytes() {
-        return Err(Fail::Csr(damaged(id, "graph.csr differs from a rebuild of the Arrow files")));
+        return Err(Fail::Csr(damaged(
+            id,
+            "graph.csr differs from a rebuild of the Arrow files",
+        )));
     }
     Ok(())
 }
@@ -1474,13 +1695,15 @@ fn compare_rebuild(
 ///    through the budgeted `PropValue` visitors (nested values included), with
 ///    serde_json's string scratch for each `props_json` reserved first. A charge that
 ///    does not fit refuses the open with `MEMORY_BUDGET_EXCEEDED`;
-/// 4. the file images are released after the build; the decoded graph stays charged.
+/// 4. the file images are released after the build; the decoded graph stays charged,
+///    and the exact bytes charged for it are returned with it (the backing's
+///    `rows_charged`).
 fn v3_arrow_rebuild(
     ctx: &Ctx<'_>,
     meta: &SnapshotMetaFile,
     reservation: &Reservation,
     csr: &CsrMeta,
-) -> Result<(Vec<Node>, Vec<Edge>), EhError> {
+) -> Result<(Vec<Node>, Vec<Edge>, u64), EhError> {
     let id = ctx.snapshot_id.as_str();
     let (nodes_file, nodes_len) = open_data_file(ctx, "nodes.arrow")?;
     let (edges_file, edges_len) = open_data_file(ctx, "edges.arrow")?;
@@ -1488,16 +1711,26 @@ fn v3_arrow_rebuild(
     if sum != meta.bytes {
         return Err(damaged(
             id,
-            format!("nodes.arrow + edges.arrow are {sum} bytes, meta.json records {}", meta.bytes),
+            format!(
+                "nodes.arrow + edges.arrow are {sum} bytes, meta.json records {}",
+                meta.bytes
+            ),
         ));
     }
     let images = checked_total(
         id,
         "the Arrow image sizes",
-        [HeapFile::reserved_len(nodes_len), HeapFile::reserved_len(edges_len)],
+        [
+            HeapFile::reserved_len(nodes_len),
+            HeapFile::reserved_len(edges_len),
+        ],
     )?;
     let transient = checked_total(id, "the rebuild buffers", [images, TRANSIENT_BYTES])?;
-    let _images = Transient::reserve(reservation, transient, &format!("rebuilding snapshot {id} from Arrow"))?;
+    let _images = Transient::reserve(
+        reservation,
+        transient,
+        &format!("rebuilding snapshot {id} from Arrow"),
+    )?;
     let read = |file: &File, len: u64, name: &str| -> Result<HeapFile, EhError> {
         let len = usize::try_from(len).map_err(|_| damaged(id, format!("{name} is too large")))?;
         HeapFile::read_from(file, len, &format!("snapshot {id} {name}"))
@@ -1506,18 +1739,30 @@ fn v3_arrow_rebuild(
     let edges_bytes = read(&edges_file, edges_len, "edges.arrow")?;
     let have_nodes = fsverity_digest(nodes_bytes.bytes());
     let have_edges = fsverity_digest(edges_bytes.bytes());
-    if parse_hex_digest(&csr.nodes_digest) != Some(have_nodes) || parse_hex_digest(&csr.edges_digest) != Some(have_edges) {
-        return Err(identity(id, "the Arrow digests differ from meta.json; no fallback"));
+    if parse_hex_digest(&csr.nodes_digest) != Some(have_nodes)
+        || parse_hex_digest(&csr.edges_digest) != Some(have_edges)
+    {
+        return Err(identity(
+            id,
+            "the Arrow digests differ from meta.json; no fallback",
+        ));
     }
     if let Some(digests) = &ctx.digests {
         if digests.nodes != have_nodes || digests.edges != have_edges {
-            return Err(identity(id, "the Arrow digests differ from the expected digests"));
+            return Err(identity(
+                id,
+                "the Arrow digests differ from the expected digests",
+            ));
         }
     }
     let view = |bytes: HeapFile, kind: TableKind| -> Result<ArrowView, EhError> {
         let layout = ArrowLayout::parse(&Mem(bytes.bytes()), kind)
             .map_err(|detail| damaged(id, format!("{}: {detail}", kind.file_name())))?;
-        Ok(ArrowView::from_layout(layout, SnapshotBytes::Heap(Arc::new(bytes)), id))
+        Ok(ArrowView::from_layout(
+            layout,
+            SnapshotBytes::Heap(Arc::new(bytes)),
+            id,
+        ))
     };
     let nodes_view = view(nodes_bytes, TableKind::Nodes)?;
     let edges_view = view(edges_bytes, TableKind::Edges)?;
@@ -1525,8 +1770,14 @@ fn v3_arrow_rebuild(
         return Err(damaged(id, "the Arrow row counts differ from meta.json"));
     }
     // The decoded graph stays charged: the backing keeps it.
-    match decode_rows(id, &nodes_view, &edges_view, reservation, &format!("rebuilding snapshot {id} from Arrow")) {
-        Ok((nodes, edges, _charged)) => Ok((nodes, edges)),
+    match decode_rows(
+        id,
+        &nodes_view,
+        &edges_view,
+        reservation,
+        &format!("rebuilding snapshot {id} from Arrow"),
+    ) {
+        Ok((nodes, edges, charged)) => Ok((nodes, edges, charged)),
         Err(Fail::Fatal(err) | Fail::Csr(err)) => Err(err),
     }
 }
@@ -1554,12 +1805,14 @@ fn decode_rows(
         let mut nodes = Vec::new();
         for row in 0..nodes_view.rows() as u32 {
             let node = rows.node(nodes_view, row)?;
-            charged_push::<_, de::value::Error>(&budget, &mut nodes, node).map_err(|_| RowFail::Budget)?;
+            charged_push::<_, de::value::Error>(&budget, &mut nodes, node)
+                .map_err(|_| RowFail::Budget)?;
         }
         let mut edges = Vec::new();
         for row in 0..edges_view.rows() as u32 {
             let edge = rows.edge(edges_view, row)?;
-            charged_push::<_, de::value::Error>(&budget, &mut edges, edge).map_err(|_| RowFail::Budget)?;
+            charged_push::<_, de::value::Error>(&budget, &mut edges, edge)
+                .map_err(|_| RowFail::Budget)?;
         }
         Ok((nodes, edges))
     })();
@@ -1632,7 +1885,10 @@ impl Rows<'_, '_> {
             Err(_) if self.budget.exceeded() => Err(RowFail::Budget),
             Err(err) => Err(RowFail::Damaged(damaged(
                 self.id,
-                format!("{}: props_json of row {row}: {err}", view.kind().file_name()),
+                format!(
+                    "{}: props_json of row {row}: {err}",
+                    view.kind().file_name()
+                ),
             ))),
         }
     }
@@ -1716,11 +1972,12 @@ impl<'de> de::Visitor<'de> for PropsSeed<'_, '_> {
 /// decoded graph's resident estimate after the build. Compact nested `props_json` can
 /// expand by more than any fixed factor before the true-up sees it. (v3 snapshots
 /// never take this path: their fallback is [`v3_arrow_rebuild`], hard-bounded.)
+/// Returns the rows and the bytes the reservation holds for them after the true-up.
 fn legacy_rebuild(
     ctx: &Ctx<'_>,
     meta: &SnapshotMetaFile,
     reservation: &Reservation,
-) -> Result<(Vec<Node>, Vec<Edge>), EhError> {
+) -> Result<(Vec<Node>, Vec<Edge>, u64), EhError> {
     let id = ctx.snapshot_id.as_str();
     let (nodes_file, nodes_len) = open_data_file(ctx, "nodes.arrow")?;
     let (edges_file, edges_len) = open_data_file(ctx, "edges.arrow")?;
@@ -1730,7 +1987,10 @@ fn legacy_rebuild(
     if sum != meta.bytes {
         return Err(damaged(
             id,
-            format!("nodes.arrow + edges.arrow are {sum} bytes, meta.json records {}", meta.bytes),
+            format!(
+                "nodes.arrow + edges.arrow are {sum} bytes, meta.json records {}",
+                meta.bytes
+            ),
         ));
     }
     let factor = u64::from(ctx.o.budget.legacy_admission_factor.max(1));
@@ -1744,7 +2004,8 @@ fn legacy_rebuild(
     }
     let result = (|| {
         let read = |file: &File, len: u64, name: &str| -> Result<HeapFile, EhError> {
-            let len = usize::try_from(len).map_err(|_| damaged(id, format!("{name} is too large")))?;
+            let len =
+                usize::try_from(len).map_err(|_| damaged(id, format!("{name} is too large")))?;
             HeapFile::read_from(file, len, &format!("snapshot {id} {name}"))
         };
         let nodes_bytes = read(&nodes_file, nodes_len, "nodes.arrow")?;
@@ -1753,7 +2014,10 @@ fn legacy_rebuild(
         let have_edges = fsverity_digest(edges_bytes.bytes());
         if let Some(digests) = &ctx.digests {
             if digests.nodes != have_nodes || digests.edges != have_edges {
-                return Err(identity(id, "the Arrow digests differ from the expected digests"));
+                return Err(identity(
+                    id,
+                    "the Arrow digests differ from the expected digests",
+                ));
             }
         }
         let (nodes, edges) = if crate::sys::big_endian_host() {
@@ -1765,8 +2029,10 @@ fn legacy_rebuild(
             )
         } else {
             (
-                ipc_to_nodes(nodes_bytes.bytes()).map_err(|err| damaged(id, format!("nodes.arrow: {}", err.message)))?,
-                ipc_to_edges(edges_bytes.bytes()).map_err(|err| damaged(id, format!("edges.arrow: {}", err.message)))?,
+                ipc_to_nodes(nodes_bytes.bytes())
+                    .map_err(|err| damaged(id, format!("nodes.arrow: {}", err.message)))?,
+                ipc_to_edges(edges_bytes.bytes())
+                    .map_err(|err| damaged(id, format!("edges.arrow: {}", err.message)))?,
             )
         };
         if nodes.len() as u64 != meta.nodes || edges.len() as u64 != meta.edges {
@@ -1789,12 +2055,16 @@ fn legacy_rebuild(
     if resident > admitted {
         if !reservation.try_owned(resident - admitted) {
             reservation.release_owned(admitted);
-            return Err(over_budget(&format!("the rebuilt v2 snapshot {id}"), resident, "max_owned"));
+            return Err(over_budget(
+                &format!("the rebuilt v2 snapshot {id}"),
+                resident,
+                "max_owned",
+            ));
         }
     } else {
         reservation.release_owned(admitted - resident);
     }
-    Ok((nodes, edges))
+    Ok((nodes, edges, resident))
 }
 
 /// Every row of a v2 Arrow file through the endian-neutral fixed-schema reader (2.6),
@@ -1829,7 +2099,8 @@ mod tests {
         // A dangling symlink is present.
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("graph.csr")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("graph.csr"))
+                .unwrap();
             assert!(csr_entry_present(dir.path()).unwrap());
             fs::remove_file(dir.path().join("graph.csr")).unwrap();
         }

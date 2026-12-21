@@ -42,7 +42,12 @@ fn fixture() -> (tempfile::TempDir, String, Vec<u8>) {
 fn byte_flips_anywhere_are_refused() {
     let (dir, id, original) = fixture();
     let sdir = snap_dir(dir.path(), &id);
-    let mut points = vec![("magic", 3usize), ("header field", 57), ("reserved", 400), ("table", 530)];
+    let mut points = vec![
+        ("magic", 3usize),
+        ("header field", 57),
+        ("reserved", 400),
+        ("table", 530),
+    ];
     for k in 0..6 {
         let (off, len) = section(&original, k);
         if len > 0 {
@@ -60,7 +65,10 @@ fn byte_flips_anywhere_are_refused() {
         bytes[at] ^= 0x5A;
         install_csr(Some(dir.path()), &sdir, &bytes);
         let msg = refused(dir.path(), &id, what);
-        assert!(msg.contains("damaged") || msg.contains("unsupported"), "{what}@{at}: {msg}");
+        assert!(
+            msg.contains("damaged") || msg.contains("unsupported"),
+            "{what}@{at}: {msg}"
+        );
     }
     // Truncated and appended.
     install_csr(Some(dir.path()), &sdir, &original[..original.len() - 1]);
@@ -87,19 +95,51 @@ fn header_values_are_checked_even_with_valid_crcs() {
     let sdir = snap_dir(dir.path(), &id);
     let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>, bool)> = vec![
         ("bad magic", Box::new(|b: &mut Vec<u8>| b[0] = b'X'), false),
-        ("byte order", Box::new(|b: &mut Vec<u8>| put_u32(b, 12, 0x0403_0201)), false),
-        ("required flag", Box::new(|b: &mut Vec<u8>| put_u32(b, 20, 1)), true),
+        (
+            "byte order",
+            Box::new(|b: &mut Vec<u8>| put_u32(b, 12, 0x0403_0201)),
+            false,
+        ),
+        (
+            "required flag",
+            Box::new(|b: &mut Vec<u8>| put_u32(b, 20, 1)),
+            true,
+        ),
         ("checksum alg", Box::new(|b: &mut Vec<u8>| b[27] = 2), true),
-        ("file digest alg", Box::new(|b: &mut Vec<u8>| put_u32(b, 364, 2)), true),
+        (
+            "file digest alg",
+            Box::new(|b: &mut Vec<u8>| put_u32(b, 364, 2)),
+            true,
+        ),
         ("id_lookup", Box::new(|b: &mut Vec<u8>| b[26] = 1), false),
-        ("layout 2", Box::new(|b: &mut Vec<u8>| put_u32(b, 8, 2)), true),
-        ("reserved 80", Box::new(|b: &mut Vec<u8>| put_u64(b, 80, 1)), false),
-        ("ordinal width", Box::new(|b: &mut Vec<u8>| b[24] = 8), false),
-        ("snapshot id padding", Box::new(|b: &mut Vec<u8>| b[231] = b'x'), false),
-        ("C > M", Box::new(|b: &mut Vec<u8>| {
-            let m = u64_at(b, 64);
-            put_u64(b, 72, m + 1)
-        }), false),
+        (
+            "layout 2",
+            Box::new(|b: &mut Vec<u8>| put_u32(b, 8, 2)),
+            true,
+        ),
+        (
+            "reserved 80",
+            Box::new(|b: &mut Vec<u8>| put_u64(b, 80, 1)),
+            false,
+        ),
+        (
+            "ordinal width",
+            Box::new(|b: &mut Vec<u8>| b[24] = 8),
+            false,
+        ),
+        (
+            "snapshot id padding",
+            Box::new(|b: &mut Vec<u8>| b[231] = b'x'),
+            false,
+        ),
+        (
+            "C > M",
+            Box::new(|b: &mut Vec<u8>| {
+                let m = u64_at(b, 64);
+                put_u64(b, 72, m + 1)
+            }),
+            false,
+        ),
         (
             "non-canonical offset",
             Box::new(|b: &mut Vec<u8>| {
@@ -139,7 +179,10 @@ fn install_adversarial(data: &Path, id: &str, edit: impl FnOnce(&mut CsrBuild<'_
     let original = fs::read(sdir.join("graph.csr")).unwrap();
     let nodes = ipc_to_nodes(&fs::read(sdir.join("nodes.arrow")).unwrap()).unwrap();
     let edges = ipc_to_edges(&fs::read(sdir.join("edges.arrow")).unwrap()).unwrap();
-    let src = SliceSource { nodes: &nodes, edges: &edges };
+    let src = SliceSource {
+        nodes: &nodes,
+        edges: &edges,
+    };
     let mut build = CsrBuild::from_source(&src).unwrap();
     edit(&mut build);
     let digest = |at: usize| -> [u8; 32] { original[at..at + 32].try_into().unwrap() };
@@ -163,36 +206,69 @@ fn install_adversarial(data: &Path, id: &str, edit: impl FnOnce(&mut CsrBuild<'_
 fn every_full_invariant_is_refused_with_valid_crcs() {
     type Edit = Box<dyn for<'a> Fn(&mut CsrBuild<'a>)>;
     let cases: Vec<(&str, Edit)> = vec![
-        ("endpoint points at another node", Box::new(|b| b.endpoints[0] = b.endpoints[0].wrapping_add(1) % b.node_count)),
-        ("endpoint out of range", Box::new(|b| b.endpoints[1] = b.node_count + 5)),
-        ("adjacency entry out of range", Box::new(|b| b.out_edges[0] = b.edge_count + 1)),
-        ("adjacency not traversable", Box::new(|b| {
-            let inactive = b.edge_count - 1;
-            b.out_edges[0] = inactive;
-        })),
+        (
+            "endpoint points at another node",
+            Box::new(|b| b.endpoints[0] = b.endpoints[0].wrapping_add(1) % b.node_count),
+        ),
+        (
+            "endpoint out of range",
+            Box::new(|b| b.endpoints[1] = b.node_count + 5),
+        ),
+        (
+            "adjacency entry out of range",
+            Box::new(|b| b.out_edges[0] = b.edge_count + 1),
+        ),
+        (
+            "adjacency not traversable",
+            Box::new(|b| {
+                let inactive = b.edge_count - 1;
+                b.out_edges[0] = inactive;
+            }),
+        ),
         ("in/out disagree", Box::new(|b| b.in_edges.swap(0, 1))),
-        ("offsets not monotone", Box::new(|b| {
-            b.out_offsets[1] = b.out_offsets[2] + 1;
-        })),
-        ("dangling id equals a node id", Box::new(|b| b.dangling = vec!["device:000"])),
-        ("unreferenced dangling id", Box::new(|b| b.dangling = vec!["zzz:unused"])),
+        (
+            "offsets not monotone",
+            Box::new(|b| {
+                b.out_offsets[1] = b.out_offsets[2] + 1;
+            }),
+        ),
+        (
+            "dangling id equals a node id",
+            Box::new(|b| b.dangling = vec!["device:000"]),
+        ),
+        (
+            "unreferenced dangling id",
+            Box::new(|b| b.dangling = vec!["zzz:unused"]),
+        ),
         ("empty dangling id", Box::new(|b| b.dangling = vec![""])),
-        ("control char dangling id", Box::new(|b| b.dangling = vec!["a\u{1}b"])),
-        ("C1 control dangling id", Box::new(|b| b.dangling = vec!["a\u{85}b"])),
-        ("D > 2M", Box::new(|b| {
-            let many: Vec<&'static str> = (0..(2 * b.edge_count as usize + 1))
-                .map(|i| &*Box::leak(format!("x:{i:06}").into_boxed_str()))
-                .collect();
-            b.dangling = many;
-        })),
-        ("C > M", Box::new(|b| {
-            let extra = b.edge_count as usize + 1;
-            let n = b.node_count as usize;
-            b.out_edges.extend(std::iter::repeat_n(0, extra));
-            b.in_edges.extend(std::iter::repeat_n(0, extra));
-            b.out_offsets[n] += extra as u32;
-            b.in_offsets[n] += extra as u32;
-        })),
+        (
+            "control char dangling id",
+            Box::new(|b| b.dangling = vec!["a\u{1}b"]),
+        ),
+        (
+            "C1 control dangling id",
+            Box::new(|b| b.dangling = vec!["a\u{85}b"]),
+        ),
+        (
+            "D > 2M",
+            Box::new(|b| {
+                let many: Vec<&'static str> = (0..(2 * b.edge_count as usize + 1))
+                    .map(|i| &*Box::leak(format!("x:{i:06}").into_boxed_str()))
+                    .collect();
+                b.dangling = many;
+            }),
+        ),
+        (
+            "C > M",
+            Box::new(|b| {
+                let extra = b.edge_count as usize + 1;
+                let n = b.node_count as usize;
+                b.out_edges.extend(std::iter::repeat_n(0, extra));
+                b.in_edges.extend(std::iter::repeat_n(0, extra));
+                b.out_offsets[n] += extra as u32;
+                b.in_offsets[n] += extra as u32;
+            }),
+        ),
     ];
     for (what, edit) in cases {
         let (dir, id, _) = fixture();
@@ -236,14 +312,26 @@ fn strict_refuses_a_corrupt_csr_in_every_constructor_and_fallback_rebuilds() {
     // FallbackToArrow (tests/tooling only): rebuild, because both Arrow digests verify.
     let mut o = opts();
     o.csr = CsrPolicy::FallbackToArrow;
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::CsrRefused(_) }), "{:?}", snap.kind());
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+            .unwrap();
+    assert!(
+        matches!(
+            snap.kind(),
+            OpenKind::ArrowRebuild {
+                reason: RebuildReason::CsrRefused(_)
+            }
+        ),
+        "{:?}",
+        snap.kind()
+    );
     // ...but not when an Arrow file does not match its digest.
     let mut nodes = fs::read(sdir.join("nodes.arrow")).unwrap();
     let last = nodes.len() - 20;
     nodes[last] ^= 1;
     fs::write(sdir.join("nodes.arrow"), &nodes).unwrap();
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable);
 }
 
@@ -271,15 +359,36 @@ fn generated_long_and_control_character_edge_ids_validate_and_are_found() {
     );
     let info = store.create_snapshot(NS, &Scope::Full).unwrap();
     let graph = store.load_snapshot(NS, &info.snapshot_id).unwrap();
-    assert!(graph.edges.keys().any(|id| id.len() > 512), "a generated id above 512 bytes");
-    assert!(graph.edges.keys().any(|id| id.chars().any(char::is_control)));
+    assert!(
+        graph.edges.keys().any(|id| id.len() > 512),
+        "a generated id above 512 bytes"
+    );
+    assert!(graph
+        .edges
+        .keys()
+        .any(|id| id.chars().any(char::is_control)));
     let mut o = opts();
-    for verify in [ehgraph_store::VerifyLevel::Full, ehgraph_store::VerifyLevel::Rebuild] {
+    for verify in [
+        ehgraph_store::VerifyLevel::Full,
+        ehgraph_store::VerifyLevel::Rebuild,
+    ] {
         o.verify = verify;
-        let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(info.snapshot_id.clone()), &o).unwrap();
-        let ehgraph_store::SnapshotBacking::Heap(views) = snap.backing() else { panic!() };
+        let snap = SnapshotFiles::open_in_data_dir(
+            dir.path(),
+            NS,
+            SnapshotSelector::Id(info.snapshot_id.clone()),
+            &o,
+        )
+        .unwrap();
+        let ehgraph_store::SnapshotBacking::Heap(views) = snap.backing() else {
+            panic!()
+        };
         for (row, (id, edge)) in graph.edges.iter().enumerate() {
-            assert_eq!(views.edges.find_edge(id).unwrap(), Some(row as u32), "{id:?}");
+            assert_eq!(
+                views.edges.find_edge(id).unwrap(),
+                Some(row as u32),
+                "{id:?}"
+            );
             assert_eq!(&views.edges.edge(row as u32).unwrap(), edge);
         }
     }

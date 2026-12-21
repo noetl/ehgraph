@@ -40,11 +40,21 @@ fn check_layout(b: &[u8], n: u64, m: u64, graph_version: u64, snapshot_id: &str,
     assert_eq!(u64_at(b, 80), 0, "reserved at 80");
     let id = &b[168..232];
     assert_eq!(&id[..snapshot_id.len()], snapshot_id.as_bytes());
-    assert!(id[snapshot_id.len()..].iter().all(|x| *x == 0), "snapshot_id NUL padding");
+    assert!(
+        id[snapshot_id.len()..].iter().all(|x| *x == 0),
+        "snapshot_id NUL padding"
+    );
     let ns = &b[232..360];
     assert_eq!(&ns[..namespace.len()], namespace.as_bytes());
-    assert!(ns[namespace.len()..].iter().all(|x| *x == 0), "namespace NUL padding");
-    assert_eq!(u32_at(b, 360), crc32fast::hash(&b[512..704]), "section_table_crc32");
+    assert!(
+        ns[namespace.len()..].iter().all(|x| *x == 0),
+        "namespace NUL padding"
+    );
+    assert_eq!(
+        u32_at(b, 360),
+        crc32fast::hash(&b[512..704]),
+        "section_table_crc32"
+    );
     assert_eq!(u32_at(b, 364), 1, "file_digest_alg");
     assert!(b[368..508].iter().all(|x| *x == 0), "reserved [368, 508)");
     assert_eq!(u32_at(b, 508), crc32fast::hash(&b[..508]), "header_crc32");
@@ -53,7 +63,14 @@ fn check_layout(b: &[u8], n: u64, m: u64, graph_version: u64, snapshot_id: &str,
     let (d_off, _) = section(b, 5);
     let d = u64_at(b, d_off);
     let s = u64_at(b, d_off + 8);
-    let want_len = [8 * m, 4 * (n + 1), 4 * c, 4 * (n + 1), 4 * c, 16 + 4 * (d + 1) + s];
+    let want_len = [
+        8 * m,
+        4 * (n + 1),
+        4 * c,
+        4 * (n + 1),
+        4 * c,
+        16 + 4 * (d + 1) + s,
+    ];
     let mut prev_end = 704usize;
     for (k, want) in want_len.iter().enumerate() {
         let e = 512 + 32 * k;
@@ -64,8 +81,17 @@ fn check_layout(b: &[u8], n: u64, m: u64, graph_version: u64, snapshot_id: &str,
         let want_off = if k == 0 { 704 } else { align64(prev_end) };
         assert_eq!(off, want_off, "offset of section {}", k + 1);
         assert_eq!(len as u64, *want, "length of section {}", k + 1);
-        assert!(b[prev_end..off].iter().all(|x| *x == 0), "gap before section {}", k + 1);
-        assert_eq!(u32_at(b, e + 24), crc32fast::hash(&b[off..off + len]), "crc of section {}", k + 1);
+        assert!(
+            b[prev_end..off].iter().all(|x| *x == 0),
+            "gap before section {}",
+            k + 1
+        );
+        assert_eq!(
+            u32_at(b, e + 24),
+            crc32fast::hash(&b[off..off + len]),
+            "crc of section {}",
+            k + 1
+        );
         prev_end = off + len;
     }
     assert_eq!(prev_end, b.len(), "file_len = end of the last section");
@@ -80,7 +106,14 @@ fn the_writer_produces_the_exact_512_byte_header_and_six_sections() {
     let meta = json(&sdir.join("meta.json"));
     let n = meta["nodes"].as_u64().unwrap();
     let m = meta["edges"].as_u64().unwrap();
-    check_layout(&bytes, n, m, meta["graph_version"].as_u64().unwrap(), &id, NS);
+    check_layout(
+        &bytes,
+        n,
+        m,
+        meta["graph_version"].as_u64().unwrap(),
+        &id,
+        NS,
+    );
     // Arrow lengths and digests bound in the header.
     let nodes = fs::read(sdir.join("nodes.arrow")).unwrap();
     let edges = fs::read(sdir.join("edges.arrow")).unwrap();
@@ -91,16 +124,24 @@ fn the_writer_produces_the_exact_512_byte_header_and_six_sections() {
     // No dangling ids in a full snapshot of a writer-valid graph: DANGLING_IDS is
     // `D = 0, S = 0, off[1] = [0]`.
     let (off, len) = section(&bytes, 5);
-    assert_eq!((u64_at(&bytes, off), u64_at(&bytes, off + 8), len), (0, 0, 20));
+    assert_eq!(
+        (u64_at(&bytes, off), u64_at(&bytes, off + 8), len),
+        (0, 0, 20)
+    );
     // C excludes the inactive edge and the edges of the inactive node.
     let c = u64_at(&bytes, 72);
     assert!(c > 0 && c < m, "C = {c}, M = {m}");
 
     // The read-only open sees the same graph as the writable store.
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts()).unwrap();
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts())
+            .unwrap();
     let graph = store.load_snapshot(NS, &id).unwrap();
     let ehgraph_store::SnapshotBacking::Heap(views) = snap.backing() else {
-        panic!("a safe open without fs-verity is Heap, got {:?}", snap.kind());
+        panic!(
+            "a safe open without fs-verity is Heap, got {:?}",
+            snap.kind()
+        );
     };
     assert_eq!(views.nodes.rows(), graph.nodes.len());
     for (row, (nid, node)) in graph.nodes.iter().enumerate() {
@@ -143,13 +184,19 @@ fn golden_csr_v1_tiny_fixtures_round_trip() {
         edge("e2", "a", "zz", true),
         edge("e3", "yy", "b", true),
     ];
-    let src = SliceSource { nodes: &nodes, edges: &edges };
+    let src = SliceSource {
+        nodes: &nodes,
+        edges: &edges,
+    };
     let bytes = write_csr(&CsrBuild::from_source(&src).unwrap(), &tiny_identity()).unwrap();
     check_layout(&bytes, 2, 3, 9, "snap-9-1", "tiny");
     assert_eq!(u64_at(&bytes, 72), 0, "C = 0");
     assert_eq!(section(&bytes, 2).1, 0);
     assert_eq!(section(&bytes, 4).1, 0);
-    golden(&fixtures().join("csr-v1-tiny").join("empty-sections.csr"), &bytes);
+    golden(
+        &fixtures().join("csr-v1-tiny").join("empty-sections.csr"),
+        &bytes,
+    );
 
     // (b) traversable edges, a self-loop, a parallel edge, an inactive node.
     let nodes = vec![node("a", true), node("b", true), node("c", false)];
@@ -160,13 +207,19 @@ fn golden_csr_v1_tiny_fixtures_round_trip() {
         edge("e4", "b", "c", true),
         edge("e5", "q", "a", true),
     ];
-    let src = SliceSource { nodes: &nodes, edges: &edges };
+    let src = SliceSource {
+        nodes: &nodes,
+        edges: &edges,
+    };
     let again = write_csr(&CsrBuild::from_source(&src).unwrap(), &tiny_identity()).unwrap();
     let bytes = write_csr(&CsrBuild::from_source(&src).unwrap(), &tiny_identity()).unwrap();
     assert_eq!(bytes, again, "the same input gives identical bytes");
     check_layout(&bytes, 3, 5, 9, "snap-9-1", "tiny");
     assert_eq!(u64_at(&bytes, 72), 3, "C = 3 (e1, e2, e3)");
-    golden(&fixtures().join("csr-v1-tiny").join("traversable.csr"), &bytes);
+    golden(
+        &fixtures().join("csr-v1-tiny").join("traversable.csr"),
+        &bytes,
+    );
 
     // The checked-in bytes open and expose the adjacency.
     let csr = CsrLayout::open(SnapshotBytes::heap_copy(&bytes), "snap-9-1").unwrap();
@@ -176,20 +229,39 @@ fn golden_csr_v1_tiny_fixtures_round_trip() {
     assert_eq!(csr.endpoint(4).unwrap(), (u32::MAX, 0));
     assert_eq!(csr.dangling_id(0).unwrap(), "q");
     assert_eq!(csr.find_dangling("q").unwrap(), Some(0));
-    assert!(csr.out_edges_of(3).is_err(), "out-of-range ordinals are errors, not panics");
+    assert!(
+        csr.out_edges_of(3).is_err(),
+        "out-of-range ordinals are errors, not panics"
+    );
 }
 
 #[test]
 fn snapshots_of_generated_graphs_are_deterministic_and_validate() {
     // Empty graph, a hub, M >> N, all-dangling: each snapshot validates under Full.
-    let cases: Vec<(&str, Vec<ehgraph_core::NodeInput>, Vec<ehgraph_core::EdgeInput>)> = vec![
-        ("hub", (0..10).map(node_input).collect(), (1..10).map(|i| edge_input(&dev(0), &dev(i), "H")).collect()),
+    let cases: Vec<(
+        &str,
+        Vec<ehgraph_core::NodeInput>,
+        Vec<ehgraph_core::EdgeInput>,
+    )> = vec![
+        (
+            "hub",
+            (0..10).map(node_input).collect(),
+            (1..10).map(|i| edge_input(&dev(0), &dev(i), "H")).collect(),
+        ),
         (
             "dense",
             (0..3).map(node_input).collect(),
-            (0..60).map(|i| edge_input(&dev(i % 3), &dev((i / 3) % 3), &format!("T{i}"))).collect(),
+            (0..60)
+                .map(|i| edge_input(&dev(i % 3), &dev((i / 3) % 3), &format!("T{i}")))
+                .collect(),
         ),
-        ("ring", (0..5).map(node_input).collect(), (0..5).map(|i| edge_input(&dev(i), &dev((i + 1) % 5), "R")).collect()),
+        (
+            "ring",
+            (0..5).map(node_input).collect(),
+            (0..5)
+                .map(|i| edge_input(&dev(i), &dev((i + 1) % 5), "R"))
+                .collect(),
+        ),
     ];
     for (name, nodes, edges) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -201,7 +273,11 @@ fn snapshots_of_generated_graphs_are_deterministic_and_validate() {
         let bytes_b = fs::read(snap_dir(dir.path(), &b.snapshot_id).join("graph.csr")).unwrap();
         // Same graph, different snapshot id: identical except the id field and CRCs.
         assert_eq!(bytes_a.len(), bytes_b.len(), "{name}");
-        assert_eq!(bytes_a[704..], bytes_b[704..], "{name}: sections are a function of the Arrow files");
+        assert_eq!(
+            bytes_a[704..],
+            bytes_b[704..],
+            "{name}: sections are a function of the Arrow files"
+        );
         let mut o = opts();
         o.verify = ehgraph_store::VerifyLevel::Rebuild;
         SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(b.snapshot_id), &o)
@@ -224,5 +300,11 @@ fn snapshots_of_generated_graphs_are_deterministic_and_validate() {
         })
         .unwrap();
     let info = store.create_snapshot(NS, &Scope::Full).unwrap();
-    SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(info.snapshot_id), &opts()).unwrap();
+    SnapshotFiles::open_in_data_dir(
+        dir.path(),
+        NS,
+        SnapshotSelector::Id(info.snapshot_id),
+        &opts(),
+    )
+    .unwrap();
 }

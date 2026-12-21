@@ -12,11 +12,20 @@ ehgraph-core = { workspace = true }
 ehgraph-store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
 jsonwebtoken = { workspace = true }
 
+[features]
+# Test-only crash/fault injection (restore publish boundaries, `FsStore` copy-then-link).
+# Not a default feature and enabled by no other feature: only this crate's own
+# dev-dependency on itself (below) turns it on, for its integration tests, so
+# dependents and normal builds never contain it.
+test-hooks = []
+
 [dev-dependencies]
+ehgraph-backup = { path = ".", features = ["test-hooks"] }
 ehgraph-core = { workspace = true }
 ehgraph-store = { workspace = true }
 tempfile = { workspace = true }

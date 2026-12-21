@@ -54,9 +54,13 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
-use ehgraph_core::decode::{refuse_str, Charge, DecodeBudget, KeySeed, OptStringSeed, ScalarSeed, StringSeed};
+use ehgraph_core::decode::{
+    refuse_str, Charge, DecodeBudget, KeySeed, OptStringSeed, ScalarSeed, StringSeed,
+};
 use ehgraph_core::{EhError, ErrorCode};
-use serde::de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde::Deserializer as _;
 use serde_json::Value;
 
@@ -303,9 +307,7 @@ impl<'de> Visitor<'de> for MarkerProbe {
 fn marker_format(marker: Option<Marker>, path: &Path) -> Result<u32, EhError> {
     let format = match marker {
         None => legacy_format(),
-        Some(Marker::Num(n)) => {
-            u32::try_from(n).map_err(|_| bad_marker(path, &n.to_string()))?
-        }
+        Some(Marker::Num(n)) => u32::try_from(n).map_err(|_| bad_marker(path, &n.to_string()))?,
         Some(Marker::Bad(shown)) => return Err(bad_marker(path, &shown)),
     };
     check_format(format, path)?;
@@ -673,9 +675,15 @@ impl<'de> Visitor<'de> for ManifestVisitor<'_, '_> {
                     }
                 }
                 "version" => ehgraph_core::decode::once::<_, A::Error>(&version, "version")
-                    .and_then(|()| map.next_value_seed(ScalarSeed::new()).map(|v| version = Some(v))),
+                    .and_then(|()| {
+                        map.next_value_seed(ScalarSeed::new())
+                            .map(|v| version = Some(v))
+                    }),
                 "namespace" => ehgraph_core::decode::once::<_, A::Error>(&namespace, "namespace")
-                    .and_then(|()| map.next_value_seed(StringSeed(&strings)).map(|v| namespace = Some(v))),
+                    .and_then(|()| {
+                        map.next_value_seed(StringSeed(&strings))
+                            .map(|v| namespace = Some(v))
+                    }),
                 "parts" => {
                     if parts_seen {
                         Err(de::Error::duplicate_field("parts"))
@@ -697,13 +705,20 @@ impl<'de> Visitor<'de> for ManifestVisitor<'_, '_> {
                         .map(|v| selected = Some(v))
                     }
                 }
-                "floor_version" => ehgraph_core::decode::once::<_, A::Error>(&floor_version, "floor_version")
-                    .and_then(|()| map.next_value_seed(ScalarSeed::new()).map(|v| floor_version = Some(v))),
-                "floor_snapshot" => ehgraph_core::decode::once::<_, A::Error>(&floor_snapshot, "floor_snapshot")
-                    .and_then(|()| {
-                        map.next_value_seed(OptStringSeed(&strings))
-                            .map(|v| floor_snapshot = Some(v))
-                    }),
+                "floor_version" => {
+                    ehgraph_core::decode::once::<_, A::Error>(&floor_version, "floor_version")
+                        .and_then(|()| {
+                            map.next_value_seed(ScalarSeed::new())
+                                .map(|v| floor_version = Some(v))
+                        })
+                }
+                "floor_snapshot" => {
+                    ehgraph_core::decode::once::<_, A::Error>(&floor_snapshot, "floor_snapshot")
+                        .and_then(|()| {
+                            map.next_value_seed(OptStringSeed(&strings))
+                                .map(|v| floor_snapshot = Some(v))
+                        })
+                }
                 other => Err(de::Error::unknown_field(other, MANIFEST_FIELDS)),
             };
             spans.disarm();
@@ -849,7 +864,11 @@ impl<'de> Visitor<'de> for SelectElements<'_, '_> {
                         charge,
                     },
                 );
-                let replaced_charge = if replaced.entry.is_some() { replaced.charge } else { 0 };
+                let replaced_charge = if replaced.entry.is_some() {
+                    replaced.charge
+                } else {
+                    0
+                };
                 drop(replaced);
                 spans.release(replaced_charge);
             } else {
@@ -900,11 +919,16 @@ fn select_with_reserved(
     let format = {
         let spans = Spans::new(budget, limit);
         let reader = Counting {
-            inner: BufReader::with_capacity(MANIFEST_READ_BUFFER as usize, PreadReader { file, pos: 0 }),
+            inner: BufReader::with_capacity(
+                MANIFEST_READ_BUFFER as usize,
+                PreadReader { file, pos: 0 },
+            ),
             spans: &spans,
         };
         let mut de = serde_json::Deserializer::from_reader(reader);
-        let probed = MarkerProbe.deserialize(&mut de).and_then(|m| de.end().map(|()| m));
+        let probed = MarkerProbe
+            .deserialize(&mut de)
+            .and_then(|m| de.end().map(|()| m));
         drop(de);
         budget.release(spans.high_water.get());
         let marker = probed.map_err(|err| classify(&spans, path, &err, None))?;
@@ -914,7 +938,10 @@ fn select_with_reserved(
     let spans = Spans::new(budget, limit);
     let damage = Cell::new(None);
     let reader = Counting {
-        inner: BufReader::with_capacity(MANIFEST_READ_BUFFER as usize, PreadReader { file, pos: 0 }),
+        inner: BufReader::with_capacity(
+            MANIFEST_READ_BUFFER as usize,
+            PreadReader { file, pos: 0 },
+        ),
         spans: &spans,
     };
     let mut de = serde_json::Deserializer::from_reader(reader);
@@ -974,10 +1001,9 @@ fn classify(
         return budget_exceeded(&format!("decoding {}", path.display()));
     }
     match pass2 {
-        Some((_, Some(damage))) => EhError::unavailable(format!(
-            "{} is damaged: {damage}",
-            path.display()
-        )),
+        Some((_, Some(damage))) => {
+            EhError::unavailable(format!("{} is damaged: {damage}", path.display()))
+        }
         // A syntax, EOF or I/O error is damage; a well-formed document with an
         // unknown or mistyped field is the E9 refusal.
         Some((format, None)) if err.is_data() => not_understood(path, format, err),
@@ -1043,13 +1069,18 @@ fn decode_meta_json_reserved(
     };
     let meta = match meta {
         Ok(meta) => meta,
-        Err(_) if decode.exceeded() => return refuse(budget_exceeded(&format!("decoding {}", path.display()))),
+        Err(_) if decode.exceeded() => {
+            return refuse(budget_exceeded(&format!("decoding {}", path.display())))
+        }
         Err(err) if decode.too_deep() || !err.is_data() => return refuse(damaged_json(path, &err)),
         Err(err) => return refuse(not_understood(path, format, &err)),
     };
     if let Err(detail) = meta.check() {
         drop(meta);
-        return refuse(EhError::unavailable(format!("{} is damaged: {detail}", path.display())));
+        return refuse(EhError::unavailable(format!(
+            "{} is damaged: {detail}",
+            path.display()
+        )));
     }
     Ok(meta)
 }
@@ -1088,13 +1119,21 @@ mod tests {
         let text = format!(r#"{{"format":{},"a":2}}"#, STORE_FORMAT + 1);
         let err = decode(&text).unwrap_err();
         assert!(err.message.contains("probe.json"), "{}", err.message);
-        assert!(err.message.contains("newer than this build"), "{}", err.message);
+        assert!(
+            err.message.contains("newer than this build"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
     fn unknown_field_refuses_even_at_the_current_format() {
         let err = decode(r#"{"format":1,"a":2,"added_later":true}"#).unwrap_err();
-        assert!(err.message.contains("does not understand"), "{}", err.message);
+        assert!(
+            err.message.contains("does not understand"),
+            "{}",
+            err.message
+        );
         assert!(err.message.contains("added_later"), "{}", err.message);
     }
 
@@ -1154,12 +1193,20 @@ mod tests {
     fn manifest_file(text: &str) -> (tempfile::TempDir, File, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("manifest.json");
-        File::create(&path).unwrap().write_all(text.as_bytes()).unwrap();
+        File::create(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
         let file = File::open(&path).unwrap();
         (dir, file, path)
     }
 
-    fn select(text: &str, sel: SnapshotSelector, limit: Option<u64>, cap: u64) -> (Result<ManifestSelection, EhError>, TestBudget) {
+    fn select(
+        text: &str,
+        sel: SnapshotSelector,
+        limit: Option<u64>,
+        cap: u64,
+    ) -> (Result<ManifestSelection, EhError>, TestBudget) {
         let (_dir, file, path) = manifest_file(text);
         let budget = TestBudget::new(cap);
         let out = select_manifest_entry(&file, &path, &sel, limit, &budget);
@@ -1183,7 +1230,11 @@ mod tests {
         let khop = r#"{"kind":"khop","seeds":["x"],"k":1}"#;
         let text = manifest(
             1,
-            &[entry("snap-1-1", 1, true, full), entry("snap-2-2", 2, false, khop), entry("snap-3-3", 3, true, full)],
+            &[
+                entry("snap-1-1", 1, true, full),
+                entry("snap-2-2", 2, false, khop),
+                entry("snap-3-3", 3, true, full),
+            ],
             3,
         );
         let (out, budget) = select(&text, SnapshotSelector::LatestFull, Some(1 << 20), 8 << 20);
@@ -1193,31 +1244,72 @@ mod tests {
         // Only the kept entry stays charged (the namespace string is charged too).
         assert_eq!(budget.used.get(), out.held_charge);
         assert!(out.held_charge > 0);
-        let (out, _) = select(&text, SnapshotSelector::Id("snap-2-2".into()), None, 8 << 20);
+        let (out, _) = select(
+            &text,
+            SnapshotSelector::Id("snap-2-2".into()),
+            None,
+            8 << 20,
+        );
         assert_eq!(out.unwrap().entry.unwrap().snapshot_id, "snap-2-2");
-        let (out, _) = select(&text, SnapshotSelector::Id("snap-9-9".into()), None, 8 << 20);
+        let (out, _) = select(
+            &text,
+            SnapshotSelector::Id("snap-9-9".into()),
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap().entry.is_none());
     }
 
     #[test]
     fn duplicate_selected_id_is_damage() {
         let full = r#"{"kind":"full"}"#;
-        let text = manifest(1, &[entry("snap-1-1", 1, true, full), entry("snap-1-1", 1, true, full)], 0);
-        let (out, _) = select(&text, SnapshotSelector::Id("snap-1-1".into()), None, 8 << 20);
+        let text = manifest(
+            1,
+            &[
+                entry("snap-1-1", 1, true, full),
+                entry("snap-1-1", 1, true, full),
+            ],
+            0,
+        );
+        let (out, _) = select(
+            &text,
+            SnapshotSelector::Id("snap-1-1".into()),
+            None,
+            8 << 20,
+        );
         let err = out.unwrap_err();
         assert_eq!(err.code, ErrorCode::Unavailable);
-        assert!(err.message.contains("damaged") && err.message.contains("twice"), "{}", err.message);
+        assert!(
+            err.message.contains("damaged") && err.message.contains("twice"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
     fn manifest_marker_rules() {
-        let (out, _) = select(&manifest(STORE_FORMAT + 1, &[], 0), SnapshotSelector::LatestFull, None, 8 << 20);
+        let (out, _) = select(
+            &manifest(STORE_FORMAT + 1, &[], 0),
+            SnapshotSelector::LatestFull,
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap_err().message.contains("newer than this build"));
-        let text = r#"{"format":1,"version":1,"namespace":"a","parts":[],"snapshots":[],"added":1}"#;
+        let text =
+            r#"{"format":1,"version":1,"namespace":"a","parts":[],"snapshots":[],"added":1}"#;
         let (out, _) = select(text, SnapshotSelector::LatestFull, None, 8 << 20);
         let err = out.unwrap_err();
-        assert!(err.message.contains("does not understand") && err.message.contains("added"), "{}", err.message);
-        let (out, _) = select("{\"format\":1,", SnapshotSelector::LatestFull, None, 8 << 20);
+        assert!(
+            err.message.contains("does not understand") && err.message.contains("added"),
+            "{}",
+            err.message
+        );
+        let (out, _) = select(
+            "{\"format\":1,",
+            SnapshotSelector::LatestFull,
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap_err().message.contains("not valid JSON"));
     }
 
@@ -1227,13 +1319,33 @@ mod tests {
             r#"{{"snapshot_id":"snap-1-1","graph_version":1,"scope":{{"kind":"full"}},"nodes":1,"edges":0,"bytes":10,"created_at_ms":5,"full":true,"csr":{{"layout":1,"bytes":704,"digest_alg":"{CSR_DIGEST_ALG}","csr_digest":"{h}","nodes_digest":"{h}","edges_digest":"{h}"}}}}"#,
             h = "ab".repeat(32)
         );
-        let (out, _) = select(&manifest(2, &[csr.clone()], 0), SnapshotSelector::LatestFull, None, 8 << 20);
+        let (out, _) = select(
+            &manifest(2, &[csr.clone()], 0),
+            SnapshotSelector::LatestFull,
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap_err().message.contains("csr block"));
-        let (out, _) = select(&manifest(3, &[csr], 0), SnapshotSelector::LatestFull, None, 8 << 20);
+        let (out, _) = select(
+            &manifest(3, &[csr], 0),
+            SnapshotSelector::LatestFull,
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap().entry.unwrap().csr.is_some());
         // full = true with a non-Full scope is refused in a format-3 manifest.
-        let bad = entry("snap-1-1", 1, true, r#"{"kind":"khop","seeds":["x"],"k":1}"#);
-        let (out, _) = select(&manifest(3, &[bad], 0), SnapshotSelector::LatestFull, None, 8 << 20);
+        let bad = entry(
+            "snap-1-1",
+            1,
+            true,
+            r#"{"kind":"khop","seeds":["x"],"k":1}"#,
+        );
+        let (out, _) = select(
+            &manifest(3, &[bad], 0),
+            SnapshotSelector::LatestFull,
+            None,
+            8 << 20,
+        );
         assert!(out.unwrap_err().message.contains("full = true"));
     }
 
@@ -1242,9 +1354,19 @@ mod tests {
         let full = r#"{"kind":"full"}"#;
         let one = entry("snap-1-1", 1, true, full);
         let limit = one.len() as u64;
-        let (out, _) = select(&manifest(1, &[one.clone()], 2), SnapshotSelector::LatestFull, Some(limit), 8 << 20);
+        let (out, _) = select(
+            &manifest(1, &[one.clone()], 2),
+            SnapshotSelector::LatestFull,
+            Some(limit),
+            8 << 20,
+        );
         assert!(out.is_ok(), "an entry of exactly `limit` bytes decodes");
-        let (out, _) = select(&manifest(1, &[one], 2), SnapshotSelector::LatestFull, Some(limit - 1), 8 << 20);
+        let (out, _) = select(
+            &manifest(1, &[one], 2),
+            SnapshotSelector::LatestFull,
+            Some(limit - 1),
+            8 << 20,
+        );
         let err = out.unwrap_err();
         assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{}", err.message);
         assert!(err.message.contains("max_meta_bytes"), "{}", err.message);
@@ -1252,10 +1374,18 @@ mod tests {
 
     #[test]
     fn scratch_high_water_is_held_until_the_pass_ends() {
-        let big_scope = format!(r#"{{"kind":"khop","seeds":["{}"],"k":1}}"#, "s".repeat(200_000));
+        let big_scope = format!(
+            r#"{{"kind":"khop","seeds":["{}"],"k":1}}"#,
+            "s".repeat(200_000)
+        );
         let mut entries = vec![entry("snap-1-1", 1, false, &big_scope)];
         for i in 2..200 {
-            entries.push(entry(&format!("snap-{i}-{i}"), i, true, r#"{"kind":"full"}"#));
+            entries.push(entry(
+                &format!("snap-{i}-{i}"),
+                i,
+                true,
+                r#"{"kind":"full"}"#,
+            ));
         }
         let text = manifest(1, &entries, 100);
         let (out, budget) = select(&text, SnapshotSelector::LatestFull, None, 64 << 20);
@@ -1266,7 +1396,12 @@ mod tests {
         // Everything but the kept entry (and the namespace) is released afterwards.
         assert!(budget.used.get() < 4096, "{}", budget.used.get());
         // A cap too small for the high-water refuses as a budget error.
-        let (out, _) = select(&text, SnapshotSelector::LatestFull, None, MANIFEST_READ_BUFFER + 100_000);
+        let (out, _) = select(
+            &text,
+            SnapshotSelector::LatestFull,
+            None,
+            MANIFEST_READ_BUFFER + 100_000,
+        );
         assert_eq!(out.unwrap_err().code, ErrorCode::MemoryBudgetExceeded);
     }
 
@@ -1290,7 +1425,9 @@ mod tests {
             .contains("newer than this build"));
         let tiny = TestBudget::new(16);
         assert_eq!(
-            decode_meta_json(v2.as_bytes(), path, &tiny).unwrap_err().code,
+            decode_meta_json(v2.as_bytes(), path, &tiny)
+                .unwrap_err()
+                .code,
             ErrorCode::MemoryBudgetExceeded
         );
     }
@@ -1304,11 +1441,21 @@ mod tests {
     fn long_tokens_and_deep_ignored_values_are_bounded_in_both_passes() {
         let long = "\\u0061".repeat(50_000); // 300 000 raw bytes, 50 000 decoded
         let docs = [
-            format!(r#"{{"{long}":1,"format":1,"version":1,"namespace":"a","parts":[],"snapshots":[]}}"#),
-            format!(r#"{{"format":1,"version":"{long}","namespace":"a","parts":[],"snapshots":[]}}"#),
-            format!(r#"{{"format":"{long}","version":1,"namespace":"a","parts":[],"snapshots":[]}}"#),
-            format!(r#"{{"format":1,"version":1,"namespace":"a","parts":"{long}","snapshots":[]}}"#),
-            format!(r#"{{"format":1,"version":1,"namespace":"a","parts":[],"snapshots":"{long}"}}"#),
+            format!(
+                r#"{{"{long}":1,"format":1,"version":1,"namespace":"a","parts":[],"snapshots":[]}}"#
+            ),
+            format!(
+                r#"{{"format":1,"version":"{long}","namespace":"a","parts":[],"snapshots":[]}}"#
+            ),
+            format!(
+                r#"{{"format":"{long}","version":1,"namespace":"a","parts":[],"snapshots":[]}}"#
+            ),
+            format!(
+                r#"{{"format":1,"version":1,"namespace":"a","parts":"{long}","snapshots":[]}}"#
+            ),
+            format!(
+                r#"{{"format":1,"version":1,"namespace":"a","parts":[],"snapshots":"{long}"}}"#
+            ),
             format!(
                 r#"{{"format":1,"version":1,"namespace":"a","parts":[{}{}],"snapshots":[]}}"#,
                 "[".repeat(100_000),
@@ -1319,22 +1466,50 @@ mod tests {
             // Under a limit: an admission refusal, never damage or E9.
             let (out, budget) = select(doc, SnapshotSelector::LatestFull, Some(64 << 10), 64 << 20);
             let err = out.unwrap_err();
-            assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "doc {i}: {}", err.message);
-            assert!(err.message.contains("max_meta_bytes"), "doc {i}: {}", err.message);
+            assert_eq!(
+                err.code,
+                ErrorCode::MemoryBudgetExceeded,
+                "doc {i}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("max_meta_bytes"),
+                "doc {i}: {}",
+                err.message
+            );
             assert_eq!(budget.used.get(), 0, "doc {i}");
             // Without a limit, a cap below the high-water refuses as a budget error...
-            let (out, budget) = select(doc, SnapshotSelector::LatestFull, None, MANIFEST_READ_BUFFER + 50_000);
+            let (out, budget) = select(
+                doc,
+                SnapshotSelector::LatestFull,
+                None,
+                MANIFEST_READ_BUFFER + 50_000,
+            );
             let err = out.unwrap_err();
-            assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "doc {i}: {}", err.message);
+            assert_eq!(
+                err.code,
+                ErrorCode::MemoryBudgetExceeded,
+                "doc {i}: {}",
+                err.message
+            );
             assert_eq!(budget.used.get(), 0, "doc {i}");
             // ...and with room the decode reaches its own verdict, the high-water
             // charged on the way and everything released afterwards.
             let (out, budget) = select(doc, SnapshotSelector::LatestFull, None, 64 << 20);
-            assert!(budget.peak.get() >= MANIFEST_READ_BUFFER + 100_000, "doc {i}: peak {}", budget.peak.get());
+            assert!(
+                budget.peak.get() >= MANIFEST_READ_BUFFER + 100_000,
+                "doc {i}: peak {}",
+                budget.peak.get()
+            );
             let held = out.as_ref().map_or(0, |s| s.held_charge);
             assert_eq!(budget.used.get(), held, "doc {i}: {:?}", out.as_ref().err());
             if let Err(err) = out {
-                assert_ne!(err.code, ErrorCode::MemoryBudgetExceeded, "doc {i}: {}", err.message);
+                assert_ne!(
+                    err.code,
+                    ErrorCode::MemoryBudgetExceeded,
+                    "doc {i}: {}",
+                    err.message
+                );
             }
         }
     }
@@ -1361,17 +1536,28 @@ mod tests {
         let scope = format!(r#"{{"kind":"filter","type":"{quotes}"}}"#);
         let text = entry("snap-1-1", 1, false, &scope);
         assert!(slice_scratch_bound(text.as_bytes()) >= 200_000);
-        assert_eq!(slice_scratch_bound(entry("snap-1-1", 1, true, r#"{"kind":"full"}"#).as_bytes()), 2);
+        assert_eq!(
+            slice_scratch_bound(entry("snap-1-1", 1, true, r#"{"kind":"full"}"#).as_bytes()),
+            2
+        );
         let roomy = TestBudget::new(16 << 20);
         let meta = decode_meta_json(text.as_bytes(), Path::new("meta.json"), &roomy).unwrap();
         let decoded = roomy.used.get();
-        assert!(matches!(&meta.scope, ehgraph_core::Scope::Filter { type_name: Some(t), .. } if t.len() == 100_000));
+        assert!(
+            matches!(&meta.scope, ehgraph_core::Scope::Filter { type_name: Some(t), .. } if t.len() == 100_000)
+        );
         // Peak = decoded values + the scratch bound, released afterwards.
-        assert!(roomy.peak.get() >= decoded + 200_000, "peak {} decoded {decoded}", roomy.peak.get());
+        assert!(
+            roomy.peak.get() >= decoded + 200_000,
+            "peak {} decoded {decoded}",
+            roomy.peak.get()
+        );
         // A cap that fits the decoded value but not the scratch refuses up front.
         let tight = TestBudget::new(decoded + 100_000);
         assert_eq!(
-            decode_meta_json(text.as_bytes(), Path::new("meta.json"), &tight).unwrap_err().code,
+            decode_meta_json(text.as_bytes(), Path::new("meta.json"), &tight)
+                .unwrap_err()
+                .code,
             ErrorCode::MemoryBudgetExceeded
         );
         assert_eq!(tight.used.get(), 0);

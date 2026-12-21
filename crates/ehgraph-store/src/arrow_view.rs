@@ -67,7 +67,13 @@ impl TableKind {
         self.schema()
             .fields()
             .iter()
-            .map(|f| if matches!(f.data_type(), DataType::Utf8) { 3 } else { 2 })
+            .map(|f| {
+                if matches!(f.data_type(), DataType::Utf8) {
+                    3
+                } else {
+                    2
+                }
+            })
             .sum()
     }
 
@@ -150,9 +156,11 @@ fn align_up(v: u64) -> Option<u64> {
 }
 
 fn read_vec(src: &dyn ReadAt, range: Range<u64>) -> Result<Vec<u8>, String> {
-    let len = usize::try_from(range.end - range.start).map_err(|_| "range overflows".to_string())?;
+    let len =
+        usize::try_from(range.end - range.start).map_err(|_| "range overflows".to_string())?;
     let mut out = vec![0u8; len];
-    src.read_exact_at(&mut out, range.start).map_err(|e| e.message)?;
+    src.read_exact_at(&mut out, range.start)
+        .map_err(|e| e.message)?;
     Ok(out)
 }
 
@@ -202,8 +210,7 @@ fn check_schema(have: arrow_ipc::Schema<'_>, want: &SchemaRef) -> Result<(), Str
             DataType::Int64 | DataType::UInt64 => {
                 let signed = matches!(w.data_type(), DataType::Int64);
                 h.type_type() == arrow_ipc::Type::Int
-                    && h
-                        .type_as_int()
+                    && h.type_as_int()
                         .is_some_and(|int| int.bitWidth() == 64 && int.is_signed() == signed)
             }
             _ => false,
@@ -211,7 +218,11 @@ fn check_schema(have: arrow_ipc::Schema<'_>, want: &SchemaRef) -> Result<(), Str
         let plain = h.dictionary().is_none()
             && h.children().is_none_or(|c| c.is_empty())
             && no_metadata(h.custom_metadata());
-        if h.name() != Some(w.name().as_str()) || !type_ok || h.nullable() != w.is_nullable() || !plain {
+        if h.name() != Some(w.name().as_str())
+            || !type_ok
+            || h.nullable() != w.is_nullable()
+            || !plain
+        {
             return Err(format!(
                 "field {index} ({:?}) differs from {:?} {:?} nullable={}",
                 h.name(),
@@ -274,7 +285,9 @@ impl ArrowLayout {
         if !no_metadata(footer.custom_metadata()) {
             return Err("footer has custom metadata".into());
         }
-        let blocks = footer.recordBatches().ok_or("footer lists no record batch")?;
+        let blocks = footer
+            .recordBatches()
+            .ok_or("footer lists no record batch")?;
         if blocks.len() != 1 {
             return Err(format!("{} record batches, expected 1", blocks.len()));
         }
@@ -304,19 +317,26 @@ impl ArrowLayout {
             return Err("schema message has a body or custom metadata".into());
         }
         check_schema(
-            schema_msg.header_as_schema().ok_or("first message is not a schema")?,
+            schema_msg
+                .header_as_schema()
+                .ok_or("first message is not a schema")?,
             &want,
         )
         .map_err(|e| format!("schema message {e}"))?;
 
         // Block placement and EOS.
         let offset = u64::try_from(block.offset()).map_err(|_| "negative block offset")?;
-        let meta_len = u64::try_from(block.metaDataLength()).map_err(|_| "negative metadata length")?;
+        let meta_len =
+            u64::try_from(block.metaDataLength()).map_err(|_| "negative metadata length")?;
         let body_len = u64::try_from(block.bodyLength()).map_err(|_| "negative body length")?;
         if offset != schema_end {
             return Err(format!("record batch at {offset}, expected {schema_end}"));
         }
-        if meta_len == 0 || meta_len > MAX_MSG || meta_len % ARROW_ALIGN != 0 || body_len % ARROW_ALIGN != 0 {
+        if meta_len == 0
+            || meta_len > MAX_MSG
+            || meta_len % ARROW_ALIGN != 0
+            || body_len % ARROW_ALIGN != 0
+        {
             return Err("record batch metadata or body length is not valid".into());
         }
         let body_start = offset.checked_add(meta_len).ok_or("block overflows")?;
@@ -362,7 +382,11 @@ impl ArrowLayout {
         // Field nodes.
         let nodes = batch.nodes().ok_or("no field nodes")?;
         if nodes.len() != want.fields().len() {
-            return Err(format!("{} field nodes, expected {}", nodes.len(), want.fields().len()));
+            return Err(format!(
+                "{} field nodes, expected {}",
+                nodes.len(),
+                want.fields().len()
+            ));
         }
         let mut null_counts = Vec::with_capacity(nodes.len());
         for (index, (node, field)) in nodes.iter().zip(want.fields().iter()).enumerate() {
@@ -379,7 +403,11 @@ impl ArrowLayout {
         // Buffers: exact count, canonical offsets, exact lengths, zero padding.
         let buffers = batch.buffers().ok_or("no buffers")?;
         if buffers.len() != kind.buffer_count() {
-            return Err(format!("{} buffers, expected {}", buffers.len(), kind.buffer_count()));
+            return Err(format!(
+                "{} buffers, expected {}",
+                buffers.len(),
+                kind.buffer_count()
+            ));
         }
         let bitmap = rows_u.div_ceil(8);
         let mut next = 0usize;
@@ -394,11 +422,17 @@ impl ArrowLayout {
             let off = u64::try_from(b.offset()).map_err(|_| "negative buffer offset")?;
             let blen = u64::try_from(b.length()).map_err(|_| "negative buffer length")?;
             if off != expect_off {
-                return Err(format!("buffer {} at {off}, canonical {expect_off}", next - 1));
+                return Err(format!(
+                    "buffer {} at {off}, canonical {expect_off}",
+                    next - 1
+                ));
             }
             if let Some(want) = expected_len {
                 if blen != want {
-                    return Err(format!("buffer {} is {blen} bytes, expected {want}", next - 1));
+                    return Err(format!(
+                        "buffer {} is {blen} bytes, expected {want}",
+                        next - 1
+                    ));
                 }
             }
             let end = off.checked_add(blen).ok_or("buffer overflows")?;
@@ -468,16 +502,23 @@ impl ArrowLayout {
             });
         }
         if align_up(last_end) != Some(body_len) {
-            return Err(format!("body length {body_len} is not the padded end of its last buffer"));
+            return Err(format!(
+                "body length {body_len} is not the padded end of its last buffer"
+            ));
         }
         gaps.push(last_end..body_len);
         let mut chunk = [0u8; 64];
         for gap in gaps {
             let mut zero = true;
-            for_each_chunk(src, body_start + gap.start..body_start + gap.end, &mut chunk, |piece| {
-                zero &= piece.iter().all(|b| *b == 0);
-                Ok(())
-            })
+            for_each_chunk(
+                src,
+                body_start + gap.start..body_start + gap.end,
+                &mut chunk,
+                |piece| {
+                    zero &= piece.iter().all(|b| *b == 0);
+                    Ok(())
+                },
+            )
             .map_err(|e| e.message)?;
             if !zero {
                 return Err("non-zero padding in the record batch body".into());
@@ -507,7 +548,9 @@ impl ArrowLayout {
             })
             .map_err(|e| e.message)?;
             if rows_u - set != null_counts[index] {
-                return Err(format!("field {index} validity bitmap disagrees with its null count"));
+                return Err(format!(
+                    "field {index} validity bitmap disagrees with its null count"
+                ));
             }
         }
         Ok(Self {
@@ -638,7 +681,8 @@ impl ArrowView {
             (Ok(lo), Ok(hi)) if lo <= hi && hi <= data.len() => (lo, hi),
             _ => return Err(self.damaged(format!("offsets {lo}..{hi} of row {row} out of range"))),
         };
-        std::str::from_utf8(&data[lo..hi]).map_err(|_| self.damaged(format!("row {row} is not UTF-8")))
+        std::str::from_utf8(&data[lo..hi])
+            .map_err(|_| self.damaged(format!("row {row} is not UTF-8")))
     }
 
     fn bit(&self, range: &Range<usize>, row: u32) -> Result<bool, EhError> {
@@ -920,7 +964,13 @@ mod tests {
 
     fn nodes() -> Vec<Node> {
         let mut out: Vec<Node> = (0..300)
-            .map(|i| node(&format!("device:{i:04}"), i % 3 != 0, (i % 5 == 0).then_some("designed")))
+            .map(|i| {
+                node(
+                    &format!("device:{i:04}"),
+                    i % 3 != 0,
+                    (i % 5 == 0).then_some("designed"),
+                )
+            })
             .collect();
         out.push(node("ü-unicode:ключ", true, None));
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -929,7 +979,12 @@ mod tests {
 
     fn view(nodes: &[Node]) -> ArrowView {
         let bytes = batches_to_ipc(&nodes_to_batch(nodes).unwrap()).unwrap();
-        ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Nodes, "snap-1-1").unwrap()
+        ArrowView::open(
+            SnapshotBytes::heap_copy(&bytes),
+            TableKind::Nodes,
+            "snap-1-1",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -967,7 +1022,10 @@ mod tests {
         n.props.insert(long_plain.clone(), PropValue::Int(3));
         n.props.insert(sentinel.to_string(), PropValue::Int(4));
         let view = view(std::slice::from_ref(&n));
-        assert!(view.props_json(0).unwrap().contains("\\\""), "the long keys are stored escaped");
+        assert!(
+            view.props_json(0).unwrap().contains("\\\""),
+            "the long keys are stored escaped"
+        );
         let props = view.props(0).unwrap();
         assert_eq!(props, n.props);
         for (key, value) in &props {
@@ -1009,27 +1067,44 @@ mod tests {
         };
         let edges = vec![edge("e:1", true), edge("e:2", false), edge("e:3", true)];
         let bytes = batches_to_ipc(&edges_to_batch(&edges).unwrap()).unwrap();
-        let view = ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Edges, "s").unwrap();
+        let view =
+            ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Edges, "s").unwrap();
         for (row, want) in edges.iter().enumerate() {
             assert_eq!(&view.edge(row as u32).unwrap(), want);
             assert_eq!(view.find_edge(&want.id).unwrap(), Some(row as u32));
         }
         assert_eq!(view.find_edge("").unwrap(), None);
         // A nodes file is not an edges file.
-        let err = ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Nodes, "s").unwrap_err();
+        let err =
+            ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Nodes, "s").unwrap_err();
         assert!(err.message.contains("damaged"), "{}", err.message);
     }
 
     #[test]
     fn every_byte_flip_is_refused_or_stays_in_bounds() {
         let bytes = batches_to_ipc(&nodes_to_batch(&nodes()[..20]).unwrap()).unwrap();
-        for cut in [0, 7, 64, 100, bytes.len() / 2, bytes.len() - 11, bytes.len() - 1] {
-            assert!(ArrowView::open(SnapshotBytes::heap_copy(&bytes[..cut]), TableKind::Nodes, "s").is_err());
+        for cut in [
+            0,
+            7,
+            64,
+            100,
+            bytes.len() / 2,
+            bytes.len() - 11,
+            bytes.len() - 1,
+        ] {
+            assert!(ArrowView::open(
+                SnapshotBytes::heap_copy(&bytes[..cut]),
+                TableKind::Nodes,
+                "s"
+            )
+            .is_err());
         }
         for at in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x5a;
-            if let Ok(view) = ArrowView::open(SnapshotBytes::heap_copy(&damaged), TableKind::Nodes, "s") {
+            if let Ok(view) =
+                ArrowView::open(SnapshotBytes::heap_copy(&damaged), TableKind::Nodes, "s")
+            {
                 for row in 0..view.rows() as u32 {
                     let _ = view.node(row);
                     let _ = view.find_node("device:0003");

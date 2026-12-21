@@ -37,7 +37,9 @@ fn safe_opens_without_verity_are_heap_and_mapped_opens_need_the_token() {
     for integrity in [Integrity::Auto, Integrity::Hash] {
         let mut o = opts();
         o.integrity = integrity;
-        let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).unwrap();
+        let snap =
+            SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+                .unwrap();
         assert_eq!(snap.kind(), OpenKind::Heap);
         assert_eq!(snap.mapped_bytes(), 0);
         assert!(snap.owned_bytes() >= sizes, "heap images are reserved");
@@ -51,7 +53,9 @@ fn safe_opens_without_verity_are_heap_and_mapped_opens_need_the_token() {
     assert_eq!(snap.kind(), OpenKind::Mapped { verity: false });
     assert_eq!(snap.mapped_bytes(), sizes);
     // The views stay usable after the directory is unlinked.
-    let ehgraph_store::SnapshotBacking::Mapped(views) = snap.backing() else { panic!() };
+    let ehgraph_store::SnapshotBacking::Mapped(views) = snap.backing() else {
+        panic!()
+    };
     let first = views.nodes.id(0).unwrap().to_string();
     fs::remove_dir_all(&sdir).unwrap();
     assert_eq!(views.nodes.id(0).unwrap(), first);
@@ -64,7 +68,8 @@ fn integrity_verity_refuses_files_without_verity() {
     let (_store, id) = store_with_snapshot(dir.path());
     let mut o = opts();
     o.integrity = Integrity::Verity;
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
     assert!(err.message.contains("Integrity::Verity"), "{}", err.message);
 }
 
@@ -77,7 +82,11 @@ fn non_regular_files_are_refused() {
     fs::remove_file(sdir.join("graph.csr")).unwrap();
     std::os::unix::fs::symlink("/dev/zero", sdir.join("graph.csr")).unwrap();
     let err = SnapshotFiles::open_dir(&sdir, &expect(), &opts()).unwrap_err();
-    assert!(err.message.contains("not a regular file"), "{}", err.message);
+    assert!(
+        err.message.contains("not a regular file"),
+        "{}",
+        err.message
+    );
     fs::remove_file(sdir.join("graph.csr")).unwrap();
     fs::create_dir(sdir.join("graph.csr")).unwrap();
     assert!(SnapshotFiles::open_dir(&sdir, &expect(), &opts()).is_err());
@@ -101,7 +110,10 @@ fn structural_requires_authenticated_digests() {
         edges: d("edges.arrow"),
         csr: Some(d("graph.csr")),
     });
-    assert_eq!(SnapshotFiles::open_dir(&sdir, &e, &o).unwrap().kind(), OpenKind::Heap);
+    assert_eq!(
+        SnapshotFiles::open_dir(&sdir, &e, &o).unwrap().kind(),
+        OpenKind::Heap
+    );
 }
 
 #[test]
@@ -123,5 +135,8 @@ fn verity_profile_when_a_verity_directory_is_available() {
     }
     let snap = SnapshotFiles::open_dir(&sdir, &expect(), &opts()).unwrap();
     assert_eq!(snap.kind(), OpenKind::Mapped { verity: true });
-    assert!(fs::OpenOptions::new().write(true).open(sdir.join("graph.csr")).is_err());
+    assert!(fs::OpenOptions::new()
+        .write(true)
+        .open(sdir.join("graph.csr"))
+        .is_err());
 }

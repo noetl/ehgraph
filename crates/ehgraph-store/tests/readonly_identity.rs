@@ -41,17 +41,27 @@ fn a_substituted_arrow_file_with_valid_structure_is_refused() {
     // Valid structure, edited valid JSON, same row count; meta digest updated, header
     // unchanged → refused by the header binding.
     let mut nodes = ipc_to_nodes(&fs::read(sdir.join("nodes.arrow")).unwrap()).unwrap();
-    nodes[0].props.insert("rank".into(), ehgraph_core::PropValue::Int(999));
+    nodes[0]
+        .props
+        .insert("rank".into(), ehgraph_core::PropValue::Int(999));
     let forged = batches_to_ipc(&nodes_to_batch(&nodes).unwrap()).unwrap();
     install_arrow(Some(dir.path()), &sdir, "nodes.arrow", &forged);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts()).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts())
+            .unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable, "{}", err.message);
     // Same file, meta untouched → refused by the digest of the actual bytes.
     let dir2 = tempfile::tempdir().unwrap();
     let (_store2, id2) = store_with_snapshot(dir2.path());
     let sdir2 = snap_dir(dir2.path(), &id2);
     fs::write(sdir2.join("nodes.arrow"), &forged).unwrap();
-    let err = SnapshotFiles::open_in_data_dir(dir2.path(), NS, SnapshotSelector::Id(id2.clone()), &opts()).unwrap_err();
+    let err = SnapshotFiles::open_in_data_dir(
+        dir2.path(),
+        NS,
+        SnapshotSelector::Id(id2.clone()),
+        &opts(),
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable);
     // Also refused in bundle mode and mapped mode.
     assert!(SnapshotFiles::open_dir(&sdir2, &expect(NS), &opts()).is_err());
@@ -76,8 +86,14 @@ fn foreign_files_namespaces_and_ids_are_refused() {
     let other = store.create_snapshot(NS, &Scope::Full).unwrap();
     let foreign = fs::read(snap_dir(a.path(), &other.snapshot_id).join("graph.csr")).unwrap();
     install_csr(Some(a.path()), &sdir, &foreign);
-    let err = SnapshotFiles::open_in_data_dir(a.path(), NS, SnapshotSelector::Id(id.clone()), &opts()).unwrap_err();
-    assert!(err.message.contains("identity") || err.message.contains("names"), "{}", err.message);
+    let err =
+        SnapshotFiles::open_in_data_dir(a.path(), NS, SnapshotSelector::Id(id.clone()), &opts())
+            .unwrap_err();
+    assert!(
+        err.message.contains("identity") || err.message.contains("names"),
+        "{}",
+        err.message
+    );
     // A directory copied under another snapshot's name.
     let b = tempfile::tempdir().unwrap();
     let copied = copy_dir(&snap_dir(a.path(), &other.snapshot_id), b.path());
@@ -95,7 +111,9 @@ fn meta_must_equal_the_manifest_entry_and_expected_digests() {
     let mut meta = json(&sdir.join("meta.json"));
     meta["created_at_ms"] = Value::from(1);
     put_json(&sdir.join("meta.json"), &meta);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts()).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &opts())
+            .unwrap_err();
     assert!(err.message.contains("manifest entry"), "{}", err.message);
 
     let dir = tempfile::tempdir().unwrap();
@@ -111,10 +129,16 @@ fn meta_must_equal_the_manifest_entry_and_expected_digests() {
     d.csr = None;
     e.digests = Some(d);
     let err = SnapshotFiles::open_dir(&sdir, &e, &opts()).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidArgument, "csr digest required for v3: {}", err.message);
+    assert_eq!(
+        err.code,
+        ErrorCode::InvalidArgument,
+        "csr digest required for v3: {}",
+        err.message
+    );
     // Listed but missing graph.csr.
     fs::remove_file(sdir.join("graph.csr")).unwrap();
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &opts()).unwrap_err();
+    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &opts())
+        .unwrap_err();
     assert!(err.message.contains("missing"), "{}", err.message);
 }
 
@@ -126,10 +150,19 @@ fn v2_snapshots_open_by_rebuild_in_data_dir_mode() {
     drop(store);
     make_v2(dir.path(), &id);
     assert_eq!(manifest_format(dir.path()), 1);
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts()).unwrap();
-    assert_eq!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot });
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts())
+            .unwrap();
+    assert_eq!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    );
     assert_eq!(snap.meta().format, 1);
-    let SnapshotBacking::LegacyOwned { nodes, edges, .. } = snap.backing() else { panic!() };
+    let SnapshotBacking::LegacyOwned { nodes, edges, .. } = snap.backing() else {
+        panic!()
+    };
     assert_eq!(nodes.len(), graph.nodes.len());
     assert_eq!(edges.len(), graph.edges.len());
     for (node, (id, want)) in nodes.iter().zip(&graph.nodes) {
@@ -150,7 +183,11 @@ fn v2_bundles_need_authenticated_digests_or_open_v2_snapshot_dir() {
 
     // open_dir without digests: refused, naming open_v2_snapshot_dir.
     let err = SnapshotFiles::open_dir(&sdir, &expect("a"), &opts()).unwrap_err();
-    assert!(err.message.contains("open_v2_snapshot_dir"), "{}", err.message);
+    assert!(
+        err.message.contains("open_v2_snapshot_dir"),
+        "{}",
+        err.message
+    );
     // With matching digests: rebuild bound to the expected namespace.
     let mut e = expect("a");
     e.digests = Some(digests_of(&sdir, false));
@@ -171,7 +208,12 @@ fn v2_bundles_need_authenticated_digests_or_open_v2_snapshot_dir() {
     };
     let snap = SnapshotFiles::open_v2_snapshot_dir(&sdir, &bind, &opts()).unwrap();
     assert_eq!(snap.namespace(), "a");
-    assert_eq!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot });
+    assert_eq!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    );
     // Mismatching supplied digests, wrong id, meta.bytes != sizes: refused.
     let mut b = bind.clone();
     b.digests = Some(wrong);
@@ -189,7 +231,11 @@ fn v2_bundles_need_authenticated_digests_or_open_v2_snapshot_dir() {
     put_json(&sdir.join("meta.json"), &meta);
 
     // A stray graph.csr beside a v2 meta, or a v3 directory: refused by this constructor.
-    fs::copy(snap_dir(dir.path(), &id).join("graph.csr"), sdir.join("graph.csr")).unwrap();
+    fs::copy(
+        snap_dir(dir.path(), &id).join("graph.csr"),
+        sdir.join("graph.csr"),
+    )
+    .unwrap();
     assert!(SnapshotFiles::open_v2_snapshot_dir(&sdir, &bind, &opts()).is_err());
     let v3_parent = tempfile::tempdir().unwrap();
     let v3 = copy_dir(&snap_dir(dir.path(), &id), v3_parent.path());

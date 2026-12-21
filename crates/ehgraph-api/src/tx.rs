@@ -694,7 +694,7 @@ impl Engine {
                     "transaction {tx_id} failed earlier ({why}) and was rolled back"
                 )));
             }
-            let changes = tx.state.changes(&tx.base);
+            let changes = tx.state.changes(&tx.base).map_err(EhError::from)?;
             if !changes.is_empty() {
                 self.require(caller, &tx.namespace, true)?;
             }

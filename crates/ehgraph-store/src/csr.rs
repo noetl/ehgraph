@@ -156,7 +156,11 @@ pub struct CsrHeader {
 pub fn section_lengths(n: u64, m: u64, c: u64, d: u64, s: u64) -> Option<[u64; CSR_SECTION_COUNT]> {
     let offsets = n.checked_add(1)?.checked_mul(4)?;
     let csr = c.checked_mul(4)?;
-    let dangling = d.checked_add(1)?.checked_mul(4)?.checked_add(16)?.checked_add(s)?;
+    let dangling = d
+        .checked_add(1)?
+        .checked_mul(4)?
+        .checked_add(16)?
+        .checked_add(s)?;
     Some([m.checked_mul(8)?, offsets, csr, offsets, csr, dangling])
 }
 
@@ -165,7 +169,9 @@ fn align_up(v: u64) -> Option<u64> {
 }
 
 /// Canonical section offsets and the file length for the given lengths (2.3).
-pub fn canonical_placement(lengths: &[u64; CSR_SECTION_COUNT]) -> Option<([u64; CSR_SECTION_COUNT], u64)> {
+pub fn canonical_placement(
+    lengths: &[u64; CSR_SECTION_COUNT],
+) -> Option<([u64; CSR_SECTION_COUNT], u64)> {
     let mut offsets = [0u64; CSR_SECTION_COUNT];
     let mut end = CSR_TABLE_END as u64;
     for (k, len) in lengths.iter().enumerate() {
@@ -239,6 +245,25 @@ fn too_large() -> EhError {
     EhError::invalid("graph too large for graph.csr layout 1")
 }
 
+/// `(N, M)` of a graph of `nodes` nodes and `edges` edges as layout-1 counts, checked
+/// **before anything is allocated or cast**: both must fit `u32` (then every node
+/// ordinal, `< N <= u32::MAX`, differs from [`CSR_NONE`]). Otherwise
+/// `invalid("graph too large for graph.csr layout 1")`. [`CsrBuild`] and the session
+/// base (`ehgraph-memory`) both call this first, so neither truncates an ordinal or an
+/// iteration range.
+pub fn layout_counts(nodes: usize, edges: usize) -> Result<(u32, u32), EhError> {
+    let n = u32::try_from(nodes).map_err(|_| too_large())?;
+    let m = u32::try_from(edges).map_err(|_| too_large())?;
+    Ok((n, m))
+}
+
+/// Whether `cancelled` says to stop at item `i` of a long loop of a cancellable build:
+/// polled at every nonzero multiple of [`crate::CANCEL_CHECK_EVERY`] only (never per
+/// item; the caller polls before the loop).
+fn cancelled_at(i: usize, cancelled: &dyn Fn() -> bool) -> bool {
+    i != 0 && i % crate::CANCEL_CHECK_EVERY == 0 && cancelled()
+}
+
 /// The CSR of one graph, before serialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsrBuild<'a> {
@@ -256,12 +281,41 @@ pub struct CsrBuild<'a> {
 
 impl<'a> CsrBuild<'a> {
     /// Build the CSR of `src` (layout 1 requires `N, M, C, D, S <= u32::MAX`, otherwise
-    /// `invalid("graph too large for graph.csr layout 1")`; all counts checked).
+    /// `invalid("graph too large for graph.csr layout 1")`; `N` and `M` are checked by
+    /// [`layout_counts`] before anything is allocated, the others with checked
+    /// arithmetic).
     pub fn from_source(src: &'a dyn CsrSource) -> Result<Self, EhError> {
+        Ok(Self::from_source_unless(src, &|| false)?.expect("never cancelled"))
+    }
+
+    /// [`CsrBuild::from_source`], giving up (`Ok(None)`, everything built so far
+    /// dropped) as soon as `cancelled` returns `true`: the one builder of both the
+    /// snapshot writer and the session base's cancellable build (`ehgraph-memory`'s
+    /// `from_sorted_unless`). The representability checks come first, before
+    /// `cancelled` is polled or anything is allocated.
+    ///
+    /// `cancelled` is polled `3 + 2 p(n) + 2 p(m)` times when it never returns `true`,
+    /// with `p(k)` the nonzero multiples of [`crate::CANCEL_CHECK_EVERY`] below `k`
+    /// (`(k - 1) / 4096`, 0 for `k == 0`):
+    /// - before anything is allocated, after the endpoint pass (before the dangling
+    ///   ids are sorted), and after both prefix sums (before the adjacency arrays are
+    ///   allocated): 3 fixed polls;
+    /// - `p(m)` in the endpoint pass and `p(m)` in the fill pass (per edge, so a hub
+    ///   node's long list is interruptible too);
+    /// - `p(n)` in each of the two prefix sums.
+    ///
+    /// `cancelled` may take a lock: it is never called per element.
+    pub fn from_source_unless(
+        src: &'a dyn CsrSource,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, EhError> {
         let n = src.node_count();
         let m = src.edge_count();
-        let node_count = u32::try_from(n).map_err(|_| too_large())?;
-        let edge_count = u32::try_from(m).map_err(|_| too_large())?;
+        let (node_count, edge_count) = layout_counts(n, m)?;
+        let two_m = m.checked_mul(2).ok_or_else(too_large)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let lookup = |id: &str| -> Option<u32> {
             let (mut lo, mut hi) = (0usize, n);
             while lo < hi {
@@ -274,12 +328,16 @@ impl<'a> CsrBuild<'a> {
             }
             None
         };
-        let mut endpoints = Vec::with_capacity(m.checked_mul(2).ok_or_else(too_large)?);
+        let n1 = n.checked_add(1).ok_or_else(too_large)?;
+        let mut endpoints = Vec::with_capacity(two_m);
         let mut dangling: Vec<&'a str> = Vec::new();
         let mut out_deg = vec![0u32; n];
         let mut in_deg = vec![0u32; n];
         let mut qualifying = Vec::with_capacity(m);
         for j in 0..m {
+            if cancelled_at(j, cancelled) {
+                return Ok(None);
+            }
             let (src_id, dst_id) = (src.edge_src(j), src.edge_dst(j));
             let s = lookup(src_id);
             let d = lookup(dst_id);
@@ -303,6 +361,9 @@ impl<'a> CsrBuild<'a> {
                 in_deg[d as usize] += 1;
             }
         }
+        if cancelled() {
+            return Ok(None);
+        }
         dangling.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         dangling.dedup();
         u32::try_from(dangling.len()).map_err(|_| too_large())?;
@@ -311,34 +372,50 @@ impl<'a> CsrBuild<'a> {
             .try_fold(0u64, |acc, id| acc.checked_add(id.len() as u64))
             .ok_or_else(too_large)?;
         u32::try_from(s_total).map_err(|_| too_large())?;
-        let prefix = |deg: &[u32]| -> Result<Vec<u32>, EhError> {
-            let mut offsets = Vec::with_capacity(deg.len() + 1);
+        let prefix = |deg: &[u32]| -> Result<Option<Vec<u32>>, EhError> {
+            let mut offsets = Vec::with_capacity(n1);
             let mut total = 0u32;
             offsets.push(0);
-            for d in deg {
+            for (i, d) in deg.iter().enumerate() {
+                if cancelled_at(i, cancelled) {
+                    return Ok(None);
+                }
                 total = total.checked_add(*d).ok_or_else(too_large)?;
                 offsets.push(total);
             }
-            Ok(offsets)
+            Ok(Some(offsets))
         };
-        let out_offsets = prefix(&out_deg)?;
-        let in_offsets = prefix(&in_deg)?;
+        let Some(out_offsets) = prefix(&out_deg)? else {
+            return Ok(None);
+        };
+        let Some(in_offsets) = prefix(&in_deg)? else {
+            return Ok(None);
+        };
+        drop((out_deg, in_deg));
+        if cancelled() {
+            return Ok(None);
+        }
+        // C <= M <= u32::MAX: the sums above are checked, so this cannot truncate.
         let c = out_offsets[n] as usize;
         let mut out_fill: Vec<u32> = out_offsets[..n].to_vec();
         let mut in_fill: Vec<u32> = in_offsets[..n].to_vec();
         let mut out_edges = vec![0u32; c];
         let mut in_edges = vec![0u32; c];
         for (j, traversable) in qualifying.iter().enumerate() {
+            if cancelled_at(j, cancelled) {
+                return Ok(None);
+            }
             if !traversable {
                 continue;
             }
             let (s, d) = (endpoints[2 * j] as usize, endpoints[2 * j + 1] as usize);
+            // `j < M <= u32::MAX` (checked by `layout_counts`).
             out_edges[out_fill[s] as usize] = j as u32;
             out_fill[s] += 1;
             in_edges[in_fill[d] as usize] = j as u32;
             in_fill[d] += 1;
         }
-        Ok(Self {
+        Ok(Some(Self {
             node_count,
             edge_count,
             endpoints,
@@ -347,7 +424,7 @@ impl<'a> CsrBuild<'a> {
             in_offsets,
             in_edges,
             dangling,
-        })
+        }))
     }
 
     /// C: the number of traversable edges (saturating at `u32::MAX`; [`Self::check`]
@@ -477,12 +554,12 @@ pub fn build_heap_bound(n: u64, m: u64) -> Option<u64> {
         .checked_mul(std::mem::size_of::<&str>() as u64)?
         .checked_mul(2)?;
     [
-        two_m.checked_mul(ORD)?, // endpoints
-        m,                       // qualifying
-        n.checked_mul(2 * ORD)?, // out_deg, in_deg
+        two_m.checked_mul(ORD)?,  // endpoints
+        m,                        // qualifying
+        n.checked_mul(2 * ORD)?,  // out_deg, in_deg
         n1.checked_mul(2 * ORD)?, // out_offsets, in_offsets
-        n.checked_mul(2 * ORD)?, // out_fill, in_fill
-        m.checked_mul(2 * ORD)?, // out_edges, in_edges
+        n.checked_mul(2 * ORD)?,  // out_fill, in_fill
+        m.checked_mul(2 * ORD)?,  // out_edges, in_edges
         dangling,
     ]
     .into_iter()
@@ -569,11 +646,19 @@ pub fn write_csr(build: &CsrBuild<'_>, id: &CsrIdentity<'_>) -> Result<Vec<u8>, 
     put_u64(h, field::CSR_EDGE_COUNT, c);
     put_u64(h, field::NODES_ARROW_LEN, id.nodes_arrow_len);
     put_u64(h, field::EDGES_ARROW_LEN, id.edges_arrow_len);
-    h[field::NODES_ARROW_DIGEST..field::NODES_ARROW_DIGEST + 32].copy_from_slice(&id.nodes_arrow_digest);
-    h[field::EDGES_ARROW_DIGEST..field::EDGES_ARROW_DIGEST + 32].copy_from_slice(&id.edges_arrow_digest);
-    h[field::SNAPSHOT_ID..field::SNAPSHOT_ID + id.snapshot_id.len()].copy_from_slice(id.snapshot_id.as_bytes());
-    h[field::NAMESPACE..field::NAMESPACE + id.namespace.len()].copy_from_slice(id.namespace.as_bytes());
-    put_u32(h, field::FILE_DIGEST_ALG, CSR_FILE_DIGEST_FSVERITY_SHA256_4K);
+    h[field::NODES_ARROW_DIGEST..field::NODES_ARROW_DIGEST + 32]
+        .copy_from_slice(&id.nodes_arrow_digest);
+    h[field::EDGES_ARROW_DIGEST..field::EDGES_ARROW_DIGEST + 32]
+        .copy_from_slice(&id.edges_arrow_digest);
+    h[field::SNAPSHOT_ID..field::SNAPSHOT_ID + id.snapshot_id.len()]
+        .copy_from_slice(id.snapshot_id.as_bytes());
+    h[field::NAMESPACE..field::NAMESPACE + id.namespace.len()]
+        .copy_from_slice(id.namespace.as_bytes());
+    put_u32(
+        h,
+        field::FILE_DIGEST_ALG,
+        CSR_FILE_DIGEST_FSVERITY_SHA256_4K,
+    );
     let table_crc = crc32fast::hash(&out[CSR_TABLE_OFFSET..CSR_TABLE_END]);
     put_u32(&mut out, field::SECTION_TABLE_CRC32, table_crc);
     let header_crc = crc32fast::hash(&out[..field::HEADER_CRC32]);
@@ -636,7 +721,9 @@ fn rd_u64(b: &[u8], at: usize) -> u64 {
 fn fixed_str(field: &[u8], name: &str) -> Result<String, CsrError> {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
     if field[end..].iter().any(|b| *b != 0) {
-        return Err(CsrError::corrupt(format!("{name} has bytes after its NUL padding")));
+        return Err(CsrError::corrupt(format!(
+            "{name} has bytes after its NUL padding"
+        )));
     }
     let content = &field[..end];
     if content.is_empty() || !content.is_ascii() {
@@ -701,7 +788,9 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
     }
     let required = rd_u32(&b, field::REQUIRED_FLAGS);
     if required != 0 {
-        return Err(CsrError::unsupported(format!("unknown required flags {required:#x}")));
+        return Err(CsrError::unsupported(format!(
+            "unknown required flags {required:#x}"
+        )));
     }
     if b[field::CHECKSUM_ALG] != CSR_CHECKSUM_CRC32 {
         return Err(CsrError::unsupported(format!(
@@ -711,7 +800,9 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
     }
     let digest_alg = rd_u32(&b, field::FILE_DIGEST_ALG);
     if digest_alg != CSR_FILE_DIGEST_FSVERITY_SHA256_4K {
-        return Err(CsrError::unsupported(format!("file digest algorithm {digest_alg}")));
+        return Err(CsrError::unsupported(format!(
+            "file digest algorithm {digest_alg}"
+        )));
     }
     if rd_u32(&b, field::HEADER_LEN) as usize != CSR_HEADER_LEN
         || b[field::ORDINAL_WIDTH] != CSR_ORDINAL_WIDTH
@@ -725,7 +816,9 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
         ));
     }
     if rd_u64(&b, field::RESERVED_80) != 0
-        || b[field::RESERVED_368..field::HEADER_CRC32].iter().any(|v| *v != 0)
+        || b[field::RESERVED_368..field::HEADER_CRC32]
+            .iter()
+            .any(|v| *v != 0)
     {
         return Err(CsrError::corrupt("reserved header bytes are not zero"));
     }
@@ -753,7 +846,9 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
             )))
         }
     }
-    if crc32fast::hash(&b[CSR_TABLE_OFFSET..CSR_TABLE_END]) != rd_u32(&b, field::SECTION_TABLE_CRC32) {
+    if crc32fast::hash(&b[CSR_TABLE_OFFSET..CSR_TABLE_END])
+        != rd_u32(&b, field::SECTION_TABLE_CRC32)
+    {
         return Err(CsrError::corrupt("section table CRC mismatch"));
     }
     let n = rd_u64(&b, field::NODE_COUNT);
@@ -782,17 +877,22 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
             )));
         }
         if rd_u32(&b, e + 4) != CSR_SECTION_REQUIRED {
-            return Err(CsrError::corrupt(format!("section kind {kind} has flags other than REQUIRED")));
+            return Err(CsrError::corrupt(format!(
+                "section kind {kind} has flags other than REQUIRED"
+            )));
         }
         if rd_u32(&b, e + 28) != 0 {
-            return Err(CsrError::corrupt(format!("section kind {kind} reserved field is not zero")));
+            return Err(CsrError::corrupt(format!(
+                "section kind {kind} reserved field is not zero"
+            )));
         }
         offsets[k] = rd_u64(&b, e + 8);
         lengths[k] = rd_u64(&b, e + 16);
         crcs[k] = rd_u32(&b, e + 24);
     }
     // Exact lengths of kinds 1..5 from N, M, C; kind 6 from D and S below.
-    let want = section_lengths(n, m, c, 0, 0).ok_or_else(|| CsrError::corrupt("counts overflow"))?;
+    let want =
+        section_lengths(n, m, c, 0, 0).ok_or_else(|| CsrError::corrupt("counts overflow"))?;
     for k in 0..5 {
         if lengths[k] != want[k] {
             return Err(CsrError::corrupt(format!(
@@ -804,10 +904,12 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
         }
     }
     if lengths[5] < 20 {
-        return Err(CsrError::corrupt("DANGLING_IDS is shorter than its fixed part"));
+        return Err(CsrError::corrupt(
+            "DANGLING_IDS is shorter than its fixed part",
+        ));
     }
-    let (canonical, end) =
-        canonical_placement(&lengths).ok_or_else(|| CsrError::corrupt("section placement overflows"))?;
+    let (canonical, end) = canonical_placement(&lengths)
+        .ok_or_else(|| CsrError::corrupt("section placement overflows"))?;
     for k in 0..CSR_SECTION_COUNT {
         if offsets[k] != canonical[k] {
             return Err(CsrError::corrupt(format!(
@@ -842,9 +944,11 @@ pub fn read_head(src: &dyn ReadAt) -> Result<CsrHead, CsrError> {
         )));
     }
     let mut nodes_arrow_digest = [0u8; 32];
-    nodes_arrow_digest.copy_from_slice(&b[field::NODES_ARROW_DIGEST..field::NODES_ARROW_DIGEST + 32]);
+    nodes_arrow_digest
+        .copy_from_slice(&b[field::NODES_ARROW_DIGEST..field::NODES_ARROW_DIGEST + 32]);
     let mut edges_arrow_digest = [0u8; 32];
-    edges_arrow_digest.copy_from_slice(&b[field::EDGES_ARROW_DIGEST..field::EDGES_ARROW_DIGEST + 32]);
+    edges_arrow_digest
+        .copy_from_slice(&b[field::EDGES_ARROW_DIGEST..field::EDGES_ARROW_DIGEST + 32]);
     Ok(CsrHead {
         header: CsrHeader {
             file_len,
@@ -879,7 +983,10 @@ pub fn verify_sections(src: &dyn ReadAt, head: &CsrHead, chunk: &mut [u8]) -> Re
         })
         .map_err(|err| CsrError::corrupt(err.message))?;
         if !gap_ok {
-            return Err(CsrError::corrupt(format!("non-zero padding before section kind {}", k + 1)));
+            return Err(CsrError::corrupt(format!(
+                "non-zero padding before section kind {}",
+                k + 1
+            )));
         }
         let mut hasher = crc32fast::Hasher::new();
         for_each_chunk(src, range.clone(), chunk, |piece| {
@@ -888,7 +995,10 @@ pub fn verify_sections(src: &dyn ReadAt, head: &CsrHead, chunk: &mut [u8]) -> Re
         })
         .map_err(|err| CsrError::corrupt(err.message))?;
         if hasher.finalize() != head.crcs[k] {
-            return Err(CsrError::corrupt(format!("section kind {} CRC mismatch", k + 1)));
+            return Err(CsrError::corrupt(format!(
+                "section kind {} CRC mismatch",
+                k + 1
+            )));
         }
         prev_end = range.end;
     }
@@ -920,18 +1030,25 @@ impl CsrLayout {
     }
 
     /// Wrap bytes whose head and CRCs were verified (by `pread`, before mapping).
-    pub(crate) fn from_verified(file: SnapshotBytes, head: CsrHead, label: &str) -> Result<Self, CsrError> {
+    pub(crate) fn from_verified(
+        file: SnapshotBytes,
+        head: CsrHead,
+        label: &str,
+    ) -> Result<Self, CsrError> {
         if file.bytes().len() as u64 != head.header.file_len {
             return Err(CsrError::corrupt("mapped length differs from file_len"));
         }
         let mut ranges: [Range<usize>; CSR_SECTION_COUNT] = Default::default();
         for (k, r) in head.ranges.iter().enumerate() {
-            let start = usize::try_from(r.start).map_err(|_| CsrError::corrupt("offset overflows"))?;
+            let start =
+                usize::try_from(r.start).map_err(|_| CsrError::corrupt("offset overflows"))?;
             let end = usize::try_from(r.end).map_err(|_| CsrError::corrupt("offset overflows"))?;
             ranges[k] = start..end;
         }
         if crate::sys::big_endian_host() {
-            return Err(CsrError::unsupported("big-endian hosts cannot use graph.csr views"));
+            return Err(CsrError::unsupported(
+                "big-endian hosts cannot use graph.csr views",
+            ));
         }
         Ok(Self {
             file,
@@ -971,7 +1088,10 @@ impl CsrLayout {
     }
 
     fn damaged(&self, detail: impl std::fmt::Display) -> EhError {
-        EhError::unavailable(format!("snapshot {} is damaged: graph.csr: {detail}", self.label))
+        EhError::unavailable(format!(
+            "snapshot {} is damaged: graph.csr: {detail}",
+            self.label
+        ))
     }
 
     fn u32s(&self, range: Range<usize>) -> Result<&[u32], EhError> {
@@ -1018,9 +1138,17 @@ impl CsrLayout {
         Ok((all[at], all[at + 1]))
     }
 
-    fn adjacency<'e>(&self, offsets: &[u32], entries: &'e [u32], node: u32) -> Result<&'e [u32], EhError> {
+    fn adjacency<'e>(
+        &self,
+        offsets: &[u32],
+        entries: &'e [u32],
+        node: u32,
+    ) -> Result<&'e [u32], EhError> {
         let i = node as usize;
-        let (lo, hi) = match (offsets.get(i), i.checked_add(1).and_then(|j| offsets.get(j))) {
+        let (lo, hi) = match (
+            offsets.get(i),
+            i.checked_add(1).and_then(|j| offsets.get(j)),
+        ) {
             (Some(lo), Some(hi)) => (*lo as usize, *hi as usize),
             _ => return Err(self.damaged(format!("node ordinal {node} out of range"))),
         };
@@ -1059,13 +1187,16 @@ impl CsrLayout {
         let (offs, text) = self.dangling_parts()?;
         let i = i as usize;
         let (lo, hi) = match (offs.get(i), offs.get(i + 1)) {
-            (Some(lo), Some(hi)) if i < self.dangling_count as usize => (*lo as usize, *hi as usize),
+            (Some(lo), Some(hi)) if i < self.dangling_count as usize => {
+                (*lo as usize, *hi as usize)
+            }
             _ => return Err(self.damaged(format!("dangling index {i} out of range"))),
         };
         if lo > hi || hi > text.len() {
             return Err(self.damaged(format!("dangling offsets {lo}..{hi} out of range")));
         }
-        std::str::from_utf8(&text[lo..hi]).map_err(|_| self.damaged(format!("dangling id {i} is not UTF-8")))
+        std::str::from_utf8(&text[lo..hi])
+            .map_err(|_| self.damaged(format!("dangling id {i} is not UTF-8")))
     }
 
     /// The index of dangling id `probe`: at most `ceil(log2(D + 1))` comparisons. A
@@ -1118,7 +1249,9 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
         let id = nodes.id(i)?;
         validate_id(id).map_err(|_| bad(format!("node ordinal {i} has an invalid id")))?;
         if prev.is_some_and(|p| p.as_bytes() >= id.as_bytes()) {
-            return Err(bad(format!("node ids are not strictly ascending at ordinal {i}")));
+            return Err(bad(format!(
+                "node ids are not strictly ascending at ordinal {i}"
+            )));
         }
         prev = Some(id);
     }
@@ -1129,7 +1262,9 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
             return Err(bad(format!("edge ordinal {j} has an empty id")));
         }
         if prev.is_some_and(|p| p.as_bytes() >= id.as_bytes()) {
-            return Err(bad(format!("edge ids are not strictly ascending at ordinal {j}")));
+            return Err(bad(format!(
+                "edge ids are not strictly ascending at ordinal {j}"
+            )));
         }
         prev = Some(id);
     }
@@ -1150,7 +1285,9 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
             let id = csr.dangling_id(i)?;
             validate_id(id).map_err(|_| bad(format!("dangling id {i} is not a valid id")))?;
             if prev.is_some_and(|p| p.as_bytes() >= id.as_bytes()) {
-                return Err(bad(format!("dangling ids are not strictly ascending at {i}")));
+                return Err(bad(format!(
+                    "dangling ids are not strictly ascending at {i}"
+                )));
             }
             prev = Some(id);
         }
@@ -1165,18 +1302,25 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
             ("src", endpoints[2 * j as usize], edges.src(j)?),
             ("dst", endpoints[2 * j as usize + 1], edges.dst(j)?),
         ] {
-            validate_id(text).map_err(|_| bad(format!("edge ordinal {j} {side} is not a valid id")))?;
+            validate_id(text)
+                .map_err(|_| bad(format!("edge ordinal {j} {side} is not a valid id")))?;
             if value < n {
                 if nodes.id(value)?.as_bytes() != text.as_bytes() {
-                    return Err(bad(format!("edge ordinal {j} {side} ordinal {value} disagrees with edges.arrow")));
+                    return Err(bad(format!(
+                        "edge ordinal {j} {side} ordinal {value} disagrees with edges.arrow"
+                    )));
                 }
             } else if value == CSR_NONE {
                 let Some(k) = csr.find_dangling(text)? else {
-                    return Err(bad(format!("edge ordinal {j} {side} is neither a node nor a dangling id")));
+                    return Err(bad(format!(
+                        "edge ordinal {j} {side} is neither a node nor a dangling id"
+                    )));
                 };
                 referenced[k as usize / 64] |= 1 << (k % 64);
             } else {
-                return Err(bad(format!("edge ordinal {j} {side} ordinal {value} is out of range")));
+                return Err(bad(format!(
+                    "edge ordinal {j} {side} ordinal {value} is out of range"
+                )));
             }
         }
     }
@@ -1195,7 +1339,9 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
 
     // 7 (use). Every dangling id is referenced by at least one NONE endpoint.
     if let Some(k) = (0..d).find(|k| referenced[*k as usize / 64] & (1 << (k % 64)) == 0) {
-        return Err(bad(format!("dangling id {k} is not referenced by any edge")));
+        return Err(bad(format!(
+            "dangling id {k} is not referenced by any edge"
+        )));
     }
 
     // 6. CSR: both directions.
@@ -1236,14 +1382,20 @@ pub fn validate_full(csr: &CsrLayout, nodes: &ArrowView, edges: &ArrowView) -> R
                     return Err(bad(format!("{name}_EDGES names edge ordinal {j} of {m}")));
                 }
                 if prev.is_some_and(|p| p >= j) {
-                    return Err(bad(format!("{name}_EDGES are not strictly ascending under node {v}")));
+                    return Err(bad(format!(
+                        "{name}_EDGES are not strictly ascending under node {v}"
+                    )));
                 }
                 prev = Some(j);
                 if endpoints[2 * j as usize + side] as usize != v {
-                    return Err(bad(format!("{name}_EDGES lists edge {j} under node {v}, not its endpoint")));
+                    return Err(bad(format!(
+                        "{name}_EDGES lists edge {j} under node {v}, not its endpoint"
+                    )));
                 }
                 if !qualifies(j)? {
-                    return Err(bad(format!("{name}_EDGES lists edge {j}, which is not traversable")));
+                    return Err(bad(format!(
+                        "{name}_EDGES lists edge {j}, which is not traversable"
+                    )));
                 }
             }
         }
@@ -1291,6 +1443,120 @@ mod tests {
         }
     }
 
+    /// A source that reports `n` nodes and `m` edges but panics on any element read:
+    /// a build that reads (or allocates for) an element before checking the counts
+    /// fails the test.
+    struct Huge {
+        n: usize,
+        m: usize,
+    }
+
+    impl CsrSource for Huge {
+        fn node_count(&self) -> usize {
+            self.n
+        }
+        fn edge_count(&self) -> usize {
+            self.m
+        }
+        fn node_id(&self, _: usize) -> &str {
+            panic!("read a node of an unrepresentable graph")
+        }
+        fn node_active(&self, _: usize) -> bool {
+            panic!("read a node of an unrepresentable graph")
+        }
+        fn edge_src(&self, _: usize) -> &str {
+            panic!("read an edge of an unrepresentable graph")
+        }
+        fn edge_dst(&self, _: usize) -> &str {
+            panic!("read an edge of an unrepresentable graph")
+        }
+        fn edge_active(&self, _: usize) -> bool {
+            panic!("read an edge of an unrepresentable graph")
+        }
+    }
+
+    /// P1#3: N and M above `u32::MAX` are refused by [`layout_counts`] before the
+    /// builder polls `cancelled`, allocates or reads anything (a `Huge` read panics; a
+    /// `vec![0; N]` of 2^32 entries would abort), with the layout-1 message.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn unrepresentable_counts_are_refused_before_allocating() {
+        let over = u32::MAX as usize + 1;
+        assert_eq!(
+            layout_counts(u32::MAX as usize, u32::MAX as usize).unwrap(),
+            (u32::MAX, u32::MAX)
+        );
+        for (n, m) in [(over, 0), (0, over), (over, over), (usize::MAX, 1)] {
+            let err = layout_counts(n, m).unwrap_err();
+            assert_eq!(
+                err.message, "graph too large for graph.csr layout 1",
+                "({n}, {m})"
+            );
+            let src = Huge { n, m };
+            let polled = std::cell::Cell::new(false);
+            let err = CsrBuild::from_source_unless(&src, &|| {
+                polled.set(true);
+                false
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ehgraph_core::ErrorCode::InvalidArgument,
+                "({n}, {m})"
+            );
+            assert_eq!(
+                err.message, "graph too large for graph.csr layout 1",
+                "({n}, {m})"
+            );
+            assert!(!polled.get(), "({n}, {m}): checked before the first poll");
+            assert!(CsrBuild::from_source(&src).is_err());
+        }
+    }
+
+    /// The cancellable build equals the plain one, polls `3 + 2 p(n) + 2 p(m)` times,
+    /// and gives up at whichever poll first returns `true`, including inside the
+    /// per-edge passes (so a hub node's long list is interruptible).
+    #[test]
+    fn cancellable_build_polls_periodically_and_stops_at_the_first_true() {
+        const N: usize = crate::CANCEL_CHECK_EVERY + 17;
+        const M: usize = 2 * crate::CANCEL_CHECK_EVERY + 5;
+        let ids: Vec<String> = (0..N).map(|i| format!("n{i:06}")).collect();
+        let nodes: Vec<Node> = ids.iter().map(|id| node(id, true)).collect();
+        // A hub: every edge leaves node 0; one dangling endpoint.
+        let mut edges: Vec<Edge> = (0..M)
+            .map(|j| edge(&format!("e{j:06}"), &ids[0], &ids[j % N], j % 3 != 0))
+            .collect();
+        edges[M - 1].dst = "ghost".into();
+        let src = SliceSource {
+            nodes: &nodes,
+            edges: &edges,
+        };
+        let plain = CsrBuild::from_source(&src).unwrap();
+        let p = |k: usize| k.saturating_sub(1) / crate::CANCEL_CHECK_EVERY;
+        let total = 3 + 2 * p(N) + 2 * p(M);
+        let calls = std::cell::Cell::new(0usize);
+        let built = CsrBuild::from_source_unless(&src, &|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .unwrap()
+        .expect("never cancelled");
+        assert_eq!(built, plain);
+        assert_eq!(built.dangling, vec!["ghost"]);
+        assert_eq!(calls.get(), total);
+        assert_eq!(total, 3 + 2 + 4);
+        for cancel_at in 1..=total {
+            let calls = std::cell::Cell::new(0usize);
+            let got = CsrBuild::from_source_unless(&src, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() >= cancel_at
+            })
+            .unwrap();
+            assert!(got.is_none(), "cancel at poll {cancel_at} of {total}");
+            assert_eq!(calls.get(), cancel_at, "stops at the first `true`");
+        }
+    }
+
     fn identity() -> CsrIdentity<'static> {
         CsrIdentity {
             graph_version: 42,
@@ -1322,7 +1588,10 @@ mod tests {
     #[test]
     fn the_builder_follows_the_csr_rule() {
         let (nodes, edges) = sample();
-        let src = SliceSource { nodes: &nodes, edges: &edges };
+        let src = SliceSource {
+            nodes: &nodes,
+            edges: &edges,
+        };
         let build = CsrBuild::from_source(&src).unwrap();
         // Only e4 (c -> a) and e5 (a -> a) are active between active nodes.
         assert_eq!(build.out_offsets, vec![0, 1, 1, 2]);
@@ -1336,7 +1605,10 @@ mod tests {
     #[test]
     fn the_writer_places_every_field_exactly() {
         let (nodes, edges) = sample();
-        let src = SliceSource { nodes: &nodes, edges: &edges };
+        let src = SliceSource {
+            nodes: &nodes,
+            edges: &edges,
+        };
         let bytes = write_csr(&CsrBuild::from_source(&src).unwrap(), &identity()).unwrap();
         assert_eq!(&bytes[0..8], b"EHGRCSR\0");
         assert_eq!(&bytes[12..16], &[4, 3, 2, 1]);
@@ -1364,7 +1636,10 @@ mod tests {
     #[test]
     fn write_csr_refuses_inconsistent_builds_without_panicking() {
         let (nodes, edges) = sample();
-        let src = SliceSource { nodes: &nodes, edges: &edges };
+        let src = SliceSource {
+            nodes: &nodes,
+            edges: &edges,
+        };
         let good = CsrBuild::from_source(&src).unwrap();
         good.check().unwrap();
         let long = "z".repeat(1 << 16);
@@ -1383,16 +1658,27 @@ mod tests {
             }),
             ("in_offsets long", |b| b.in_offsets.push(2)),
             ("out_edges longer than in_edges", |b| b.out_edges.push(0)),
-            ("in_edges longer than out_edges", |b| b.in_edges.extend([0; 100])),
+            ("in_edges longer than out_edges", |b| {
+                b.in_edges.extend([0; 100])
+            }),
             ("edge_count huge", |b| b.edge_count = u32::MAX),
             ("node_count huge", |b| b.node_count = u32::MAX),
         ];
         for (what, mutate) in cases {
             let mut bad = good.clone();
             mutate(&mut bad);
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_csr(&bad, &identity())));
-            let err = out.unwrap_or_else(|_| panic!("{what}: write_csr panicked")).unwrap_err();
-            assert_eq!(err.code, ehgraph_core::ErrorCode::InvalidArgument, "{what}: {}", err.message);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_csr(&bad, &identity())
+            }));
+            let err = out
+                .unwrap_or_else(|_| panic!("{what}: write_csr panicked"))
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ehgraph_core::ErrorCode::InvalidArgument,
+                "{what}: {}",
+                err.message
+            );
         }
         // Values are not the writer's business: a shape-consistent build with broken
         // values serializes (the reader's Full validation refuses it).
@@ -1412,7 +1698,16 @@ mod tests {
     fn snapshot_ids_follow_the_grammar() {
         assert_eq!(snapshot_id_parts("snap-0-1"), Some((0, 1)));
         assert_eq!(snapshot_id_parts("snap-42-7"), Some((42, 7)));
-        for bad in ["snap-01-1", "snap-1-0", "snap-1-01", "snap--1", "snap-1-", "snapx-1-1", "snap-1-1-1", "snap-+1-1"] {
+        for bad in [
+            "snap-01-1",
+            "snap-1-0",
+            "snap-1-01",
+            "snap--1",
+            "snap-1-",
+            "snapx-1-1",
+            "snap-1-1-1",
+            "snap-+1-1",
+        ] {
             assert_eq!(snapshot_id_parts(bad), None, "{bad}");
         }
         assert_eq!(snapshot_id_parts("snap-18446744073709551616-1"), None);

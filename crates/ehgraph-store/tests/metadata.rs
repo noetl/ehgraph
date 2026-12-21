@@ -30,20 +30,45 @@ fn a_v3_snapshot_writes_the_flat_csr_block_in_meta_and_manifest() {
     let csr = meta["csr"].as_object().unwrap();
     let keys: Vec<&str> = csr.keys().map(String::as_str).collect();
     assert_eq!(
-        keys.iter().copied().collect::<std::collections::BTreeSet<_>>(),
-        ["bytes", "csr_digest", "digest_alg", "edges_digest", "layout", "nodes_digest"].into_iter().collect()
+        keys.iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            "bytes",
+            "csr_digest",
+            "digest_alg",
+            "edges_digest",
+            "layout",
+            "nodes_digest"
+        ]
+        .into_iter()
+        .collect()
     );
     assert_eq!(csr["layout"], Value::from(1));
     assert_eq!(csr["digest_alg"], Value::from(CSR_DIGEST_ALG));
-    for (key, file) in [("csr_digest", "graph.csr"), ("nodes_digest", "nodes.arrow"), ("edges_digest", "edges.arrow")] {
+    for (key, file) in [
+        ("csr_digest", "graph.csr"),
+        ("nodes_digest", "nodes.arrow"),
+        ("edges_digest", "edges.arrow"),
+    ] {
         let want = hex(&fsverity_digest(&fs::read(sdir.join(file)).unwrap()));
         assert_eq!(csr[key], Value::from(want.clone()), "{key}");
         assert_eq!(want.len(), 64);
-        assert!(want.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(want
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
-    assert_eq!(csr["bytes"], Value::from(fs::metadata(sdir.join("graph.csr")).unwrap().len()));
-    let arrow = fs::metadata(sdir.join("nodes.arrow")).unwrap().len() + fs::metadata(sdir.join("edges.arrow")).unwrap().len();
-    assert_eq!(meta["bytes"], Value::from(arrow), "bytes keeps its meaning: Arrow only");
+    assert_eq!(
+        csr["bytes"],
+        Value::from(fs::metadata(sdir.join("graph.csr")).unwrap().len())
+    );
+    let arrow = fs::metadata(sdir.join("nodes.arrow")).unwrap().len()
+        + fs::metadata(sdir.join("edges.arrow")).unwrap().len();
+    assert_eq!(
+        meta["bytes"],
+        Value::from(arrow),
+        "bytes keeps its meaning: Arrow only"
+    );
     let manifest = json(&manifest_path(dir.path()));
     assert_eq!(manifest["snapshots"][0]["csr"], meta["csr"]);
     assert!(manifest["snapshots"][0].get("namespace").is_none());
@@ -65,7 +90,11 @@ fn the_manifest_returns_to_format_2_when_retention_drops_the_last_csr_snapshot()
         let head = populate(&store, 12);
         store.compact(NS, head, 1).unwrap();
     }
-    assert_eq!(manifest_format(dir.path()), 3, "the compaction floor snapshot is v3");
+    assert_eq!(
+        manifest_format(dir.path()),
+        3,
+        "the compaction floor snapshot is v3"
+    );
     // Turn the floor into a v2 snapshot (as left by a format-2 build, O10).
     let manifest = json(&manifest_path(dir.path()));
     let floor = manifest["floor_snapshot"].as_str().unwrap().to_string();
@@ -90,25 +119,40 @@ fn the_writer_refuses_oversized_or_too_deep_metadata_before_writing() {
     let store = Store::open(c).unwrap();
     write(&store, (0..3).map(node_input).collect(), vec![], 1);
     let before_manifest = fs::read(manifest_path(dir.path())).ok();
-    let before_dirs = fs::read_dir(ns_dir(dir.path()).join("snapshots")).map(|d| d.count()).unwrap_or(0);
+    let before_dirs = fs::read_dir(ns_dir(dir.path()).join("snapshots"))
+        .map(|d| d.count())
+        .unwrap_or(0);
     let big = Scope::Filter {
         type_name: Some("T".repeat(MIN_SNAPSHOT_META_BYTES as usize)),
         props: BTreeMap::new(),
     };
     let err = store.create_snapshot(NS, &big).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument, "{}", err.message);
-    assert!(err.message.contains("above max_snapshot_meta_bytes"), "{}", err.message);
+    assert!(
+        err.message.contains("above max_snapshot_meta_bytes"),
+        "{}",
+        err.message
+    );
     let mut nested = PropValue::Int(0);
     for _ in 0..130 {
         nested = PropValue::List(vec![nested]);
     }
     let mut props = BTreeMap::new();
     props.insert("p".to_string(), PropPredicate::Eq(nested));
-    let deep = Scope::Filter { type_name: None, props };
+    let deep = Scope::Filter {
+        type_name: None,
+        props,
+    };
     let err = store.create_snapshot(NS, &deep).unwrap_err();
     assert!(err.message.contains("nested too deeply"), "{}", err.message);
-    assert_eq!(fs::read(manifest_path(dir.path())).ok(), before_manifest, "manifest unchanged");
-    let after_dirs = fs::read_dir(ns_dir(dir.path()).join("snapshots")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(
+        fs::read(manifest_path(dir.path())).ok(),
+        before_manifest,
+        "manifest unchanged"
+    );
+    let after_dirs = fs::read_dir(ns_dir(dir.path()).join("snapshots"))
+        .map(|d| d.count())
+        .unwrap_or(0);
     assert_eq!(before_dirs, after_dirs, "no snapshot files written");
     // A small scope still snapshots.
     store.create_snapshot(NS, &Scope::Full).unwrap();
@@ -120,8 +164,15 @@ fn max_snapshot_meta_bytes_outside_its_range_is_rejected_at_open() {
         let dir = tempfile::tempdir().unwrap();
         let mut c: StoreConfig = cfg(dir.path());
         c.max_snapshot_meta_bytes = bad;
-        let Err(err) = Store::open(c) else { panic!("{bad} accepted") };
-        assert_eq!(err.code, ErrorCode::InvalidArgument, "{bad}: {}", err.message);
+        let Err(err) = Store::open(c) else {
+            panic!("{bad} accepted")
+        };
+        assert_eq!(
+            err.code,
+            ErrorCode::InvalidArgument,
+            "{bad}: {}",
+            err.message
+        );
     }
     assert_eq!(DEFAULT_SNAPSHOT_META_BYTES, 1 << 20);
 }
@@ -160,9 +211,12 @@ fn full_must_equal_scope_full_in_meta_and_format_3_manifests() {
     edit_json(&manifest_path(dir.path()), |m| {
         m["snapshots"][0]["scope"] = serde_json::json!({"kind": "khop", "seeds": ["x"], "k": 1});
     });
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &opts()).unwrap_err();
+    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &opts())
+        .unwrap_err();
     assert!(err.message.contains("damaged"), "{}", err.message);
-    let Err(err) = Store::open(cfg(dir.path())) else { panic!("writable open accepted it") };
+    let Err(err) = Store::open(cfg(dir.path())) else {
+        panic!("writable open accepted it")
+    };
     assert!(err.message.contains("damaged"), "{}", err.message);
 }
 
@@ -172,9 +226,13 @@ fn a_csr_block_in_a_format_2_manifest_is_refused() {
     let (store, _id) = store_with_snapshot(dir.path());
     drop(store);
     edit_json(&manifest_path(dir.path()), |m| m["format"] = Value::from(2));
-    let Err(err) = Store::open(cfg(dir.path())) else { panic!("accepted") };
+    let Err(err) = Store::open(cfg(dir.path())) else {
+        panic!("accepted")
+    };
     assert!(err.message.contains("csr"), "{}", err.message);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts()).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts())
+            .unwrap_err();
     assert!(err.message.contains("csr"), "{}", err.message);
 }
 
@@ -234,12 +292,24 @@ fn manifests_with_unsupported_csr_metadata_are_refused_by_both_readers() {
             panic!("Store::open accepted csr {field} = {value}");
         };
         assert_eq!(err.code, ErrorCode::Unavailable, "{}", err.message);
-        assert!(err.message.contains("unsupported csr"), "{field}: {}", err.message);
+        assert!(
+            err.message.contains("unsupported csr"),
+            "{field}: {}",
+            err.message
+        );
         // Streaming read-only path (data-dir mode), with either selector.
-        for selector in [SnapshotSelector::Id(id.clone()), SnapshotSelector::LatestFull] {
-            let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, selector, &opts()).unwrap_err();
+        for selector in [
+            SnapshotSelector::Id(id.clone()),
+            SnapshotSelector::LatestFull,
+        ] {
+            let err =
+                SnapshotFiles::open_in_data_dir(dir.path(), NS, selector, &opts()).unwrap_err();
             assert_eq!(err.code, ErrorCode::Unavailable, "{}", err.message);
-            assert!(err.message.contains("unsupported csr"), "{field}: {}", err.message);
+            assert!(
+                err.message.contains("unsupported csr"),
+                "{field}: {}",
+                err.message
+            );
         }
     }
 }

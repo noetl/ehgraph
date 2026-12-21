@@ -33,7 +33,10 @@ fn a_v3_backup_plan_ships_graph_csr_and_the_durable_manifest_bytes() {
     let rel = rel_paths(&ns.files);
     let snap = format!("namespaces/{NS}/snapshots/{id}");
     for leaf in ["nodes.arrow", "edges.arrow", "graph.csr", "meta.json"] {
-        assert!(rel.contains(&format!("{snap}/{leaf}")), "{leaf} missing from {rel:?}");
+        assert!(
+            rel.contains(&format!("{snap}/{leaf}")),
+            "{leaf} missing from {rel:?}"
+        );
     }
     // Every leaf exists; the manifest is shipped from the captured bytes, not a path.
     for (src, _) in &ns.files {
@@ -44,7 +47,10 @@ fn a_v3_backup_plan_ships_graph_csr_and_the_durable_manifest_bytes() {
         ns.manifest_relative.to_string_lossy().replace('\\', "/"),
         format!("namespaces/{NS}/manifest.json")
     );
-    assert_eq!(ns.manifest_json, fs::read(manifest_path(dir.path())).unwrap());
+    assert_eq!(
+        ns.manifest_json,
+        fs::read(manifest_path(dir.path())).unwrap()
+    );
     assert_eq!(ns.manifest_format, 3);
     assert_eq!(prepared.plan.max_manifest_format(), 3);
 
@@ -60,7 +66,12 @@ fn a_v3_backup_plan_ships_graph_csr_and_the_durable_manifest_bytes() {
         .map(|p| p["last_version"].as_u64().unwrap())
         .max()
         .unwrap_or(0)
-        .max(manifest.get("floor_version").and_then(Value::as_u64).unwrap_or(0));
+        .max(
+            manifest
+                .get("floor_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
     assert_eq!(ns.sealed_version, cover);
     assert_eq!(head["sealed_version"].as_u64(), Some(cover));
     assert_eq!(head["graph_version"].as_u64(), Some(cover));
@@ -102,8 +113,16 @@ fn a_plan_is_refused_when_the_durable_manifest_differs_from_memory() {
         Err(err) => err,
     };
     assert_eq!(err.code, ErrorCode::Unavailable, "{}", err.message);
-    assert!(err.message.contains("differs from durable manifest.json"), "{}", err.message);
-    assert_eq!(store.testing_backup_pins(), 0, "a refused plan leaves no pin");
+    assert!(
+        err.message.contains("differs from durable manifest.json"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        store.testing_backup_pins(),
+        0,
+        "a refused plan leaves no pin"
+    );
     // Whitespace alone is not a divergence (decoded-value equality), and the shipped
     // bytes are exactly the file's.
     let mut spaced = original.clone();
@@ -124,23 +143,44 @@ fn retired_snapshots_wait_for_the_last_backup_pin() {
     let a = store.prepare_backup().unwrap();
     let b = store.prepare_backup().unwrap();
     assert_eq!(store.testing_backup_pins(), 2);
-    let planned: Vec<PathBuf> = a.plan.namespaces[0].files.iter().map(|(src, _)| src.clone()).collect();
+    let planned: Vec<PathBuf> = a.plan.namespaces[0]
+        .files
+        .iter()
+        .map(|(src, _)| src.clone())
+        .collect();
 
     write(&store, vec![node_input(100)], vec![], 30);
     let second = store.create_snapshot(NS, &Scope::Full).unwrap().snapshot_id;
     assert_ne!(first, second);
     // Retired from the manifest, but kept on disk while any pin is held.
     let listed = json(&manifest_path(dir.path()));
-    assert!(!listed["snapshots"].as_array().unwrap().iter().any(|s| s["snapshot_id"] == first.as_str()));
+    assert!(!listed["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["snapshot_id"] == first.as_str()));
     assert!(snap_dir(dir.path(), &first).is_dir());
-    assert_eq!(store.testing_deferred_removals(), vec![snap_dir(dir.path(), &first)]);
+    assert_eq!(
+        store.testing_deferred_removals(),
+        vec![snap_dir(dir.path(), &first)]
+    );
     for src in &planned {
-        assert!(src.exists(), "planned leaf {} deleted under a pin", src.display());
+        assert!(
+            src.exists(),
+            "planned leaf {} deleted under a pin",
+            src.display()
+        );
     }
     drop(a);
-    assert!(snap_dir(dir.path(), &first).is_dir(), "dropped before the last pin");
+    assert!(
+        snap_dir(dir.path(), &first).is_dir(),
+        "dropped before the last pin"
+    );
     drop(b);
-    assert!(!snap_dir(dir.path(), &first).exists(), "kept after the last pin");
+    assert!(
+        !snap_dir(dir.path(), &first).exists(),
+        "kept after the last pin"
+    );
     assert!(store.testing_deferred_removals().is_empty());
     assert_eq!(store.testing_backup_pins(), 0);
 
@@ -172,7 +212,10 @@ fn compacted_parts_wait_for_the_last_backup_pin() {
     for part in &parts {
         assert!(part.exists(), "{} deleted under a pin", part.display());
     }
-    assert_eq!(store.testing_deferred_removals().len() as u64, report.dropped_parts);
+    assert_eq!(
+        store.testing_deferred_removals().len() as u64,
+        report.dropped_parts
+    );
     drop(pin);
     let gone = parts.iter().filter(|p| !p.exists()).count() as u64;
     assert_eq!(gone, report.dropped_parts);

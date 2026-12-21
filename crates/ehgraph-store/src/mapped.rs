@@ -196,7 +196,11 @@ impl HeapFile {
                 "{what} is damaged: it grew past its {len} bytes while it was read"
             )));
         }
-        Ok(Self { words, len, hold: None })
+        Ok(Self {
+            words,
+            len,
+            hold: None,
+        })
     }
 
     /// An owned copy of `bytes` (the writer's in-memory validation and tests).
@@ -246,7 +250,12 @@ pub struct MappedFile {
 impl MappedFile {
     /// Map `file` (already validated by `pread`, 5.2 steps 6-7). A zero-length file
     /// cannot be mapped and is exposed as an empty slice.
-    pub(crate) fn map(file: &File, len: usize, proof: MapProof, hold: Arc<Reservation>) -> Result<Self, EhError> {
+    pub(crate) fn map(
+        file: &File,
+        len: usize,
+        proof: MapProof,
+        hold: Arc<Reservation>,
+    ) -> Result<Self, EhError> {
         let _ = proof;
         // SAFETY: `memmap2::Mmap::map` is unsound only if the file's contents change
         // while mapped. A `MapProof` exists only when (a) fs-verity was proven on this
@@ -258,7 +267,9 @@ impl MappedFile {
         let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
             .map_err(|err| EhError::unavailable(format!("could not map a snapshot file: {err}")))?;
         if map.len() != len {
-            return Err(EhError::unavailable("a snapshot file changed size while mapped"));
+            return Err(EhError::unavailable(
+                "a snapshot file changed size while mapped",
+            ));
         }
         Ok(Self { map, hold })
     }
@@ -337,7 +348,10 @@ mod tests {
             let heap = HeapFile::read_from(&file, len, "f").unwrap();
             assert_eq!(heap.bytes(), &data[..]);
             assert_eq!(heap.bytes().as_ptr() as usize % 8, 0);
-            assert_eq!(HeapFile::reserved_len(len as u64), 8 * (len as u64).div_ceil(8));
+            assert_eq!(
+                HeapFile::reserved_len(len as u64),
+                8 * (len as u64).div_ceil(8)
+            );
             // A short read and a grown file are both damage.
             assert!(HeapFile::read_from(&file, len + 1, "f").is_err());
             if len > 0 {

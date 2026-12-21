@@ -11,8 +11,8 @@ use common::*;
 use ehgraph_core::{ErrorCode, Scope};
 use ehgraph_store::csr::full_scratch_bytes;
 use ehgraph_store::{
-    CsrPolicy, ExpectedSnapshot, MetadataAdmission, OpenKind, ReadOnlyBudget, ReadOnlyOptions,
-    RebuildReason, SnapshotBacking, SnapshotFiles, SnapshotSelector, VerifyLevel,
+    CsrPolicy, ExpectedSnapshot, LegacyAdmission, MetadataAdmission, OpenKind, ReadOnlyBudget,
+    ReadOnlyOptions, RebuildReason, SnapshotBacking, SnapshotFiles, SnapshotSelector, VerifyLevel,
 };
 
 fn with_budget(budget: Arc<ReadOnlyBudget>) -> ReadOnlyOptions {
@@ -33,20 +33,32 @@ fn opens_reserve_before_reading_and_release_on_drop_and_failure() {
     let sdir = snap_dir(dir.path(), &id);
     let budget = ReadOnlyBudget::new(None, Some(64 << 20), 4);
     let o = with_budget(budget.clone());
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).unwrap();
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+            .unwrap();
     // Heap images are reserved rounded to 8 bytes; decoded metadata on top.
     assert!(budget.owned_in_use() >= heap_need(&sdir));
     assert_eq!(budget.owned_in_use(), snap.owned_bytes());
-    let second = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).unwrap();
-    assert_eq!(budget.owned_in_use(), snap.owned_bytes() + second.owned_bytes());
+    let second =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+            .unwrap();
+    assert_eq!(
+        budget.owned_in_use(),
+        snap.owned_bytes() + second.owned_bytes()
+    );
     drop(snap);
     drop(second);
     assert_eq!(budget.owned_in_use(), 0, "released on last drop");
 
     // A cap below the heap images refuses before reading, and releases everything.
     let tight = ReadOnlyBudget::new(None, Some(heap_need(&sdir) / 2), 4);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &with_budget(tight.clone()))
-        .unwrap_err();
+    let err = SnapshotFiles::open_in_data_dir(
+        dir.path(),
+        NS,
+        SnapshotSelector::Id(id.clone()),
+        &with_budget(tight.clone()),
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{}", err.message);
     assert_eq!(tight.owned_in_use(), 0);
 
@@ -59,7 +71,8 @@ fn opens_reserve_before_reading_and_release_on_drop_and_failure() {
         snapshot_id: None,
         digests: None,
     };
-    let err = SnapshotFiles::open_dir_mapped(token, &expect, &with_budget(mapped.clone())).unwrap_err();
+    let err =
+        SnapshotFiles::open_dir_mapped(token, &expect, &with_budget(mapped.clone())).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded);
     assert_eq!((mapped.mapped_in_use(), mapped.owned_in_use()), (0, 0));
 }
@@ -73,7 +86,8 @@ fn full_scratch_and_transient_buffers_are_reserved() {
     // covers the heap images plus the fixed transient buffers (1 MiB+).
     let opens = |cap: u64| {
         let o = with_budget(ReadOnlyBudget::new(None, Some(cap), 4));
-        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).is_ok()
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+            .is_ok()
     };
     let (mut lo, mut hi) = (0u64, 64 << 20);
     while lo + 1 < hi {
@@ -84,7 +98,10 @@ fn full_scratch_and_transient_buffers_are_reserved() {
             lo = mid;
         }
     }
-    assert!(hi >= heap_need(&sdir) + (1 << 20) + full_scratch_bytes(0), "minimum cap {hi}");
+    assert!(
+        hi >= heap_need(&sdir) + (1 << 20) + full_scratch_bytes(0),
+        "minimum cap {hi}"
+    );
 }
 
 #[test]
@@ -106,11 +123,16 @@ fn meta_json_admission_is_a_budget_refusal_not_damage() {
     let err = SnapshotFiles::open_dir(&sdir, &expect, &o).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{}", err.message);
     assert!(err.message.contains("max_meta_bytes"), "{}", err.message);
-    o.metadata = MetadataAdmission { max_meta_bytes: None };
+    o.metadata = MetadataAdmission {
+        max_meta_bytes: None,
+    };
     SnapshotFiles::open_dir(&sdir, &expect, &o).unwrap();
     // In data-dir mode the manifest entry is admitted the same way.
-    o.metadata = MetadataAdmission { max_meta_bytes: Some(64) };
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
+    o.metadata = MetadataAdmission {
+        max_meta_bytes: Some(64),
+    };
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id), &o).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{}", err.message);
 }
 
@@ -132,8 +154,17 @@ fn a_large_valid_v2_manifest_opens_with_default_options() {
     }
     put_json(&manifest_path(dir.path()), &manifest);
     let budget = ReadOnlyBudget::new(None, Some(32 << 20), 4);
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &with_budget(budget.clone())).unwrap();
-    assert!(matches!(snap.kind(), ehgraph_store::OpenKind::ArrowRebuild { .. }));
+    let snap = SnapshotFiles::open_in_data_dir(
+        dir.path(),
+        NS,
+        SnapshotSelector::LatestFull,
+        &with_budget(budget.clone()),
+    )
+    .unwrap();
+    assert!(matches!(
+        snap.kind(),
+        ehgraph_store::OpenKind::ArrowRebuild { .. }
+    ));
     drop(snap);
     assert_eq!(budget.owned_in_use(), 0);
 }
@@ -144,13 +175,20 @@ fn legacy_admission_refuses_before_decoding_and_underreported_sizes_are_damage()
     let (_store, id) = store_with_snapshot(dir.path());
     make_v2(dir.path(), &id);
     let sdir = snap_dir(dir.path(), &id);
-    let arrow = fs::metadata(sdir.join("nodes.arrow")).unwrap().len() + fs::metadata(sdir.join("edges.arrow")).unwrap().len();
+    let arrow = fs::metadata(sdir.join("nodes.arrow")).unwrap().len()
+        + fs::metadata(sdir.join("edges.arrow")).unwrap().len();
     // factor x sum does not fit: refused before reading (by the heuristic admission
     // itself, not by an earlier metadata step).
     let cap = arrow * 2 + (1 << 20);
     let factor = u32::try_from(cap / arrow + 2).unwrap();
     let budget = ReadOnlyBudget::new(None, Some(cap), factor);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &with_budget(budget.clone())).unwrap_err();
+    let err = SnapshotFiles::open_in_data_dir(
+        dir.path(),
+        NS,
+        SnapshotSelector::LatestFull,
+        &with_budget(budget.clone()),
+    )
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{}", err.message);
     assert!(err.message.contains("heuristic"), "{}", err.message);
     assert_eq!(budget.owned_in_use(), 0);
@@ -163,7 +201,9 @@ fn legacy_admission_refuses_before_decoding_and_underreported_sizes_are_damage()
     let mut manifest = json(&manifest_path(dir.path()));
     manifest["snapshots"][0]["bytes"] = serde_json::Value::from(arrow - 10);
     put_json(&manifest_path(dir.path()), &manifest);
-    let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts()).unwrap_err();
+    let err =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts())
+            .unwrap_err();
     assert!(err.message.contains("damaged"), "{}", err.message);
 }
 
@@ -193,30 +233,56 @@ fn a_backing_clone_keeps_the_budget_reserved_until_it_drops() {
     let o = with_budget(budget.clone());
 
     // v3: Views (Heap here; Mapped only under fs-verity).
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o).unwrap();
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), &o)
+            .unwrap();
     let held = budget.owned_in_use();
     assert!(held > 0);
     let backing = snap.backing().clone();
     assert!(Arc::ptr_eq(backing.reservation(), snap.reservation()));
     drop(snap);
-    assert_eq!(budget.owned_in_use(), held, "the backing clone still holds the reservation");
+    assert_eq!(
+        budget.owned_in_use(),
+        held,
+        "the backing clone still holds the reservation"
+    );
     let views = match backing.clone() {
         SnapshotBacking::Heap(views) | SnapshotBacking::Mapped(views) => views,
         SnapshotBacking::LegacyOwned { .. } => panic!("a v3 open is not LegacyOwned"),
     };
     drop(backing);
-    assert_eq!(budget.owned_in_use(), held, "the views clone still holds the reservation");
+    assert_eq!(
+        budget.owned_in_use(),
+        held,
+        "the views clone still holds the reservation"
+    );
     drop(views);
-    assert_eq!(budget.owned_in_use(), 0, "released with the last views clone");
+    assert_eq!(
+        budget.owned_in_use(),
+        0,
+        "released with the last views clone"
+    );
 
     // v2: LegacyOwned.
     make_v2(dir.path(), &id);
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot }));
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
+    assert!(matches!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    ));
     let held = budget.owned_in_use();
     assert!(held > 0);
     let backing = snap.backing().clone();
-    assert!(matches!(backing, SnapshotBacking::LegacyOwned { .. }));
+    assert!(matches!(
+        backing,
+        SnapshotBacking::LegacyOwned {
+            admission: LegacyAdmission::Soft,
+            ..
+        }
+    ));
     assert!(Arc::ptr_eq(backing.reservation(), snap.reservation()));
     drop(snap);
     assert_eq!(budget.owned_in_use(), held);
@@ -243,18 +309,38 @@ fn long_tokens_and_deep_nesting_in_the_manifest_are_budget_refusals() {
     let deep = format!("{}{}", "[".repeat(5_000_000), "]".repeat(5_000_000));
     type Edit<'a> = Box<dyn Fn(&str) -> String + 'a>;
     let edits: Vec<(&str, Edit<'_>)> = vec![
-        ("escaped key", Box::new(|t: &str| t.replacen('{', &format!("{{\"{long}\":1,"), 1))),
-        ("string marker", Box::new(|t: &str| {
-            let v: serde_json::Value = serde_json::from_str(t).unwrap();
-            let f = v["format"].as_u64().unwrap();
-            t.replacen(&format!("\"format\":{f}"), &format!("\"format\":\"{long}\""), 1)
-        })),
-        ("version string", Box::new(|t: &str| {
-            let v: serde_json::Value = serde_json::from_str(t).unwrap();
-            let n = v["version"].as_u64().unwrap();
-            t.replacen(&format!("\"version\":{n}"), &format!("\"version\":\"{long}\""), 1)
-        })),
-        ("deep parts", Box::new(|t: &str| t.replacen("\"parts\":[", &format!("\"parts\":[{deep},"), 1))),
+        (
+            "escaped key",
+            Box::new(|t: &str| t.replacen('{', &format!("{{\"{long}\":1,"), 1)),
+        ),
+        (
+            "string marker",
+            Box::new(|t: &str| {
+                let v: serde_json::Value = serde_json::from_str(t).unwrap();
+                let f = v["format"].as_u64().unwrap();
+                t.replacen(
+                    &format!("\"format\":{f}"),
+                    &format!("\"format\":\"{long}\""),
+                    1,
+                )
+            }),
+        ),
+        (
+            "version string",
+            Box::new(|t: &str| {
+                let v: serde_json::Value = serde_json::from_str(t).unwrap();
+                let n = v["version"].as_u64().unwrap();
+                t.replacen(
+                    &format!("\"version\":{n}"),
+                    &format!("\"version\":\"{long}\""),
+                    1,
+                )
+            }),
+        ),
+        (
+            "deep parts",
+            Box::new(|t: &str| t.replacen("\"parts\":[", &format!("\"parts\":[{deep},"), 1)),
+        ),
     ];
     for (what, edit) in &edits {
         let dir = tempfile::tempdir().unwrap();
@@ -265,18 +351,38 @@ fn long_tokens_and_deep_nesting_in_the_manifest_are_budget_refusals() {
         fs::write(manifest_path(dir.path()), &compact).unwrap();
         // The untampered manifest opens under both settings.
         let mut limited = with_budget(ReadOnlyBudget::new(None, Some(CAP), 4));
-        limited.metadata = MetadataAdmission { max_meta_bytes: Some(64 << 10) };
+        limited.metadata = MetadataAdmission {
+            max_meta_bytes: Some(64 << 10),
+        };
         let mut unlimited = with_budget(ReadOnlyBudget::new(None, Some(CAP), 4));
-        unlimited.metadata = MetadataAdmission { max_meta_bytes: None };
+        unlimited.metadata = MetadataAdmission {
+            max_meta_bytes: None,
+        };
         for o in [&limited, &unlimited] {
-            SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), o).unwrap();
+            SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), o)
+                .unwrap();
             assert_eq!(o.budget.owned_in_use(), 0);
         }
         tamper_manifest(dir.path(), |t| edit(t));
-        assert_ne!(fs::read_to_string(manifest_path(dir.path())).unwrap(), compact, "{what}: edit applied");
+        assert_ne!(
+            fs::read_to_string(manifest_path(dir.path())).unwrap(),
+            compact,
+            "{what}: edit applied"
+        );
         for (mode, o) in [("max_meta_bytes", &limited), ("owned cap", &unlimited)] {
-            let err = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), o).unwrap_err();
-            assert_eq!(err.code, ErrorCode::MemoryBudgetExceeded, "{what} / {mode}: {}", err.message);
+            let err = SnapshotFiles::open_in_data_dir(
+                dir.path(),
+                NS,
+                SnapshotSelector::Id(id.clone()),
+                o,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::MemoryBudgetExceeded,
+                "{what} / {mode}: {}",
+                err.message
+            );
             assert_eq!(o.budget.owned_in_use(), 0, "{what} / {mode}");
         }
     }
@@ -304,9 +410,17 @@ fn a_large_valid_v2_manifest_opens_without_meta_admission_under_a_small_cap() {
     assert!(fs::metadata(manifest_path(dir.path())).unwrap().len() > CAP);
     let budget = ReadOnlyBudget::new(None, Some(CAP), 4);
     let mut o = with_budget(budget.clone());
-    o.metadata = MetadataAdmission { max_meta_bytes: None };
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot }));
+    o.metadata = MetadataAdmission {
+        max_meta_bytes: None,
+    };
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
+    assert!(matches!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    ));
     drop(snap);
     assert_eq!(budget.owned_in_use(), 0);
 }
@@ -330,14 +444,32 @@ fn the_v3_arrow_fallback_is_hard_budgeted() {
         o.csr = CsrPolicy::FallbackToArrow;
         o
     };
-    let open = |o: &ReadOnlyOptions| SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), o);
+    let open = |o: &ReadOnlyOptions| {
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::Id(id.clone()), o)
+    };
     let snap = open(&o(64 << 20)).unwrap();
     assert!(
-        matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::CsrRefused(_) }),
+        matches!(
+            snap.kind(),
+            OpenKind::ArrowRebuild {
+                reason: RebuildReason::CsrRefused(_)
+            }
+        ),
         "{:?}",
         snap.kind()
     );
-    assert!(matches!(snap.backing(), SnapshotBacking::LegacyOwned { .. }));
+    // Hard admission, and the exact retained row charge travels with the rows.
+    let SnapshotBacking::LegacyOwned {
+        admission,
+        rows_charged,
+        ..
+    } = snap.backing()
+    else {
+        panic!("the fallback is LegacyOwned")
+    };
+    assert_eq!(*admission, LegacyAdmission::Hard);
+    assert!(*rows_charged > 0);
+    assert!(*rows_charged <= snap.reservation().owned());
     drop(snap);
     let need = min_cap(64 << 20, |cap| open(&o(cap)).is_ok());
     let below = o(need - 1);
@@ -356,5 +488,8 @@ fn structural_reserves_no_validation_scratch() {
     let _ = (Scope::Full, VerifyLevel::Structural);
     assert_eq!(full_scratch_bytes(0), 0);
     assert_eq!(full_scratch_bytes(64), 8);
-    assert_eq!(full_scratch_bytes(u64::from(u32::MAX)), (u64::from(u32::MAX)).div_ceil(64) * 8);
+    assert_eq!(
+        full_scratch_bytes(u64::from(u32::MAX)),
+        (u64::from(u32::MAX)).div_ceil(64) * 8
+    );
 }

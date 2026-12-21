@@ -230,7 +230,45 @@ fn random_commit(store: &Store, rng: &mut Rng, ts: i64, allow_reactivation: bool
 }
 
 fn cloned_nodes(g: &SessionGraph) -> Vec<Node> {
-    g.nodes().cloned().collect()
+    g.nodes()
+        .map(|n| n.and_then(|n| n.to_node()))
+        .collect::<Result<_, _>>()
+        .expect("node scan")
+}
+
+fn cloned_edges(g: &SessionGraph) -> Vec<Edge> {
+    g.edges()
+        .map(|e| e.and_then(|e| e.to_edge()))
+        .collect::<Result<_, _>>()
+        .expect("edge scan")
+}
+
+fn node_of(g: &SessionGraph, id: &str) -> Option<Node> {
+    g.node(id)
+        .expect("node lookup")
+        .map(|n| n.to_node().expect("node row"))
+}
+
+fn edge_of(g: &SessionGraph, id: &str) -> Option<Edge> {
+    g.edge(id)
+        .expect("edge lookup")
+        .map(|e| e.to_edge().expect("edge row"))
+}
+
+fn out_of(g: &SessionGraph, id: &str) -> Vec<Edge> {
+    g.out_edges(id)
+        .expect("out_edges")
+        .into_iter()
+        .map(|e| e.to_edge().expect("edge row"))
+        .collect()
+}
+
+fn in_of(g: &SessionGraph, id: &str) -> Vec<Edge> {
+    g.in_edges(id)
+        .expect("in_edges")
+        .into_iter()
+        .map(|e| e.to_edge().expect("edge row"))
+        .collect()
 }
 
 /// Every public read of `a` equals the same read of `b`.
@@ -239,23 +277,23 @@ fn assert_same(a: &SessionGraph, b: &SessionGraph, ctx: &str) {
     assert_eq!(a.node_count(), b.node_count(), "{ctx}: node count");
     assert_eq!(a.edge_count(), b.edge_count(), "{ctx}: edge count");
     assert_eq!(cloned_nodes(a), cloned_nodes(b), "{ctx}: node scan");
-    let a_edges: Vec<Edge> = a.edges().cloned().collect();
-    let b_edges: Vec<Edge> = b.edges().cloned().collect();
+    let a_edges: Vec<Edge> = cloned_edges(a);
+    let b_edges: Vec<Edge> = cloned_edges(b);
     assert_eq!(a_edges, b_edges, "{ctx}: edge scan");
     let (a_nodes_batch, a_edges_batch) = a.arrow_batches().expect("arrow batches");
     let (b_nodes_batch, b_edges_batch) = b.arrow_batches().expect("arrow batches");
     assert!(a_nodes_batch == b_nodes_batch, "{ctx}: node Arrow batch");
     assert!(a_edges_batch == b_edges_batch, "{ctx}: edge Arrow batch");
-    let mut node_ids: Vec<String> = b.nodes().map(|n| n.id.clone()).collect();
+    let mut node_ids: Vec<String> = cloned_nodes(b).into_iter().map(|n| n.id).collect();
     node_ids.push("missing".into());
     for e in &b_edges {
-        assert_eq!(a.edge(&e.id), Some(e), "{ctx}: edge {}", e.id);
+        assert_eq!(edge_of(a, &e.id).as_ref(), Some(e), "{ctx}: edge {}", e.id);
     }
-    assert_eq!(a.edge("missing"), None);
+    assert_eq!(edge_of(a, "missing"), None);
     for id in &node_ids {
-        assert_eq!(a.node(id), b.node(id), "{ctx}: node {id}");
-        assert_eq!(a.out_edges(id), b.out_edges(id), "{ctx}: out_edges({id})");
-        assert_eq!(a.in_edges(id), b.in_edges(id), "{ctx}: in_edges({id})");
+        assert_eq!(node_of(a, id), node_of(b, id), "{ctx}: node {id}");
+        assert_eq!(out_of(a, id), out_of(b, id), "{ctx}: out_edges({id})");
+        assert_eq!(in_of(a, id), in_of(b, id), "{ctx}: in_edges({id})");
         for direction in [Direction::Out, Direction::In, Direction::Both] {
             for active_only in [true, false] {
                 for edge_type in [None, Some("R".to_string())] {
@@ -298,11 +336,11 @@ fn assert_same(a: &SessionGraph, b: &SessionGraph, ctx: &str) {
             }
         }
     }
-    let seeds: Vec<String> = b
-        .nodes()
+    let seeds: Vec<String> = cloned_nodes(b)
+        .into_iter()
         .filter(|n| n.active)
         .take(3)
-        .map(|n| n.id.clone())
+        .map(|n| n.id)
         .collect();
     if !seeds.is_empty() {
         let q = SubgraphQuery {
@@ -368,7 +406,7 @@ fn assert_same(a: &SessionGraph, b: &SessionGraph, ctx: &str) {
                     limit,
                     cursor,
                 };
-                let (x, y) = (a.query(&q), b.query(&q));
+                let (x, y) = (a.query(&q).unwrap(), b.query(&q).unwrap());
                 assert_eq!(x.items, y.items, "{ctx}: query");
                 assert_eq!((x.truncated, x.next_cursor), (y.truncated, y.next_cursor));
             }
@@ -611,18 +649,19 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
 
     // Small: far below CANCEL_CHECK_EVERY (4096), so no periodic check inside a
     // loop fires; the build still passes every fixed check point: one before
-    // each copy and one after the edge copy (3), the base build's six phase
-    // checks, one before each of the 11 node and 13 edge Arrow columns, and one
-    // after the build (so a compaction gone stale during the last step, the
-    // incoming CSR, is not returned): 34. Built view equals the source and a
-    // fresh build on every read, and cancelling at each of those checks in
-    // turn, the post-build one (`total`) included, gives up.
+    // each copy and one after the edge copy (3), the base build's five phase
+    // checks (after each Arrow batch, each id index and the CSR), the shared CSR
+    // builder's three, one before each of the 11 node and 13 edge Arrow columns,
+    // and one after the build (so a compaction gone stale during the last step is
+    // not returned): 36. Built view equals the source and a fresh build on every
+    // read, and cancelling at each of those checks in turn, the post-build one
+    // (`total`) included, gives up.
     const SMALL: usize = 48;
     let view = ring(SMALL);
     let (built, total) = build_counting(&view, SMALL);
     assert_eq!(
         total,
-        3 + 6 + 11 + 13 + 1,
+        3 + 5 + 3 + 11 + 13 + 1,
         "fixed checks of a ring of {SMALL}"
     );
     assert!(
@@ -630,44 +669,39 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
         "{total} checks on a ring of {SMALL}: per element?"
     );
     assert_same(&built, &view, &format!("compacted ring of {SMALL}"));
-    let fresh = SessionGraph::from_lists(
-        view.version,
-        view.nodes().cloned().collect(),
-        view.edges().cloned().collect(),
-    )
-    .unwrap();
+    let fresh =
+        SessionGraph::from_lists(view.version, cloned_nodes(&view), cloned_edges(&view)).unwrap();
     assert_same(&built, &fresh, &format!("fresh ring of {SMALL}"));
     for cancel_at in 1..=total {
         cancel_at_check(&view, SMALL, cancel_at, total);
     }
 
     // Large: 10k nodes and edges, so every copy and per-element build loop runs
-    // past CANCEL_CHECK_EVERY. Exactly `compacted_unless`'s count: the 34 fixed
+    // past CANCEL_CHECK_EVERY. Exactly `compacted_unless`'s count: the 36 fixed
     // checks above; `p(k)` (the nonzero multiples of CANCEL_CHECK_EVERY below
-    // `k`) periodic checks in each of the 13 passes over the `n` nodes (copy, 11
-    // Arrow columns, id index) and the 16 over the `m` edges (copy, 13 Arrow
-    // columns, id index, adjacency); and `(n + a) / CANCEL_CHECK_EVERY` in each
-    // CSR, which counts its `n` lists plus its `a` entries (every ring edge is
-    // active between active nodes). Here n = N + 1, m = a = N: 34 + 26 + 32 + 8
-    // = 100. The checks are periodic, not per element (well under one per 50
-    // elements). Only cheap checks here (the full read comparison is the small
-    // ring's job): the scans match the source, and cancelling at the first
-    // check, one inside the node copy (check 2: the first periodic one, after
-    // the pre-copy check), one inside the incoming CSR (`total - 1`: its last
-    // periodic check, just before the post-build check) and the last
-    // (post-build) gives up.
+    // `k`) periodic checks in each of the 15 passes over the `n` nodes (copy, 11
+    // Arrow columns, id index, the CSR builder's two prefix sums) and the 17 over
+    // the `m` edges (copy, 13 Arrow columns, id index, the CSR builder's endpoint
+    // and fill passes); and `p(d)` in the copy of the `d` dangling ids (none in a
+    // ring). Here n = N + 1, m = N, d = 0: 36 + 30 + 34 = 100. The checks are
+    // periodic, not per element (well under one per 50 elements). Only cheap
+    // checks here (the full read comparison is the small ring's job): the scans
+    // match the source, and cancelling at the first check, one inside the node
+    // copy (check 2: the first periodic one, after the pre-copy check), the phase
+    // check after the CSR (`total - 1`, just before the post-build check) and the
+    // last (post-build) gives up.
     const N: usize = 10_000;
     let view = ring(N);
     let (built, total) = build_counting(&view, N);
     let p = |k: usize| k.saturating_sub(1) / CANCEL_CHECK_EVERY;
-    let (n, m, a) = (N + 1, N, N);
+    let (n, m, d) = (N + 1, N, 0);
     assert_eq!(
         total,
-        34 + 13 * p(n) + 16 * p(m) + 2 * ((n + a) / CANCEL_CHECK_EVERY),
+        36 + 15 * p(n) + 17 * p(m) + p(d),
         "cancellation checks on a ring of {N}"
     );
     assert!(
-        total >= 34 + 2 * (13 + 16) + 2 * 4,
+        total >= 36 + 2 * (15 + 17),
         "only {total} cancellation checks: some loop is not polled"
     );
     assert!(
@@ -679,7 +713,10 @@ fn compacted_unless_gives_up_when_cancelled_mid_build() {
         cloned_nodes(&view),
         "ring of {N}: node scan"
     );
-    assert!(built.edges().eq(view.edges()), "ring of {N}: edge scan");
+    assert!(
+        cloned_edges(&built) == cloned_edges(&view),
+        "ring of {N}: edge scan"
+    );
     for cancel_at in [1, 2, total / 2, total - 1, total] {
         cancel_at_check(&view, N, cancel_at, total);
     }
@@ -807,10 +844,11 @@ fn cancellable_arrow_batches_equal_the_originals_and_stop_mid_column() {
     }
 }
 
-/// A hub node's adjacency list is polled inside (noetl/ehgraph#43): the CSR
-/// build counts entries copied, not only lists, so a compaction cancelled while
-/// copying one node's list of more than 2 x CANCEL_CHECK_EVERY entries gives up
-/// there; uncancelled, the build equals a fresh one.
+/// A hub node's adjacency list is polled inside (noetl/ehgraph#43): the shared
+/// CSR builder polls per edge in its endpoint and fill passes, not per node, so a
+/// compaction cancelled while indexing one node's list of more than
+/// 2 x CANCEL_CHECK_EVERY entries gives up there; uncancelled, the build equals a
+/// fresh one.
 #[test]
 fn compacted_unless_polls_inside_a_hub_nodes_adjacency() {
     // Node n00000 with HUB active self-loops (so the same long list in both
@@ -837,42 +875,40 @@ fn compacted_unless_polls_inside_a_hub_nodes_adjacency() {
     assert!(view.delta_len() > 0);
     let build = |c: &dyn Fn() -> bool| view.compacted_unless(c).unwrap();
 
-    // n = 2 nodes, m = a = HUB edges and adjacency entries: no periodic node
-    // check, 16 x 2 edge checks, and (2 + HUB) / CANCEL_CHECK_EVERY = 2 per
-    // CSR, both inside the hub's list (after its first and second chunks).
+    // n = 2 nodes, m = HUB edges (all in the hub's lists), no dangling ids: no
+    // periodic node check, and 17 x 2 edge checks, two of them in each of the
+    // CSR builder's per-edge passes, inside the hub's list.
     let (built, total) = polled(build, 0);
     let built = built.expect("not cancelled");
     let p = |k: usize| k.saturating_sub(1) / CANCEL_CHECK_EVERY;
     assert_eq!(
         total,
-        34 + 13 * p(2) + 16 * p(HUB) + 2 * ((2 + HUB) / CANCEL_CHECK_EVERY),
-        "hub compaction checks"
+        36 + 15 * p(2) + 17 * p(HUB),
+        "cancellation checks of the hub compaction"
     );
-    let fresh = SessionGraph::from_lists(
-        view.version,
-        view.nodes().cloned().collect(),
-        view.edges().cloned().collect(),
-    )
-    .unwrap();
+    let fresh =
+        SessionGraph::from_lists(view.version, cloned_nodes(&view), cloned_edges(&view)).unwrap();
     assert_eq!(built.version, fresh.version);
     assert_eq!(built.delta_len(), 0);
     assert_eq!(cloned_nodes(&built), cloned_nodes(&fresh), "node scan");
-    assert!(built.edges().eq(fresh.edges()), "edge scan");
+    assert!(cloned_edges(&built) == cloned_edges(&fresh), "edge scan");
     assert!(
         built.arrow_batches().unwrap() == fresh.arrow_batches().unwrap(),
         "Arrow batches"
     );
     for id in ["n00000", "n00001"] {
-        assert_eq!(built.out_edges(id), fresh.out_edges(id), "out_edges({id})");
-        assert_eq!(built.in_edges(id), fresh.in_edges(id), "in_edges({id})");
+        assert_eq!(out_of(&built, id), out_of(&fresh, id), "out_edges({id})");
+        assert_eq!(in_of(&built, id), in_of(&fresh, id), "in_edges({id})");
     }
-    assert_eq!(built.out_edges("n00000").len(), HUB);
+    assert_eq!(out_of(&built, "n00000").len(), HUB);
 
-    // The checks end: outgoing CSR polls (total - 5, total - 4), the phase
-    // check after it (total - 3), incoming CSR polls (total - 2, total - 1),
-    // the post-build check (total). Cancelling at any CSR poll, mid-list, gives
-    // up there.
-    for cancel_at in [total - 5, total - 4, total - 2, total - 1] {
+    // The checks end: the CSR builder's endpoint-pass polls (total - 7, total -
+    // 6, inside the hub's list), its check after that pass (total - 5), its check
+    // after the prefix sums (total - 4; with two nodes they poll nothing inside),
+    // its fill-pass polls (total - 3, total - 2, inside the hub's list), the phase
+    // check after the CSR (total - 1) and the post-build check (total).
+    // Cancelling at any per-edge CSR poll, mid-list, gives up there.
+    for cancel_at in [total - 7, total - 6, total - 3, total - 2] {
         let (got, calls) = polled(build, cancel_at);
         assert!(got.is_none(), "hub: cancel at check {cancel_at} of {total}");
         assert_eq!(calls, cancel_at, "hub: stops at the first `true`");
@@ -919,7 +955,7 @@ fn base_graph() -> SessionGraph {
 fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
     let view = base_graph();
     let v = view.version;
-    let mut reactivated = view.node("n00").unwrap().clone();
+    let mut reactivated = node_of(&view, "n00").unwrap();
     // A gap: the next batch must be exactly version + 1.
     assert!(view.advance(&[batch(v + 2, vec![])], usize::MAX).is_none());
     assert!(view.advance(&[batch(v, vec![])], usize::MAX).is_none());
@@ -951,7 +987,7 @@ fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
             usize::MAX,
         )
         .unwrap();
-    assert!(!off.node("n00").unwrap().active);
+    assert!(!node_of(&off, "n00").unwrap().active);
     reactivated.version_updated = v + 2;
     let back = off
         .advance(
@@ -964,13 +1000,12 @@ fn gaps_and_unpatchable_changes_ask_for_a_rebuild() {
             usize::MAX,
         )
         .expect("base-active node reactivates in the delta");
-    assert!(back.node("n00").unwrap().active);
+    assert!(node_of(&back, "n00").unwrap().active);
     // Reactivating a node that is inactive in the base falls back: base edges
     // at it were left out of the CSR.
-    let graph =
-        MaterializedGraph::from_elements(v + 1, cloned_nodes(&off), off.edges().cloned().collect());
+    let graph = MaterializedGraph::from_elements(v + 1, cloned_nodes(&off), cloned_edges(&off));
     let inactive_base = SessionGraph::from_materialized(&graph).unwrap();
-    assert!(!inactive_base.node("n00").unwrap().active);
+    assert!(!node_of(&inactive_base, "n00").unwrap().active);
     assert!(inactive_base
         .advance(
             &[batch(

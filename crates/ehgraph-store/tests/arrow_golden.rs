@@ -23,7 +23,11 @@ fn nodes(rows: usize) -> Vec<Node> {
             }
             Node {
                 id: format!("node:{i:04}"),
-                type_name: if i % 2 == 0 { "Even".into() } else { "Odd".into() },
+                type_name: if i % 2 == 0 {
+                    "Even".into()
+                } else {
+                    "Odd".into()
+                },
                 props,
                 first_seen: i as i64,
                 last_seen: 2 * i as i64,
@@ -65,7 +69,11 @@ fn edges(rows: usize) -> Vec<Edge> {
 fn check_envelope(bytes: &[u8]) {
     assert_eq!(&bytes[..6], b"ARROW1");
     assert!(bytes[6..64].iter().all(|b| *b == 0), "[6, 64) is zero");
-    assert_eq!(&bytes[64..68], &[0xFF; 4], "the schema message (continuation marker) is at offset 64");
+    assert_eq!(
+        &bytes[64..68],
+        &[0xFF; 4],
+        "the schema message (continuation marker) is at offset 64"
+    );
     assert_eq!(&bytes[bytes.len() - 6..], b"ARROW1");
 }
 
@@ -80,8 +88,18 @@ fn golden_case(rows: usize) {
     check_envelope(&node_bytes);
     check_envelope(&edge_bytes);
 
-    let nv = ArrowView::open(SnapshotBytes::heap_copy(&node_bytes), TableKind::Nodes, "snap-1-1").unwrap();
-    let ev = ArrowView::open(SnapshotBytes::heap_copy(&edge_bytes), TableKind::Edges, "snap-1-1").unwrap();
+    let nv = ArrowView::open(
+        SnapshotBytes::heap_copy(&node_bytes),
+        TableKind::Nodes,
+        "snap-1-1",
+    )
+    .unwrap();
+    let ev = ArrowView::open(
+        SnapshotBytes::heap_copy(&edge_bytes),
+        TableKind::Edges,
+        "snap-1-1",
+    )
+    .unwrap();
     let decoded_nodes = ipc_to_nodes(&node_bytes).unwrap();
     let decoded_edges = ipc_to_edges(&edge_bytes).unwrap();
     assert_eq!(decoded_nodes, n);
@@ -101,7 +119,10 @@ fn golden_case(rows: usize) {
     for (j, edge) in decoded_edges.iter().enumerate() {
         let row = j as u32;
         assert_eq!(&ev.edge(row).unwrap(), edge);
-        assert_eq!((ev.src(row).unwrap(), ev.dst(row).unwrap()), (edge.src.as_str(), edge.dst.as_str()));
+        assert_eq!(
+            (ev.src(row).unwrap(), ev.dst(row).unwrap()),
+            (edge.src.as_str(), edge.dst.as_str())
+        );
         assert_eq!(ev.find_edge(&edge.id).unwrap(), Some(row));
     }
     assert_eq!(nv.find_node("node:9999").unwrap(), None);
@@ -140,13 +161,28 @@ fn a_schema_message_at_offset_8_is_refused() {
     let bytes = batches_to_ipc(&nodes_to_batch(&nodes(13)).unwrap()).unwrap();
     let mut moved = bytes[..8].to_vec();
     moved.extend_from_slice(&bytes[64..]);
-    assert!(ArrowView::open(SnapshotBytes::heap_copy(&moved), TableKind::Nodes, "snap-1-1").is_err());
+    assert!(ArrowView::open(
+        SnapshotBytes::heap_copy(&moved),
+        TableKind::Nodes,
+        "snap-1-1"
+    )
+    .is_err());
     let mut dirty = bytes.clone();
     dirty[20] = 1;
-    let err = ArrowView::open(SnapshotBytes::heap_copy(&dirty), TableKind::Nodes, "snap-1-1").unwrap_err();
+    let err = ArrowView::open(
+        SnapshotBytes::heap_copy(&dirty),
+        TableKind::Nodes,
+        "snap-1-1",
+    )
+    .unwrap_err();
     assert!(err.message.contains("damaged"), "{}", err.message);
     // The nodes file is not an edges file.
-    assert!(ArrowView::open(SnapshotBytes::heap_copy(&bytes), TableKind::Edges, "snap-1-1").is_err());
+    assert!(ArrowView::open(
+        SnapshotBytes::heap_copy(&bytes),
+        TableKind::Edges,
+        "snap-1-1"
+    )
+    .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +192,13 @@ fn a_schema_message_at_offset_8_is_refused() {
 /// The 13-row golden nodes file (checked against the fixture first).
 fn golden_nodes() -> Vec<u8> {
     let bytes = batches_to_ipc(&nodes_to_batch(&nodes(13)).unwrap()).unwrap();
-    let fixture = std::fs::read(fixtures().join("arrow-v5-a64").join("rows-13").join("nodes.arrow")).unwrap();
+    let fixture = std::fs::read(
+        fixtures()
+            .join("arrow-v5-a64")
+            .join("rows-13")
+            .join("nodes.arrow"),
+    )
+    .unwrap();
     assert_eq!(bytes, fixture, "writer output equals the golden file");
     bytes
 }
@@ -182,7 +224,8 @@ fn layout(bytes: &[u8]) -> Layout {
     let block_offset = block.offset() as usize;
     let meta_len = block.metaDataLength() as usize;
     let body_len = block.bodyLength() as usize;
-    let msg = arrow_ipc::root_as_message(&bytes[block_offset + 8..block_offset + meta_len]).unwrap();
+    let msg =
+        arrow_ipc::root_as_message(&bytes[block_offset + 8..block_offset + meta_len]).unwrap();
     let batch = msg.header_as_record_batch().unwrap();
     let buffers = batch
         .buffers()
@@ -206,7 +249,12 @@ fn find_once(bytes: &[u8], range: std::ops::Range<usize>, needle: &[u8]) -> usiz
     let hits: Vec<usize> = (range.start..=range.end - needle.len())
         .filter(|at| &bytes[*at..*at + needle.len()] == needle)
         .collect();
-    assert_eq!(hits.len(), 1, "needle {needle:?} occurs {} times", hits.len());
+    assert_eq!(
+        hits.len(),
+        1,
+        "needle {needle:?} occurs {} times",
+        hits.len()
+    );
     hits[0]
 }
 
@@ -224,13 +272,25 @@ fn buffer_struct_at(bytes: &[u8], l: &Layout, i: usize) -> usize {
 fn block_struct_at(bytes: &[u8], l: &Layout) -> usize {
     let mut needle = (l.block_offset as i64).to_le_bytes().to_vec();
     needle.extend_from_slice(&(l.meta_len as i32).to_le_bytes());
-    let at = find_once(bytes, l.footer_start..l.footer_start + l.footer_len, &needle);
-    assert_eq!(u64_at(bytes, at + 16), l.body_len as u64, "bodyLength follows at +16");
+    let at = find_once(
+        bytes,
+        l.footer_start..l.footer_start + l.footer_len,
+        &needle,
+    );
+    assert_eq!(
+        u64_at(bytes, at + 16),
+        l.body_len as u64,
+        "bodyLength follows at +16"
+    );
     at
 }
 
 fn refused(bytes: &[u8], what: &str) {
-    match ArrowView::open(SnapshotBytes::heap_copy(bytes), TableKind::Nodes, "snap-1-1") {
+    match ArrowView::open(
+        SnapshotBytes::heap_copy(bytes),
+        TableKind::Nodes,
+        "snap-1-1",
+    ) {
         Ok(_) => panic!("{what}: accepted"),
         Err(err) => assert!(err.message.contains("damaged"), "{what}: {}", err.message),
     }
@@ -243,13 +303,38 @@ fn malformed_buffer_bounds_are_refused() {
     assert_eq!(l.buffers.len(), TableKind::Nodes.buffer_count());
     let last = l.buffers.len() - 1;
     let cases: Vec<(&str, usize, i64, i64)> = vec![
-        ("offsets buffer longer than rows + 1", 1, l.buffers[1].0 as i64, l.buffers[1].1 as i64 + 4),
-        ("offsets buffer shorter than rows + 1", 1, l.buffers[1].0 as i64, l.buffers[1].1 as i64 - 4),
+        (
+            "offsets buffer longer than rows + 1",
+            1,
+            l.buffers[1].0 as i64,
+            l.buffers[1].1 as i64 + 4,
+        ),
+        (
+            "offsets buffer shorter than rows + 1",
+            1,
+            l.buffers[1].0 as i64,
+            l.buffers[1].1 as i64 - 4,
+        ),
         ("negative length", 1, l.buffers[1].0 as i64, -1),
         ("negative offset", 1, -64, l.buffers[1].1 as i64),
-        ("last buffer runs past the body", last, l.buffers[last].0 as i64, l.body_len as i64 * 2),
-        ("buffer overlapping its predecessor", 1, 0, l.buffers[1].1 as i64),
-        ("buffer past the body", last, l.body_len as i64, l.buffers[last].1 as i64),
+        (
+            "last buffer runs past the body",
+            last,
+            l.buffers[last].0 as i64,
+            l.body_len as i64 * 2,
+        ),
+        (
+            "buffer overlapping its predecessor",
+            1,
+            0,
+            l.buffers[1].1 as i64,
+        ),
+        (
+            "buffer past the body",
+            last,
+            l.body_len as i64,
+            l.buffers[last].1 as i64,
+        ),
         ("huge offset", last, i64::MAX - 8, l.buffers[last].1 as i64),
     ];
     for (what, i, off, len) in cases {
@@ -289,7 +374,10 @@ fn non_zero_padding_is_refused() {
     if (l.body_len as u64) > end {
         gaps.push(end..l.body_len as u64);
     }
-    assert!(!gaps.is_empty(), "13 rows leave padding after the 2-byte bitmaps");
+    assert!(
+        !gaps.is_empty(),
+        "13 rows leave padding after the 2-byte bitmaps"
+    );
     for gap in gaps {
         for at in [gap.start, gap.end - 1] {
             let mut bad = bytes.clone();
@@ -321,7 +409,10 @@ fn malformed_footers_are_refused() {
         ("negative footer length", -1),
         ("footer longer than the file", len as i32),
         ("footer above MAX_FOOTER", (64 << 10) + 1),
-        ("footer reaching into the EOS marker", l.footer_len as i32 + 8),
+        (
+            "footer reaching into the EOS marker",
+            l.footer_len as i32 + 8,
+        ),
         ("footer missing its first 8 bytes", l.footer_len as i32 - 8),
     ] {
         let mut bad = bytes.clone();
@@ -333,7 +424,11 @@ fn malformed_footers_are_refused() {
     refused(&bad, "trailing magic");
     // The footer's block pointing elsewhere.
     let at = block_struct_at(&bytes, &l);
-    for (what, offset) in [("block at offset 8", 8i64), ("block at the footer", l.footer_start as i64), ("negative block", -8)] {
+    for (what, offset) in [
+        ("block at offset 8", 8i64),
+        ("block at the footer", l.footer_start as i64),
+        ("negative block", -8),
+    ] {
         let mut bad = bytes.clone();
         bad[at..at + 8].copy_from_slice(&offset.to_le_bytes());
         refused(&bad, what);
@@ -350,7 +445,11 @@ fn misaligned_lengths_and_offsets_are_refused() {
     let l = layout(&bytes);
     // Schema message length: still a multiple of 8, but not of 64.
     let slen = u32_at(&bytes, 68);
-    for (what, v) in [("schema length + 8", slen + 8), ("schema length - 8", slen - 8), ("schema length + 1", slen + 1)] {
+    for (what, v) in [
+        ("schema length + 8", slen + 8),
+        ("schema length - 8", slen - 8),
+        ("schema length + 1", slen + 1),
+    ] {
         let mut bad = bytes.clone();
         put_u32(&mut bad, 68, v);
         refused(&bad, what);
@@ -358,8 +457,16 @@ fn misaligned_lengths_and_offsets_are_refused() {
     // Block metadata and body lengths off the 64-byte grid.
     let at = block_struct_at(&bytes, &l);
     for (what, meta, body) in [
-        ("metaDataLength + 8", l.meta_len as i32 + 8, l.body_len as i64),
-        ("metaDataLength - 8", l.meta_len as i32 - 8, l.body_len as i64),
+        (
+            "metaDataLength + 8",
+            l.meta_len as i32 + 8,
+            l.body_len as i64,
+        ),
+        (
+            "metaDataLength - 8",
+            l.meta_len as i32 - 8,
+            l.body_len as i64,
+        ),
         ("bodyLength + 8", l.meta_len as i32, l.body_len as i64 + 8),
         ("bodyLength + 64", l.meta_len as i32, l.body_len as i64 + 64),
         ("bodyLength - 64", l.meta_len as i32, l.body_len as i64 - 64),
@@ -370,7 +477,11 @@ fn misaligned_lengths_and_offsets_are_refused() {
         refused(&bad, what);
     }
     // A buffer moved off its canonical, 64-aligned offset.
-    for (what, delta) in [("buffer offset - 8", -8i64), ("buffer offset + 8", 8), ("buffer offset + 64", 64)] {
+    for (what, delta) in [
+        ("buffer offset - 8", -8i64),
+        ("buffer offset + 8", 8),
+        ("buffer offset + 64", 64),
+    ] {
         let at = buffer_struct_at(&bytes, &l, 1);
         let mut bad = bytes.clone();
         let off = l.buffers[1].0 as i64 + delta;

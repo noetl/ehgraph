@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
 use ehgraph_core::{
-    default_edge_id, validate_id, ActiveFilter, ChangeBatch, Edge, EdgeInput, Node, NodeInput,
-    PropValue, StoredOp,
+    default_edge_id, validate_id, ActiveFilter, ChangeBatch, Edge, EdgeInput, EhError, Node,
+    NodeInput, PropValue, StoredOp,
 };
-use ehgraph_memory::SessionGraph;
+use ehgraph_memory::{EdgeRef, NodeRef, SessionGraph};
 use ehgraph_store::MaterializedGraph;
 use serde_json::{json, Value as Json};
 
@@ -263,19 +263,18 @@ fn run(ex: &mut Exec<'_, '_>, query: &Query) -> Result<Outcome, CypherError> {
         ex.check_rows(rows.len())?;
     }
     ex.verify_deletes()?;
-    let out_rows = if returned {
-        rows.iter()
-            .map(|row| {
-                columns
-                    .iter()
-                    .map(|c| ex.resolve(row.get(c).unwrap_or(&Val::Null)))
-                    .collect()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let changes = ex.w.changes();
+    let mut out_rows = Vec::new();
+    if returned {
+        out_rows.reserve(rows.len());
+        for row in &rows {
+            let mut out = Vec::with_capacity(columns.len());
+            for c in &columns {
+                out.push(ex.resolve(row.get(c).unwrap_or(&Val::Null))?);
+            }
+            out_rows.push(out);
+        }
+    }
+    let changes = ex.w.changes()?;
     Ok(Outcome {
         columns,
         rows: out_rows,
@@ -639,32 +638,56 @@ impl Footprint {
         if n.version_updated <= since {
             return NodeCheck::Clear;
         }
-        let old = snapshot.node(&n.id);
+        // A snapshot read can only fail on a damaged read-only snapshot, which never
+        // commits; it is reported as a conflict all the same (never a silent pass).
+        self.node_hit_checked(since, adjacency, snapshot, n)
+            .unwrap_or_else(|err| {
+                NodeCheck::Hit(format!(
+                    "node {} could not be checked against this transaction's snapshot {}: {}",
+                    n.id, since, err.message
+                ))
+            })
+    }
+
+    fn node_hit_checked(
+        &self,
+        since: u64,
+        adjacency: bool,
+        snapshot: &SessionGraph,
+        n: &Node,
+    ) -> Result<NodeCheck, EhError> {
+        let old = snapshot.node(&n.id)?;
         if self.all_nodes
             || self.nodes.contains(&n.id)
             || self.labels.contains(&n.type_name)
-            || old.is_some_and(|o| self.labels.contains(&o.type_name))
+            || match old {
+                Some(o) => self.labels.contains(o.type_name()?),
+                None => false,
+            }
         {
-            return NodeCheck::Hit(format!(
+            return Ok(NodeCheck::Hit(format!(
                 "node {} ({}) changed at version {} after this transaction's snapshot {}",
                 n.id, n.type_name, n.version_updated, since
-            ));
+            )));
         }
-        let was_active = old.is_some_and(|o| o.active);
+        let was_active = match old {
+            Some(o) => o.active()?,
+            None => false,
+        };
         if !adjacency || was_active == n.active {
-            return NodeCheck::Clear;
+            return Ok(NodeCheck::Clear);
         }
         if self.out_of.contains(&n.id) || self.in_of.contains(&n.id) {
-            return NodeCheck::Hit(format!(
+            return Ok(NodeCheck::Hit(format!(
                 "node {} ({}) became {} at version {} after this transaction's snapshot {}",
                 n.id,
                 n.type_name,
                 if n.active { "active" } else { "inactive" },
                 n.version_updated,
                 since
-            ));
+            )));
         }
-        NodeCheck::Toggled
+        Ok(NodeCheck::Toggled)
     }
 
     /// The edge predicate shared by [`Self::conflict`] and
@@ -678,41 +701,68 @@ impl Footprint {
         toggled: &HashMap<&str, &Node>,
         e: &Edge,
     ) -> Option<String> {
+        // As in `node_hit`: a failed snapshot read is reported as a conflict.
+        self.edge_hit_checked(since, adjacency, snapshot, head, toggled, e)
+            .unwrap_or_else(|err| {
+                Some(format!(
+                    "relationship {} could not be checked against this transaction's snapshot {}: {}",
+                    e.id, since, err.message
+                ))
+            })
+    }
+
+    fn edge_hit_checked(
+        &self,
+        since: u64,
+        adjacency: bool,
+        snapshot: &SessionGraph,
+        head: &MaterializedGraph,
+        toggled: &HashMap<&str, &Node>,
+        e: &Edge,
+    ) -> Result<Option<String>, EhError> {
         // Whether `id` is an active node in the snapshot (so an edge at it can be
         // in a snapshot adjacency) / in head.
-        let snap_active = |id: &str| snapshot.node(id).is_some_and(|n| n.active);
+        let snap_active = |id: &str| -> Result<bool, EhError> {
+            Ok(match snapshot.node(id)? {
+                Some(n) => n.active()?,
+                None => false,
+            })
+        };
         let head_active = |id: &str| head.nodes.get(id).is_some_and(|n| n.active);
+        // The snapshot image only matters if it was traversable, i.e. actually
+        // part of a snapshot adjacency.
+        let snapshot_traversable = || -> Result<bool, EhError> {
+            let Some(old) = snapshot.edge(&e.id)? else {
+                return Ok(false);
+            };
+            Ok(old.active()?
+                && (self.out_of.contains(old.src()?) || self.in_of.contains(old.dst()?))
+                && snap_active(old.src()?)?
+                && snap_active(old.dst()?)?)
+        };
         if e.version_updated > since
             && (self.edges.contains(&e.id)
                 || self.out_of.contains(&e.src)
                 || self.in_of.contains(&e.dst)
-                // The snapshot image only matters if it was traversable,
-                // i.e. actually part of a snapshot adjacency.
-                || (adjacency
-                    && snapshot.edge(&e.id).is_some_and(|old| {
-                        old.active
-                            && (self.out_of.contains(&old.src) || self.in_of.contains(&old.dst))
-                            && snap_active(&old.src)
-                            && snap_active(&old.dst)
-                    })))
+                || (adjacency && snapshot_traversable()?))
         {
-            return Some(format!(
+            return Ok(Some(format!(
                 "relationship {} changed at version {} after this transaction's snapshot {}",
                 e.id, e.version_updated, since
-            ));
+            )));
         }
         // An unchanged active edge made (un)traversable by an endpoint whose
         // activity changed. The far endpoint must be active (if its activity
         // changed too, it is caught above by its own id).
         if toggled.is_empty() || !e.active {
-            return None;
+            return Ok(None);
         }
         let hit = match (toggled.get(e.src.as_str()), toggled.get(e.dst.as_str())) {
             (Some(n), _) if self.in_of.contains(&e.dst) && head_active(&e.dst) => Some(*n),
             (_, Some(n)) if self.out_of.contains(&e.src) && head_active(&e.src) => Some(*n),
             _ => None,
         };
-        hit.map(|n| {
+        Ok(hit.map(|n| {
             format!(
                 "relationship {} became {} at version {} (node {} became {}) after this transaction's snapshot {}",
                 e.id,
@@ -722,7 +772,7 @@ impl Footprint {
                 if n.active { "active" } else { "inactive" },
                 since
             )
-        })
+        }))
     }
 }
 
@@ -778,7 +828,7 @@ pub struct TxState {
 
 impl TxState {
     /// Net effect of the transaction against its snapshot `base`.
-    pub fn changes(&self, base: &SessionGraph) -> Changes {
+    pub fn changes(&self, base: &SessionGraph) -> Result<Changes, CypherError> {
         let w = Work::with(base, self.overlay.clone(), Footprint::default(), false);
         w.changes()
     }
@@ -812,42 +862,82 @@ impl<'g> Work<'g> {
         }
     }
 
-    fn node(&self, id: &str) -> Option<&Node> {
+    /// The node `id` (overlay image first), recorded in the footprint. A read of a
+    /// damaged viewed base is a [`crate::ErrorKind::Storage`] error.
+    fn node(&self, id: &str) -> Result<Option<NodeRef<'_>>, CypherError> {
         self.note(|fp| {
             if !fp.nodes.contains(id) {
                 fp.nodes.insert(id.to_string());
             }
         });
-        self.ov.nodes.get(id).or_else(|| self.base.node(id))
+        if let Some(node) = self.ov.nodes.get(id) {
+            return Ok(Some(NodeRef::owned(node)));
+        }
+        Ok(self.base.node(id)?)
     }
 
-    fn edge(&self, id: &str) -> Option<&Edge> {
+    fn edge(&self, id: &str) -> Result<Option<EdgeRef<'_>>, CypherError> {
         self.note(|fp| {
             if !fp.edges.contains(id) {
                 fp.edges.insert(id.to_string());
             }
         });
-        self.ov.edges.get(id).or_else(|| self.base.edge(id))
+        if let Some(edge) = self.ov.edges.get(id) {
+            return Ok(Some(EdgeRef::owned(edge)));
+        }
+        Ok(self.base.edge(id)?)
     }
 
-    fn active_node(&self, id: &str) -> bool {
-        self.node(id).is_some_and(|n| n.active)
+    fn active_node(&self, id: &str) -> Result<bool, CypherError> {
+        Ok(match self.node(id)? {
+            Some(n) => n.active()?,
+            None => false,
+        })
     }
 
-    fn scan(&self) -> impl Iterator<Item = &Node> + '_ {
+    /// An owned copy of node `id` if it exists and is active (copy-on-write).
+    fn active_node_owned(&self, id: &str) -> Result<Option<Node>, CypherError> {
+        let Some(n) = self.node(id)? else {
+            return Ok(None);
+        };
+        if !n.active()? {
+            return Ok(None);
+        }
+        Ok(Some(n.to_node()?))
+    }
+
+    /// An owned copy of edge `id` if it exists and is active (copy-on-write).
+    fn active_edge_owned(&self, id: &str) -> Result<Option<Edge>, CypherError> {
+        let Some(e) = self.edge(id)? else {
+            return Ok(None);
+        };
+        if !e.active()? {
+            return Ok(None);
+        }
+        Ok(Some(e.to_edge()?))
+    }
+
+    /// Every node: base nodes through their overlay images, then the overlay's new
+    /// nodes. Handles only; nothing is copied.
+    fn scan<'s>(&'s self) -> impl Iterator<Item = Result<NodeRef<'s>, CypherError>> + 's {
         self.base
             .nodes()
-            .map(move |n| self.ov.nodes.get(&n.id).unwrap_or(n))
+            .map(move |n| -> Result<NodeRef<'s>, CypherError> {
+                let n = n?;
+                let id = n.id()?;
+                Ok(self.ov.nodes.get(id).map(NodeRef::owned).unwrap_or(n))
+            })
             .chain(
                 self.ov
                     .new_nodes
                     .iter()
-                    .filter_map(move |id| self.ov.nodes.get(id)),
+                    .filter_map(move |id| self.ov.nodes.get(id))
+                    .map(|n| Ok(NodeRef::owned(n))),
             )
     }
 
     /// Active edges whose own image is active (endpoints not checked).
-    fn incident_raw(&self, id: &str, out: bool) -> Vec<&Edge> {
+    fn incident_raw(&self, id: &str, out: bool) -> Result<Vec<EdgeRef<'_>>, CypherError> {
         self.note(|fp| {
             let set = if out { &mut fp.out_of } else { &mut fp.in_of };
             if !set.contains(id) {
@@ -855,50 +945,75 @@ impl<'g> Work<'g> {
             }
         });
         let (base, extra) = if out {
-            (self.base.out_edges(id), self.ov.extra_out.get(id))
+            (self.base.out_edges(id)?, self.ov.extra_out.get(id))
         } else {
-            (self.base.in_edges(id), self.ov.extra_in.get(id))
+            (self.base.in_edges(id)?, self.ov.extra_in.get(id))
         };
-        let mut v: Vec<&Edge> = base
-            .into_iter()
-            .map(|e| self.ov.edges.get(&e.id).unwrap_or(e))
-            .collect();
-        if let Some(extra) = extra {
-            v.extend(extra.iter().filter_map(|eid| self.ov.edges.get(eid)));
+        let mut v: Vec<EdgeRef<'_>> = Vec::with_capacity(base.len());
+        for e in base {
+            let eid = e.id()?;
+            v.push(self.ov.edges.get(eid).map(EdgeRef::owned).unwrap_or(e));
         }
-        v.retain(|e| e.active);
-        v
+        if let Some(extra) = extra {
+            v.extend(
+                extra
+                    .iter()
+                    .filter_map(|eid| self.ov.edges.get(eid))
+                    .map(EdgeRef::owned),
+            );
+        }
+        let mut kept = Vec::with_capacity(v.len());
+        for e in v {
+            if e.active()? {
+                kept.push(e);
+            }
+        }
+        Ok(kept)
     }
 
     /// Traversable edges: active, with both endpoints active.
-    fn incident(&self, id: &str, out: bool) -> Vec<&Edge> {
-        let mut v = self.incident_raw(id, out);
-        v.retain(|e| self.active_node(&e.src) && self.active_node(&e.dst));
-        v
+    fn incident(&self, id: &str, out: bool) -> Result<Vec<EdgeRef<'_>>, CypherError> {
+        let v = self.incident_raw(id, out)?;
+        let mut kept = Vec::with_capacity(v.len());
+        for e in v {
+            if self.active_node(e.src()?)? && self.active_node(e.dst()?)? {
+                kept.push(e);
+            }
+        }
+        Ok(kept)
     }
 
-    fn in_base_csr(&self, id: &str) -> bool {
-        self.base.edge(id).is_some_and(|e| {
-            e.active
-                && self.base.node(&e.src).is_some_and(|n| n.active)
-                && self.base.node(&e.dst).is_some_and(|n| n.active)
-        })
+    fn in_base_csr(&self, id: &str) -> Result<bool, CypherError> {
+        let Some(e) = self.base.edge(id)? else {
+            return Ok(false);
+        };
+        if !e.active()? {
+            return Ok(false);
+        }
+        let active = |nid: &str| -> Result<bool, CypherError> {
+            Ok(match self.base.node(nid)? {
+                Some(n) => n.active()?,
+                None => false,
+            })
+        };
+        Ok(active(e.src()?)? && active(e.dst()?)?)
     }
 
-    fn put_node(&mut self, node: Node) {
+    fn put_node(&mut self, node: Node) -> Result<(), CypherError> {
         self.note(|fp| {
             fp.nodes.insert(node.id.clone());
         });
         if self.ov.dirty_node_set.insert(node.id.clone()) {
             self.ov.dirty_nodes.push(node.id.clone());
         }
-        if self.base.node(&node.id).is_none() && !self.ov.nodes.contains_key(&node.id) {
+        if self.base.node(&node.id)?.is_none() && !self.ov.nodes.contains_key(&node.id) {
             self.ov.new_nodes.push(node.id.clone());
         }
         self.ov.nodes.insert(node.id.clone(), node);
+        Ok(())
     }
 
-    fn put_edge(&mut self, edge: Edge) {
+    fn put_edge(&mut self, edge: Edge) -> Result<(), CypherError> {
         self.note(|fp| {
             fp.edges.insert(edge.id.clone());
             fp.out_of.insert(edge.src.clone());
@@ -907,7 +1022,7 @@ impl<'g> Work<'g> {
         if self.ov.dirty_edge_set.insert(edge.id.clone()) {
             self.ov.dirty_edges.push(edge.id.clone());
         }
-        if !self.in_base_csr(&edge.id) && !self.ov.edges.contains_key(&edge.id) {
+        if !self.in_base_csr(&edge.id)? && !self.ov.edges.contains_key(&edge.id) {
             self.ov
                 .extra_out
                 .entry(edge.src.clone())
@@ -920,17 +1035,27 @@ impl<'g> Work<'g> {
                 .push(edge.id.clone());
         }
         self.ov.edges.insert(edge.id.clone(), edge);
+        Ok(())
     }
 
-    fn changes(&self) -> Changes {
+    fn changes(&self) -> Result<Changes, CypherError> {
         let mut changes = Changes::default();
         for id in &self.ov.dirty_nodes {
             let node = &self.ov.nodes[id];
-            let base_active = self.base.node(id).is_some_and(|n| n.active);
+            let base = self.base.node(id)?;
+            let base_active = match base {
+                Some(b) => b.active()?,
+                None => false,
+            };
             if node.active {
-                let unchanged = self.base.node(id).is_some_and(|b| {
-                    b.active && b.type_name == node.type_name && b.props == node.props
-                });
+                let unchanged = match base {
+                    Some(b) => {
+                        base_active
+                            && b.type_name()? == node.type_name.as_str()
+                            && b.props_eq(&node.props)?
+                    }
+                    None => false,
+                };
                 if !unchanged {
                     changes.nodes.push(NodeInput {
                         id: node.id.clone(),
@@ -947,12 +1072,16 @@ impl<'g> Work<'g> {
         }
         for id in &self.ov.dirty_edges {
             let edge = &self.ov.edges[id];
-            let base_active = self.base.edge(id).is_some_and(|e| e.active);
+            let base = self.base.edge(id)?;
+            let base_active = match base {
+                Some(b) => b.active()?,
+                None => false,
+            };
             if edge.active {
-                let unchanged = self
-                    .base
-                    .edge(id)
-                    .is_some_and(|b| b.active && b.props == edge.props);
+                let unchanged = match base {
+                    Some(b) => base_active && b.props_eq(&edge.props)?,
+                    None => false,
+                };
                 if !unchanged {
                     changes.edges.push(EdgeInput {
                         id: Some(edge.id.clone()),
@@ -969,7 +1098,7 @@ impl<'g> Work<'g> {
                 changes.deactivate.push(id.clone());
             }
         }
-        changes
+        Ok(changes)
     }
 }
 
@@ -1086,7 +1215,7 @@ impl Exec<'_, '_> {
         }
         let props = self.eval_props(&part.start.props, row)?;
         let mut res = Vec::new();
-        for id in self.node_candidates(&part.start, props.as_ref(), row) {
+        for id in self.node_candidates(&part.start, props.as_ref(), row)? {
             let mut r = row.clone();
             if let Some(v) = &part.start.var {
                 r.insert(v.clone(), Val::Node(id.clone()));
@@ -1116,72 +1245,106 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Whether an element with id `id` matches the pattern property map `want`.
+    /// `prop_eq(key, value)` compares one property: a targeted read of that key only
+    /// (on a viewed base the other keys are skipped unparsed).
     fn props_match(
         &self,
         id: &str,
-        props: &BTreeMap<String, PropValue>,
         want: Option<&PropMap>,
-    ) -> bool {
-        let Some(want) = want else { return true };
-        want.iter().all(|(k, v)| {
-            if k == "id" {
+        prop_eq: impl Fn(&str, &Val) -> Result<bool, EhError>,
+    ) -> Result<bool, CypherError> {
+        let Some(want) = want else { return Ok(true) };
+        for (k, v) in want {
+            let ok = if k == "id" {
                 equals(&Val::Str(id.to_string()), v) == Some(true)
             } else {
-                props
-                    .get(k)
-                    .is_some_and(|p| equals(&Val::from_prop(p), v) == Some(true))
+                prop_eq(k, v)?
+            };
+            if !ok {
+                return Ok(false);
             }
-        })
+        }
+        Ok(true)
     }
 
-    fn node_ok(&self, np: &NodePat, node: &Node, props: Option<&PropMap>, row: &Row) -> bool {
-        if !self.opts.visibility.matches(node.active) {
-            return false;
+    /// Visibility and labels (compared as `&str`, before any property JSON is
+    /// read), the bound variable, then the pattern properties.
+    fn node_ok(
+        &self,
+        np: &NodePat,
+        node: NodeRef<'_>,
+        props: Option<&PropMap>,
+        row: &Row,
+    ) -> Result<bool, CypherError> {
+        if !self.opts.visibility.matches(node.active()?) {
+            return Ok(false);
         }
-        if !np.labels.iter().all(|l| l == &node.type_name) {
-            return false;
+        if !np.labels.is_empty() {
+            let type_name = node.type_name()?;
+            if !np.labels.iter().all(|l| l.as_str() == type_name) {
+                return Ok(false);
+            }
         }
+        let id = node.id()?;
         if let Some(var) = &np.var {
             if let Some(bound) = row.get(var) {
-                if bound != &Val::Node(node.id.clone()) {
-                    return false;
+                if bound != &Val::Node(id.to_string()) {
+                    return Ok(false);
                 }
             }
         }
-        self.props_match(&node.id, &node.props, props)
+        self.props_match(id, props, |k, v| {
+            node.with_prop(k, |p| {
+                p.is_some_and(|p| equals(&Val::from_prop(p), v) == Some(true))
+            })
+        })
     }
 
-    fn node_candidates(&self, np: &NodePat, props: Option<&PropMap>, row: &Row) -> Vec<String> {
+    /// `[id]` if node `id` exists and matches `np`, else empty.
+    fn node_candidate(
+        &self,
+        np: &NodePat,
+        id: &str,
+        props: Option<&PropMap>,
+        row: &Row,
+    ) -> Result<Vec<String>, CypherError> {
+        let Some(node) = self.w.node(id)? else {
+            return Ok(Vec::new());
+        };
+        if !self.node_ok(np, node, props, row)? {
+            return Ok(Vec::new());
+        }
+        Ok(vec![node.id()?.to_string()])
+    }
+
+    fn node_candidates(
+        &self,
+        np: &NodePat,
+        props: Option<&PropMap>,
+        row: &Row,
+    ) -> Result<Vec<String>, CypherError> {
         if let Some(var) = &np.var {
             if let Some(bound) = row.get(var) {
                 return match bound {
-                    Val::Node(id) => self
-                        .w
-                        .node(id)
-                        .filter(|n| self.node_ok(np, n, props, row))
-                        .map(|n| vec![n.id.clone()])
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                    Val::Node(id) => self.node_candidate(np, id, props, row),
+                    _ => Ok(Vec::new()),
                 };
             }
         }
         if let Some(id) = props.and_then(|p| p.get("id")) {
             return match id {
-                Val::Str(id) => self
-                    .w
-                    .node(id)
-                    .filter(|n| self.node_ok(np, n, props, row))
-                    .map(|n| vec![n.id.clone()])
-                    .unwrap_or_default(),
-                _ => Vec::new(),
+                Val::Str(id) => self.node_candidate(np, id, props, row),
+                _ => Ok(Vec::new()),
             };
         }
-        let ids: Vec<String> = self
-            .w
-            .scan()
-            .filter(|n| self.node_ok(np, n, props, row))
-            .map(|n| n.id.clone())
-            .collect();
+        let mut ids: Vec<String> = Vec::new();
+        for node in self.w.scan() {
+            let node = node?;
+            if self.node_ok(np, node, props, row)? {
+                ids.push(node.id()?.to_string());
+            }
+        }
         self.w.note(|fp| {
             if np.labels.is_empty() {
                 fp.all_nodes = true;
@@ -1190,31 +1353,46 @@ impl Exec<'_, '_> {
             }
             fp.nodes.extend(ids.iter().cloned());
         });
-        ids
+        Ok(ids)
     }
 
     /// (edge id, other end) for each traversable edge matching `rp` at `cur`.
-    fn incident(&self, cur: &str, rp: &RelPat, props: Option<&PropMap>) -> Vec<(String, String)> {
+    /// Types are compared as `&str` before any property is read.
+    fn incident(
+        &self,
+        cur: &str,
+        rp: &RelPat,
+        props: Option<&PropMap>,
+    ) -> Result<Vec<(String, String)>, CypherError> {
         let mut v = Vec::new();
-        let ok = |e: &Edge| {
-            (rp.types.is_empty() || rp.types.iter().any(|t| t == &e.type_name))
-                && self.props_match(&e.id, &e.props, props)
+        let ok = |e: EdgeRef<'_>| -> Result<bool, CypherError> {
+            if !rp.types.is_empty() {
+                let type_name = e.type_name()?;
+                if !rp.types.iter().any(|t| t.as_str() == type_name) {
+                    return Ok(false);
+                }
+            }
+            self.props_match(e.id()?, props, |k, val| {
+                e.with_prop(k, |p| {
+                    p.is_some_and(|p| equals(&Val::from_prop(p), val) == Some(true))
+                })
+            })
         };
         if matches!(rp.dir, Dir::Out | Dir::Both) {
-            for e in self.w.incident(cur, true) {
-                if ok(e) {
-                    v.push((e.id.clone(), e.dst.clone()));
+            for e in self.w.incident(cur, true)? {
+                if ok(e)? {
+                    v.push((e.id()?.to_string(), e.dst()?.to_string()));
                 }
             }
         }
         if matches!(rp.dir, Dir::In | Dir::Both) {
-            for e in self.w.incident(cur, false) {
-                if ok(e) && !(rp.dir == Dir::Both && e.src == e.dst) {
-                    v.push((e.id.clone(), e.src.clone()));
+            for e in self.w.incident(cur, false)? {
+                if ok(e)? && !(rp.dir == Dir::Both && e.src()? == e.dst()?) {
+                    v.push((e.id()?.to_string(), e.src()?.to_string()));
                 }
             }
         }
-        v
+        Ok(v)
     }
 
     fn hop_bounds(&self, rp: &RelPat) -> Result<(u32, u32), CypherError> {
@@ -1263,7 +1441,7 @@ impl Exec<'_, '_> {
         let rprops = self.eval_props(&rp.props, &row)?;
         let nprops = self.eval_props(&np.props, &row)?;
         if rp.range.is_none() {
-            for (eid, other) in self.incident(cur, rp, rprops.as_ref()) {
+            for (eid, other) in self.incident(cur, rp, rprops.as_ref())? {
                 if used.contains(&eid) {
                     continue;
                 }
@@ -1274,10 +1452,10 @@ impl Exec<'_, '_> {
                         }
                     }
                 }
-                let Some(node) = self.w.node(&other) else {
+                let Some(node) = self.w.node(&other)? else {
                     continue;
                 };
-                if !self.node_ok(np, node, nprops.as_ref(), &row) {
+                if !self.node_ok(np, node, nprops.as_ref(), &row)? {
                     continue;
                 }
                 let mut r = row.clone();
@@ -1345,8 +1523,8 @@ impl Exec<'_, '_> {
                 None => true,
             };
             if rel_ok {
-                if let Some(node) = self.w.node(cur) {
-                    if self.node_ok(np, node, nprops, row) {
+                if let Some(node) = self.w.node(cur)? {
+                    if self.node_ok(np, node, nprops, row)? {
                         let mut r = row.clone();
                         if let Some(v) = &rp.var {
                             r.insert(v.clone(), rel_list);
@@ -1368,7 +1546,7 @@ impl Exec<'_, '_> {
         if depth >= bounds.1 {
             return Ok(());
         }
-        for (eid, other) in self.incident(cur, rp, rprops) {
+        for (eid, other) in self.incident(cur, rp, rprops)? {
             if used.contains(&eid) || trail_edges.contains(&eid) {
                 continue;
             }
@@ -1413,14 +1591,14 @@ impl Exec<'_, '_> {
         let sprops = self.eval_props(&part.start.props, row)?;
         let eprops = self.eval_props(&np.props, row)?;
         let rprops = self.eval_props(&rp.props, row)?;
-        let starts = self.node_candidates(&part.start, sprops.as_ref(), row);
+        let starts = self.node_candidates(&part.start, sprops.as_ref(), row)?;
         let mut res = Vec::new();
         for s in &starts {
             let mut r0 = row.clone();
             if let Some(v) = &part.start.var {
                 r0.insert(v.clone(), Val::Node(s.clone()));
             }
-            let ends = self.node_candidates(np, eprops.as_ref(), &r0);
+            let ends = self.node_candidates(np, eprops.as_ref(), &r0)?;
             for t in ends {
                 // BFS distance.
                 let mut dist: HashMap<String, u32> = HashMap::from([(s.clone(), 0)]);
@@ -1434,7 +1612,7 @@ impl Exec<'_, '_> {
                     if d >= max {
                         continue;
                     }
-                    for (eid, other) in self.incident(&n, rp, rprops.as_ref()) {
+                    for (eid, other) in self.incident(&n, rp, rprops.as_ref())? {
                         if used.contains(&eid) {
                             continue;
                         }
@@ -1514,7 +1692,7 @@ impl Exec<'_, '_> {
             }
             return Ok(());
         }
-        for (eid, other) in self.incident(cur, rp, rprops) {
+        for (eid, other) in self.incident(cur, rp, rprops)? {
             if used.contains(&eid) || trail.1.contains(&eid) || trail.0.contains(&other) {
                 continue;
             }
@@ -1930,13 +2108,13 @@ impl Exec<'_, '_> {
         let id = self
             .element_id(&mut props, &label, true)?
             .expect("node ids are generated");
-        let existing = self.w.node(&id).cloned();
+        let existing = self.w.node(&id)?.map(|n| n.to_node()).transpose()?;
         if existing.as_ref().is_some_and(|n| n.active) {
             return Err(CypherError::constraint(format!(
                 "node `{id}` already exists; use MERGE to match-or-create by id"
             )));
         }
-        if self.w.edge(&id).is_some() {
+        if self.w.edge(&id)?.is_some() {
             return Err(CypherError::constraint(format!(
                 "`{id}` is already a relationship id"
             )));
@@ -1957,7 +2135,7 @@ impl Exec<'_, '_> {
             execution_id: self.opts.execution_id.clone(),
             version_created: existing.as_ref().map(|n| n.version_created).unwrap_or(0),
             version_updated: existing.as_ref().map(|n| n.version_updated).unwrap_or(0),
-        });
+        })?;
         Ok(id)
     }
 
@@ -1973,13 +2151,13 @@ impl Exec<'_, '_> {
         let id = self
             .element_id(&mut props, &type_name, false)?
             .unwrap_or_else(|| default_edge_id(src, &type_name, dst, None));
-        let existing = self.w.edge(&id).cloned();
+        let existing = self.w.edge(&id)?.map(|e| e.to_edge()).transpose()?;
         if existing.as_ref().is_some_and(|e| e.active) {
             return Err(CypherError::constraint(format!(
                 "relationship `{id}` already exists; ehgraph keeps one edge per (start, type, end) unless an explicit id is given — use MERGE"
             )));
         }
-        if self.w.node(&id).is_some() {
+        if self.w.node(&id)?.is_some() {
             return Err(CypherError::constraint(format!(
                 "`{id}` is already a node id"
             )));
@@ -2009,7 +2187,7 @@ impl Exec<'_, '_> {
             execution_id: self.opts.execution_id.clone(),
             version_created: existing.as_ref().map(|e| e.version_created).unwrap_or(0),
             version_updated: existing.as_ref().map(|e| e.version_updated).unwrap_or(0),
-        });
+        })?;
         Ok(id)
     }
 
@@ -2026,7 +2204,7 @@ impl Exec<'_, '_> {
                     let target = self.lookup(var, row)?;
                     let map = match self.eval(value, row, None)? {
                         Val::Map(m) => m,
-                        v @ (Val::Node(_) | Val::Rel(_)) => self.properties_of(&v),
+                        v @ (Val::Node(_) | Val::Rel(_)) => self.properties_of(&v)?,
                         Val::Null => PropMap::new(),
                         other => {
                             return Err(CypherError::type_error(format!(
@@ -2069,11 +2247,10 @@ impl Exec<'_, '_> {
                     match target {
                         Val::Null => {}
                         Val::Node(id) => {
-                            let current = self
-                                .w
-                                .node(&id)
-                                .map(|n| n.type_name.clone())
-                                .unwrap_or_default();
+                            let current = match self.w.node(&id)? {
+                                Some(n) => n.type_name()?.to_string(),
+                                None => String::new(),
+                            };
                             if !labels.iter().all(|l| l == &current) {
                                 return Err(CypherError::unsupported(
                                     "SET n:Label adding a second label (ehgraph nodes carry exactly one label)",
@@ -2123,7 +2300,7 @@ impl Exec<'_, '_> {
         match target {
             Val::Null => Ok(()),
             Val::Node(id) => {
-                let Some(node) = self.w.node(id).filter(|n| n.active).cloned() else {
+                let Some(node) = self.w.active_node_owned(id)? else {
                     return Err(CypherError::semantic(format!(
                         "node `{id}` was deleted in this query"
                     )));
@@ -2134,12 +2311,12 @@ impl Exec<'_, '_> {
                     self.stats.properties_set += diff_count(&node.props, &props);
                     let mut node = node;
                     node.props = props;
-                    self.w.put_node(node);
+                    self.w.put_node(node)?;
                 }
                 Ok(())
             }
             Val::Rel(id) => {
-                let Some(edge) = self.w.edge(id).filter(|e| e.active).cloned() else {
+                let Some(edge) = self.w.active_edge_owned(id)? else {
                     return Err(CypherError::semantic(format!(
                         "relationship `{id}` was deleted in this query"
                     )));
@@ -2150,7 +2327,7 @@ impl Exec<'_, '_> {
                     self.stats.properties_set += diff_count(&edge.props, &props);
                     let mut edge = edge;
                     edge.props = props;
-                    self.w.put_edge(edge);
+                    self.w.put_edge(edge)?;
                 }
                 Ok(())
             }
@@ -2161,36 +2338,39 @@ impl Exec<'_, '_> {
         }
     }
 
-    fn deactivate_edge(&mut self, id: &str) {
-        if let Some(edge) = self.w.edge(id).filter(|e| e.active).cloned() {
+    fn deactivate_edge(&mut self, id: &str) -> Result<(), CypherError> {
+        if let Some(edge) = self.w.active_edge_owned(id)? {
             let mut edge = edge;
             edge.active = false;
             edge.last_seen = self.opts.now_ms;
-            self.w.put_edge(edge);
+            self.w.put_edge(edge)?;
             self.stats.relationships_deleted += 1;
         }
+        Ok(())
     }
 
     fn delete(&mut self, v: Val, detach: bool) -> Result<(), CypherError> {
         match v {
             Val::Null => {}
-            Val::Rel(id) => self.deactivate_edge(&id),
+            Val::Rel(id) => self.deactivate_edge(&id)?,
             Val::Node(id) => {
-                let Some(node) = self.w.node(&id).filter(|n| n.active).cloned() else {
+                let Some(node) = self.w.active_node_owned(&id)? else {
                     return Ok(());
                 };
                 if detach {
-                    let mut ids: Vec<String> = self
+                    let mut ids: Vec<String> = Vec::new();
+                    for e in self
                         .w
-                        .incident_raw(&id, true)
+                        .incident_raw(&id, true)?
                         .into_iter()
-                        .chain(self.w.incident_raw(&id, false))
-                        .map(|e| e.id.clone())
-                        .collect();
+                        .chain(self.w.incident_raw(&id, false)?)
+                    {
+                        ids.push(e.id()?.to_string());
+                    }
                     ids.sort();
                     ids.dedup();
                     for eid in ids {
-                        self.deactivate_edge(&eid);
+                        self.deactivate_edge(&eid)?;
                     }
                 } else {
                     self.pending_delete_checks.push(id.clone());
@@ -2198,12 +2378,12 @@ impl Exec<'_, '_> {
                 let mut node = node;
                 node.active = false;
                 node.last_seen = self.opts.now_ms;
-                self.w.put_node(node);
+                self.w.put_node(node)?;
                 self.stats.nodes_deleted += 1;
             }
             Val::Path { nodes, rels } => {
                 for r in rels {
-                    self.deactivate_edge(&r);
+                    self.deactivate_edge(&r)?;
                 }
                 for n in nodes {
                     self.delete(Val::Node(n), detach)?;
@@ -2229,7 +2409,7 @@ impl Exec<'_, '_> {
     fn verify_deletes(&self) -> Result<(), CypherError> {
         for id in &self.pending_delete_checks {
             let remaining =
-                self.w.incident_raw(id, true).len() + self.w.incident_raw(id, false).len();
+                self.w.incident_raw(id, true)?.len() + self.w.incident_raw(id, false)?.len();
             if remaining > 0 {
                 return Err(CypherError::constraint(format!(
                     "cannot delete node `{id}` because it still has relationships; delete them first or use DETACH DELETE"
@@ -2241,21 +2421,26 @@ impl Exec<'_, '_> {
 
     // ---- expressions ----
 
-    fn properties_of(&self, v: &Val) -> PropMap {
-        let props = match v {
-            Val::Node(id) => self.w.node(id).map(|n| &n.props),
-            Val::Rel(id) => self.w.edge(id).map(|e| &e.props),
-            _ => None,
+    fn properties_of(&self, v: &Val) -> Result<PropMap, CypherError> {
+        let to_vals = |p: &BTreeMap<String, PropValue>| -> PropMap {
+            p.iter()
+                .map(|(k, v)| (k.clone(), Val::from_prop(v)))
+                .collect()
         };
-        props
-            .map(|p| {
-                p.iter()
-                    .map(|(k, v)| (k.clone(), Val::from_prop(v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        Ok(match v {
+            Val::Node(id) => match self.w.node(id)? {
+                Some(n) => n.with_props(to_vals)?,
+                None => PropMap::new(),
+            },
+            Val::Rel(id) => match self.w.edge(id)? {
+                Some(e) => e.with_props(to_vals)?,
+                None => PropMap::new(),
+            },
+            _ => PropMap::new(),
+        })
     }
 
+    /// One property: a targeted read of `key` only (never the whole map).
     fn prop_of(&self, v: &Val, key: &str) -> Result<Val, CypherError> {
         Ok(match v {
             Val::Null => Val::Null,
@@ -2263,21 +2448,23 @@ impl Exec<'_, '_> {
                 if key == "id" {
                     return Ok(Val::Str(id.clone()));
                 }
-                self.w
-                    .node(id)
-                    .and_then(|n| n.props.get(key))
-                    .map(Val::from_prop)
-                    .unwrap_or(Val::Null)
+                match self.w.node(id)? {
+                    Some(n) => n
+                        .with_prop(key, |p| p.map(Val::from_prop))?
+                        .unwrap_or(Val::Null),
+                    None => Val::Null,
+                }
             }
             Val::Rel(id) => {
                 if key == "id" {
                     return Ok(Val::Str(id.clone()));
                 }
-                self.w
-                    .edge(id)
-                    .and_then(|e| e.props.get(key))
-                    .map(Val::from_prop)
-                    .unwrap_or(Val::Null)
+                match self.w.edge(id)? {
+                    Some(e) => e
+                        .with_prop(key, |p| p.map(Val::from_prop))?
+                        .unwrap_or(Val::Null),
+                    None => Val::Null,
+                }
             }
             Val::Map(m) => m.get(key).cloned().unwrap_or(Val::Null),
             other => {
@@ -2399,8 +2586,11 @@ impl Exec<'_, '_> {
             Expr::HasLabels(inner, labels) => match self.eval(inner, row, aggs)? {
                 Val::Null => Val::Null,
                 Val::Node(id) => {
-                    let t = self.w.node(&id).map(|n| n.type_name.as_str()).unwrap_or("");
-                    Val::Bool(labels.iter().all(|l| l == t))
+                    let t = match self.w.node(&id)? {
+                        Some(n) => n.type_name()?,
+                        None => "",
+                    };
+                    Val::Bool(labels.iter().all(|l| l.as_str() == t))
                 }
                 other => {
                     return Err(CypherError::type_error(format!(
@@ -2728,12 +2918,10 @@ impl Exec<'_, '_> {
             "labels" => {
                 arity(1)?;
                 match a0 {
-                    Val::Node(id) => Val::List(
-                        self.w
-                            .node(&id)
-                            .map(|n| vec![Val::Str(n.type_name.clone())])
-                            .unwrap_or_default(),
-                    ),
+                    Val::Node(id) => Val::List(match self.w.node(&id)? {
+                        Some(n) => vec![Val::Str(n.type_name()?.to_string())],
+                        None => Vec::new(),
+                    }),
                     other => {
                         return Err(CypherError::type_error(format!(
                             "labels() of a {}",
@@ -2745,11 +2933,10 @@ impl Exec<'_, '_> {
             "type" => {
                 arity(1)?;
                 match a0 {
-                    Val::Rel(id) => self
-                        .w
-                        .edge(&id)
-                        .map(|e| Val::Str(e.type_name.clone()))
-                        .unwrap_or(Val::Null),
+                    Val::Rel(id) => match self.w.edge(&id)? {
+                        Some(e) => Val::Str(e.type_name()?.to_string()),
+                        None => Val::Null,
+                    },
                     other => {
                         return Err(CypherError::type_error(format!(
                             "type() of a {}",
@@ -2762,7 +2949,7 @@ impl Exec<'_, '_> {
                 arity(1)?;
                 match a0 {
                     Val::Map(m) => Val::Map(m),
-                    v @ (Val::Node(_) | Val::Rel(_)) => Val::Map(self.properties_of(&v)),
+                    v @ (Val::Node(_) | Val::Rel(_)) => Val::Map(self.properties_of(&v)?),
                     other => {
                         return Err(CypherError::type_error(format!(
                             "properties() of a {}",
@@ -2775,7 +2962,7 @@ impl Exec<'_, '_> {
                 arity(1)?;
                 let m = match a0 {
                     Val::Map(m) => m,
-                    v @ (Val::Node(_) | Val::Rel(_)) => self.properties_of(&v),
+                    v @ (Val::Node(_) | Val::Rel(_)) => self.properties_of(&v)?,
                     other => {
                         return Err(CypherError::type_error(format!(
                             "keys() of a {}",
@@ -2788,17 +2975,17 @@ impl Exec<'_, '_> {
             "startnode" | "endnode" => {
                 arity(1)?;
                 match a0 {
-                    Val::Rel(id) => self
-                        .w
-                        .edge(&id)
-                        .map(|e| {
-                            Val::Node(if name == "startnode" {
-                                e.src.clone()
+                    Val::Rel(id) => match self.w.edge(&id)? {
+                        Some(e) => Val::Node(
+                            if name == "startnode" {
+                                e.src()?
                             } else {
-                                e.dst.clone()
-                            })
-                        })
-                        .unwrap_or(Val::Null),
+                                e.dst()?
+                            }
+                            .to_string(),
+                        ),
+                        None => Val::Null,
+                    },
                     other => {
                         return Err(CypherError::type_error(format!(
                             "{name}() of a {}",
@@ -3042,28 +3229,30 @@ impl Exec<'_, '_> {
             | "eh.origin" | "eh.executionid" => {
                 arity(1)?;
                 let meta = match &a0 {
-                    Val::Node(id) => self.w.node(id).map(|n| {
-                        (
-                            n.active,
-                            n.last_seen,
-                            n.first_seen,
-                            n.source.clone(),
-                            n.version_updated,
-                            n.origin.clone(),
-                            n.execution_id.clone(),
-                        )
-                    }),
-                    Val::Rel(id) => self.w.edge(id).map(|e| {
-                        (
-                            e.active,
-                            e.last_seen,
-                            e.first_seen,
-                            e.source.clone(),
-                            e.version_updated,
-                            e.origin.clone(),
-                            e.execution_id.clone(),
-                        )
-                    }),
+                    Val::Node(id) => match self.w.node(id)? {
+                        Some(n) => Some((
+                            n.active()?,
+                            n.last_seen()?,
+                            n.first_seen()?,
+                            n.source()?.to_string(),
+                            n.version_updated()?,
+                            n.origin()?.map(str::to_string),
+                            n.execution_id()?.to_string(),
+                        )),
+                        None => None,
+                    },
+                    Val::Rel(id) => match self.w.edge(id)? {
+                        Some(e) => Some((
+                            e.active()?,
+                            e.last_seen()?,
+                            e.first_seen()?,
+                            e.source()?.to_string(),
+                            e.version_updated()?,
+                            e.origin()?.map(str::to_string),
+                            e.execution_id()?.to_string(),
+                        )),
+                        None => None,
+                    },
                     other => {
                         return Err(CypherError::type_error(format!(
                             "{name}() of a {}",
@@ -3089,40 +3278,46 @@ impl Exec<'_, '_> {
     }
 
     /// Resolve a value for output, reading element state at the end of the query.
-    fn resolve(&self, v: &Val) -> Out {
-        let props = |p: &BTreeMap<String, PropValue>| -> BTreeMap<String, Out> {
-            p.iter()
-                .map(|(k, v)| (k.clone(), self.resolve(&Val::from_prop(v))))
-                .collect()
-        };
-        match v {
+    fn resolve(&self, v: &Val) -> Result<Out, CypherError> {
+        let props =
+            |p: &BTreeMap<String, PropValue>| -> Result<BTreeMap<String, Out>, CypherError> {
+                p.iter()
+                    .map(|(k, v)| Ok((k.clone(), self.resolve(&Val::from_prop(v))?)))
+                    .collect()
+            };
+        Ok(match v {
             Val::Null => Out::Null,
             Val::Bool(b) => Out::Bool(*b),
             Val::Int(i) => Out::Int(*i),
             Val::Float(f) => Out::Float(*f),
             Val::Str(s) => Out::Str(s.clone()),
             Val::Ts(t) => Out::Ts(*t),
-            Val::List(items) => Out::List(items.iter().map(|x| self.resolve(x)).collect()),
+            Val::List(items) => Out::List(
+                items
+                    .iter()
+                    .map(|x| self.resolve(x))
+                    .collect::<Result<_, _>>()?,
+            ),
             Val::Map(m) => Out::Map(
                 m.iter()
-                    .map(|(k, v)| (k.clone(), self.resolve(v)))
-                    .collect(),
+                    .map(|(k, v)| Ok((k.clone(), self.resolve(v)?)))
+                    .collect::<Result<_, CypherError>>()?,
             ),
-            Val::Node(id) => match self.w.node(id) {
+            Val::Node(id) => match self.w.node(id)? {
                 Some(n) => Out::Node {
-                    id: n.id.clone(),
-                    labels: vec![n.type_name.clone()],
-                    props: props(&n.props),
+                    id: n.id()?.to_string(),
+                    labels: vec![n.type_name()?.to_string()],
+                    props: n.with_props(props)??,
                 },
                 None => Out::Null,
             },
-            Val::Rel(id) => match self.w.edge(id) {
+            Val::Rel(id) => match self.w.edge(id)? {
                 Some(e) => Out::Rel {
-                    id: e.id.clone(),
-                    type_name: e.type_name.clone(),
-                    start: e.src.clone(),
-                    end: e.dst.clone(),
-                    props: props(&e.props),
+                    id: e.id()?.to_string(),
+                    type_name: e.type_name()?.to_string(),
+                    start: e.src()?.to_string(),
+                    end: e.dst()?.to_string(),
+                    props: e.with_props(props)??,
                 },
                 None => Out::Null,
             },
@@ -3130,13 +3325,13 @@ impl Exec<'_, '_> {
                 nodes: nodes
                     .iter()
                     .map(|n| self.resolve(&Val::Node(n.clone())))
-                    .collect(),
+                    .collect::<Result<_, _>>()?,
                 rels: rels
                     .iter()
                     .map(|r| self.resolve(&Val::Rel(r.clone())))
-                    .collect(),
+                    .collect::<Result<_, _>>()?,
             },
-        }
+        })
     }
 }
 

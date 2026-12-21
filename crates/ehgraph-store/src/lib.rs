@@ -34,16 +34,17 @@ pub use arrow_batch::{
 };
 pub use readonly::{
     Charged, CsrPolicy, DigestAlg, ExpectedDigests, ExpectedSnapshot, ImmutableDir, Integrity,
-    LegacyBinding, MetadataAdmission, OpenKind, ReadOnlyBudget, ReadOnlyOptions, RebuildReason,
-    Reservation, SnapshotBacking, SnapshotFiles, SnapshotSelector, VerifyLevel, Views,
+    LegacyAdmission, LegacyBinding, MetadataAdmission, OpenKind, ReadOnlyBudget, ReadOnlyOptions,
+    RebuildReason, Reservation, SnapshotBacking, SnapshotFiles, SnapshotSelector, VerifyLevel,
+    Views,
 };
 pub use state::{KeyLimits, KeyWindow, MaterializedGraph};
 pub use store::{
-    check_snapshot_entry, BackupNamespace, BackupPin, BackupPlan, CommitsSince, CompactCrash,
-    PreparedBackup,
-    CompactionReport, CsrMeta, DeactivateRequest, HeadFootprint, HistoryValidate, NsSummary,
-    SnapshotInfo, SnapshotMeta, SnapshotMetaFile, Store, StoreConfig, TxRequest, VersionInfo,
-    WriteOutcome, DEFAULT_SNAPSHOT_META_BYTES, MAX_SNAPSHOT_META_BYTES, MIN_SNAPSHOT_META_BYTES,
+    check_snapshot_entry, BackupHead, BackupInstance, BackupManifest, BackupNamespace, BackupPart,
+    BackupPin, BackupPlan, CommitsSince, CompactCrash, CompactionReport, CsrMeta,
+    DeactivateRequest, HeadFootprint, HistoryValidate, NsSummary, PreparedBackup, SnapshotInfo,
+    SnapshotMeta, SnapshotMetaFile, Store, StoreConfig, TxRequest, VersionInfo, WriteOutcome,
+    DEFAULT_SNAPSHOT_META_BYTES, MAX_SNAPSHOT_META_BYTES, MIN_SNAPSHOT_META_BYTES,
     RECENT_COMMITS_MAX, RECENT_COMMITS_MAX_BYTES, RECENT_COMMITS_TOTAL_MAX_BYTES,
     RESTORE_INCOMPLETE,
 };

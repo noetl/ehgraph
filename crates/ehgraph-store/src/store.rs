@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ehgraph_core::{
-    canonical_hash, now_ms, validate_namespace, ChangeBatch, EdgeInput, EhError, ErrorCode, Expect,
-    FrameBody, IdempotencyNote, NodeInput, SchemaConfig, Scope, StoredOp, WriteRequest,
-};
 use ehgraph_core::decode::{
     need, once, refuse_str, DecodeBudget, KeySeed, OptStringSeed, ScalarSeed, StringSeed,
 };
 use ehgraph_core::ScopeSeed;
+use ehgraph_core::{
+    canonical_hash, now_ms, validate_namespace, ChangeBatch, EdgeInput, EhError, ErrorCode, Expect,
+    FrameBody, IdempotencyNote, NodeInput, SchemaConfig, Scope, StoredOp, WriteRequest,
+};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +20,12 @@ use crate::arrow_batch::{
     batches_to_ipc, edges_to_batch, ipc_to_edges, ipc_to_nodes, nodes_to_batch,
 };
 use crate::arrow_view::{ArrowView, TableKind};
-use crate::csr::{validate_full, write_csr, CsrBuild, CsrIdentity, CsrLayout, SliceSource, CSR_LAYOUT_VERSION};
-use crate::format::{current_format, decode_marked, legacy_format, CSR_DIGEST_ALG, CSR_SNAPSHOT_FORMAT};
+use crate::csr::{
+    validate_full, write_csr, CsrBuild, CsrIdentity, CsrLayout, SliceSource, CSR_LAYOUT_VERSION,
+};
+use crate::format::{
+    current_format, decode_marked, legacy_format, CSR_DIGEST_ALG, CSR_SNAPSHOT_FORMAT,
+};
 use crate::mapped::SnapshotBytes;
 use crate::vdigest::{fsverity_digest, hex};
 
@@ -310,85 +314,195 @@ enum Removal {
     Dir(PathBuf),
 }
 
+impl Removal {
+    fn path(&self) -> &Path {
+        match self {
+            Removal::File(path) | Removal::Dir(path) => path,
+        }
+    }
+}
+
 /// Backup pins and the deletions deferred while any is held (section 4.1).
 #[derive(Default)]
 struct Removals {
     pins: u32,
     deferred: Vec<Removal>,
+    /// Parent directories whose entry removals are not durable yet (P2#4, Codex round
+    /// 3): every successful removal, of a file or of a directory, queues its parent;
+    /// a parent leaves the queue only once its fsync succeeded (or the directory is
+    /// gone). Kept independently of `deferred`, so a removal that succeeded but whose
+    /// parent fsync failed is retried at every later drain and immediate removal until
+    /// it is durable (remove, then fsync the parent).
+    pending_syncs: Vec<PathBuf>,
+    /// Test flag ([`Store::testing_disable_backup_pins`]): pins are counted but defer
+    /// nothing, so the no-pin failure mode of section 4.1 can be exercised.
+    defer_disabled: bool,
 }
 
 impl Removals {
     /// Remove `items` now, or defer them while a [`BackupPin`] is held. A failed
     /// immediate part removal is returned (the caller's error, as before the pin
-    /// existed); a failed directory removal is logged.
+    /// existed); a failed directory removal is logged. Every successful removal
+    /// queues its parent for fsync, and then every pending parent (this call's and
+    /// any left by earlier failures) is fsynced: a failure is returned and the parent
+    /// stays queued.
     fn remove_or_defer(&mut self, items: Vec<Removal>) -> Result<(), EhError> {
-        if self.pins > 0 {
+        if self.pins > 0 && !self.defer_disabled {
             self.deferred.extend(items);
             return Ok(());
         }
-        let mut dirs_to_sync: Vec<PathBuf> = Vec::new();
         for item in items {
             match &item {
                 Removal::File(path) => {
                     fs::remove_file(path)?;
-                    if let Some(parent) = path.parent() {
-                        if !dirs_to_sync.iter().any(|d| d == parent) {
-                            dirs_to_sync.push(parent.to_path_buf());
-                        }
-                    }
+                    self.queue_sync(path);
                 }
-                Removal::Dir(path) => {
-                    if let Err(err) = fs::remove_dir_all(path) {
+                Removal::Dir(path) => match fs::remove_dir_all(path) {
+                    Ok(()) => self.queue_sync(path),
+                    Err(err) => {
                         tracing::warn!(dir = %path.display(), %err, "could not remove a retired snapshot");
                     }
-                }
+                },
             }
         }
-        for dir in dirs_to_sync {
-            fsync_dir(&dir)?;
-        }
-        Ok(())
+        self.sync_pending()
     }
 
     fn pin(&mut self) {
         self.pins += 1;
     }
 
-    /// Drop one pin; at zero, drain the deferred list. `Drop` cannot fail: a removal
-    /// that fails (other than "already gone") is logged and kept for the next drain.
+    /// Drop one pin; at zero, drain. `Drop` cannot fail: a removal that fails (other
+    /// than "already gone") is logged and kept for the next drain, and so is a
+    /// parent whose fsync fails.
     fn unpin(&mut self) {
         self.pins = self.pins.saturating_sub(1);
-        if self.pins > 0 || self.deferred.is_empty() {
+        if self.pins == 0 {
+            self.drain();
+        }
+    }
+
+    /// Perform the deferred removals, queue the parent of each one that is gone (a
+    /// removal that succeeded, or found the entry already gone, possibly removed by
+    /// an earlier drain whose parent fsync failed), then fsync every pending parent.
+    /// Failures are logged and kept for the next drain.
+    fn drain(&mut self) {
+        if self.deferred.is_empty() && self.pending_syncs.is_empty() {
             return;
         }
         let mut kept = Vec::new();
-        let mut dirs_to_sync: Vec<PathBuf> = Vec::new();
         for item in std::mem::take(&mut self.deferred) {
-            let (path, result) = match &item {
-                Removal::File(path) => (path, fs::remove_file(path)),
-                Removal::Dir(path) => (path, fs::remove_dir_all(path)),
+            let result = match &item {
+                Removal::File(path) => fs::remove_file(path),
+                Removal::Dir(path) => fs::remove_dir_all(path),
             };
             match result {
-                Ok(()) => {
-                    if let (Removal::File(_), Some(parent)) = (&item, path.parent()) {
-                        if !dirs_to_sync.iter().any(|d| d == parent) {
-                            dirs_to_sync.push(parent.to_path_buf());
-                        }
-                    }
+                Ok(()) => self.queue_sync(item.path()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.queue_sync(item.path())
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    tracing::warn!(path = %path.display(), %err, "could not perform a removal deferred by a backup; retrying at the next drain");
+                    tracing::warn!(path = %item.path().display(), %err, "could not perform a removal deferred by a backup; retrying at the next drain");
                     kept.push(item);
                 }
             }
         }
-        for dir in dirs_to_sync {
-            if let Err(err) = fsync_dir(&dir) {
-                tracing::warn!(dir = %dir.display(), %err, "could not fsync after deferred removals");
+        self.deferred = kept;
+        // Each failure was logged, and its parent stays queued.
+        let _ = self.sync_pending();
+    }
+
+    /// Queue the parent directory of removed entry `removed` for fsync (once).
+    fn queue_sync(&mut self, removed: &Path) {
+        if let Some(parent) = removed.parent() {
+            if !self.pending_syncs.iter().any(|dir| dir == parent) {
+                self.pending_syncs.push(parent.to_path_buf());
             }
         }
-        self.deferred = kept;
+    }
+
+    /// Fsync every queued parent directory. One whose fsync succeeded, or that no
+    /// longer exists (nothing in it is left to make durable), leaves the queue; one
+    /// whose fsync failed is logged and stays queued. Returns the first failure.
+    fn sync_pending(&mut self) -> Result<(), EhError> {
+        let mut first: Option<EhError> = None;
+        self.pending_syncs.retain(|dir| match sync_removal_parent(dir) {
+            Ok(()) => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                tracing::warn!(dir = %dir.display(), %err, "could not fsync a directory after removals; retrying at the next removal or drain");
+                if first.is_none() {
+                    first = Some(EhError::unavailable(format!(
+                        "could not fsync {} after removals: {err}",
+                        dir.display()
+                    )));
+                }
+                true
+            }
+        });
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// Fsync directory `dir` after entries in it were removed (with an injected failure
+/// and a log of successful fsyncs in this crate's unit tests).
+fn sync_removal_parent(dir: &Path) -> std::io::Result<()> {
+    if removal_sync_fault(dir) {
+        return Err(std::io::Error::other(format!(
+            "injected I/O error fsyncing {} (test hook)",
+            dir.display()
+        )));
+    }
+    File::open(dir)?.sync_all()?;
+    record_removal_sync(dir);
+    Ok(())
+}
+
+#[cfg(test)]
+fn removal_sync_fault(dir: &Path) -> bool {
+    removal_sync_hooks::fails(dir)
+}
+
+#[cfg(not(test))]
+fn removal_sync_fault(_dir: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn record_removal_sync(dir: &Path) {
+    removal_sync_hooks::record(dir);
+}
+
+#[cfg(not(test))]
+fn record_removal_sync(_dir: &Path) {}
+
+/// Thread-local fault injection and fsync log for [`sync_removal_parent`] (unit tests).
+#[cfg(test)]
+mod removal_sync_hooks {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static LOG: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Every fsync of exactly `dir` on this thread fails until cleared with `None`.
+    pub(super) fn fail(dir: Option<PathBuf>) {
+        FAIL.with(|fail| *fail.borrow_mut() = dir);
+    }
+
+    pub(super) fn fails(dir: &Path) -> bool {
+        FAIL.with(|fail| fail.borrow().as_deref() == Some(dir))
+    }
+
+    pub(super) fn record(dir: &Path) {
+        LOG.with(|log| log.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    /// The directories fsynced successfully on this thread since the last call.
+    pub(super) fn take() -> Vec<PathBuf> {
+        LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
     }
 }
 
@@ -789,7 +903,10 @@ impl SnapshotMetaFile {
         if let Some(ns) = &self.namespace {
             // The namespace error quotes the input whole: keep the message bounded.
             if ehgraph_core::validate_namespace(ns).is_err() {
-                return Err(format!("meta.json namespace {} is not a valid namespace", shown(ns)));
+                return Err(format!(
+                    "meta.json namespace {} is not a valid namespace",
+                    shown(ns)
+                ));
             }
         }
         if v3 {
@@ -970,6 +1087,119 @@ pub(crate) fn cover(manifest: &Manifest) -> u64 {
         .max(manifest.floor_version)
 }
 
+/// A backed-up `manifest.json`, decoded and checked exactly as the writable open
+/// does (`decode_marked` plus the section-4 entry rules, canonical v3 relations
+/// included), for the restore preflight (4.2 step 5). Read-only: nothing here writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupManifest {
+    pub format: u32,
+    pub version: u64,
+    pub namespace: String,
+    pub floor_version: u64,
+    pub parts: Vec<BackupPart>,
+    pub snapshots: Vec<SnapshotMeta>,
+}
+
+/// One sealed part a [`BackupManifest`] names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupPart {
+    /// Path relative to the namespace directory (`changelog/<name>`).
+    pub file: String,
+    pub last_version: u64,
+    /// The part file's exact length.
+    pub bytes: u64,
+}
+
+impl BackupManifest {
+    /// Decode and check `bytes`; `label` names the object in every error.
+    pub fn decode(bytes: &[u8], label: &Path) -> Result<Self, EhError> {
+        let manifest: Manifest = decode_marked(bytes, label)?;
+        check_manifest(&manifest).map_err(|detail| {
+            EhError::unavailable(format!("{} is damaged: {detail}", label.display()))
+        })?;
+        Ok(Self {
+            format: manifest.format,
+            version: manifest.version,
+            floor_version: manifest.floor_version,
+            parts: manifest
+                .parts
+                .iter()
+                .map(|part| BackupPart {
+                    file: part.file.clone(),
+                    last_version: part.last_version,
+                    bytes: part.bytes,
+                })
+                .collect(),
+            namespace: manifest.namespace,
+            snapshots: manifest.snapshots,
+        })
+    }
+
+    /// `cover = max(floor_version, max part.last_version)` (4.1).
+    pub fn cover(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(|part| part.last_version)
+            .max()
+            .unwrap_or(0)
+            .max(self.floor_version)
+    }
+
+    /// Every immutable leaf the manifest names, relative to the namespace directory,
+    /// in the same set [`Store::prepare_backup`] ships: the sealed parts, and per
+    /// snapshot `nodes.arrow`, `edges.arrow`, `graph.csr` (iff the entry has a `csr`
+    /// block) and `meta.json`.
+    pub fn leaves(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.parts.iter().map(|part| part.file.clone()).collect();
+        for snap in &self.snapshots {
+            let dir = format!("snapshots/{}", snap.snapshot_id);
+            out.push(format!("{dir}/nodes.arrow"));
+            out.push(format!("{dir}/edges.arrow"));
+            if snap.csr.is_some() {
+                out.push(format!("{dir}/graph.csr"));
+            }
+            out.push(format!("{dir}/meta.json"));
+        }
+        out
+    }
+}
+
+/// A backed-up `head.json`, decoded (`decode_marked`, unknown fields refused).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupHead {
+    pub graph_version: u64,
+    pub sealed_version: u64,
+    pub manifest_version: u64,
+}
+
+impl BackupHead {
+    pub fn decode(bytes: &[u8], label: &Path) -> Result<Self, EhError> {
+        let head: HeadFile = decode_marked(bytes, label)?;
+        Ok(Self {
+            graph_version: head.graph_version,
+            sealed_version: head.sealed_version,
+            manifest_version: head.manifest_version,
+        })
+    }
+}
+
+/// A backed-up `instance.json`'s identity, decoded (`decode_marked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupInstance {
+    pub instance_id: String,
+    pub domain: String,
+}
+
+impl BackupInstance {
+    pub fn decode(bytes: &[u8], label: &Path) -> Result<Self, EhError> {
+        let file: InstanceFile = decode_marked(bytes, label)?;
+        Ok(Self {
+            instance_id: file.instance_id,
+            domain: file.domain,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Budget-aware decoding of `SnapshotMeta` / `meta.json` for the read-only path
 // (5.2 step 0, R8-P2-02): the derived impls' field names, `deny_unknown_fields` and
@@ -1087,7 +1317,11 @@ impl<'de> Visitor<'de> for SnapshotMetaSeed<'_, '_> {
                     csr = Some(map.next_value_seed(OptCsrSeed(b))?);
                 }
                 other => {
-                    let fields = if self.file { META_FIELDS } else { &META_FIELDS[2..] };
+                    let fields = if self.file {
+                        META_FIELDS
+                    } else {
+                        &META_FIELDS[2..]
+                    };
                     return Err(de::Error::unknown_field(other, fields));
                 }
             }
@@ -1222,7 +1456,9 @@ impl Store {
         if cfg.instance_id.is_empty() || cfg.domain.is_empty() {
             return Err(EhError::invalid("instance_id and domain are required"));
         }
-        if !(MIN_SNAPSHOT_META_BYTES..=MAX_SNAPSHOT_META_BYTES).contains(&cfg.max_snapshot_meta_bytes) {
+        if !(MIN_SNAPSHOT_META_BYTES..=MAX_SNAPSHOT_META_BYTES)
+            .contains(&cfg.max_snapshot_meta_bytes)
+        {
             return Err(EhError::invalid(format!(
                 "max_snapshot_meta_bytes must be {MIN_SNAPSHOT_META_BYTES}..={MAX_SNAPSHOT_META_BYTES}, \
                  got {}",
@@ -1830,6 +2066,31 @@ impl Store {
             .unwrap_or(0)
     }
 
+    /// Test flag: while `disabled`, backup pins are still counted but defer no
+    /// removal (compaction and retention delete at once), so tests can show what the
+    /// pin prevents (section 4.1, "safety without the pin").
+    #[doc(hidden)]
+    pub fn testing_disable_backup_pins(&self, disabled: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.removals.defer_disabled = disabled;
+        }
+    }
+
+    /// Test hook: the next `count` `manifest.json` writes of this store fail with an
+    /// injected `UNAVAILABLE` I/O error before anything is written (R6-P1-04 fault
+    /// injection for seal, snapshot and compaction manifest writes).
+    #[doc(hidden)]
+    pub fn testing_fail_manifest_writes(&self, count: u32) {
+        let mut faults = MANIFEST_WRITE_FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        faults.retain(|(dir, _)| *dir != self.cfg.data_dir);
+        if count > 0 {
+            faults.push((self.cfg.data_dir.clone(), count));
+        }
+        MANIFEST_WRITE_FAULTS_ARMED.store(!faults.is_empty(), std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Paths of the removals deferred by backup pins (tests).
     #[doc(hidden)]
     pub fn testing_deferred_removals(&self) -> Vec<PathBuf> {
@@ -2197,13 +2458,25 @@ impl Store {
         let snapshot_id = match existing {
             Some(id) => id,
             None if new_floor == ns.head => {
-                write_snapshot_of(&self.cfg, namespace, &mut candidate, &ns.graph, &Scope::Full)?
-                    .snapshot_id
+                write_snapshot_of(
+                    &self.cfg,
+                    namespace,
+                    &mut candidate,
+                    &ns.graph,
+                    &Scope::Full,
+                )?
+                .snapshot_id
             }
             None => {
                 let at_floor = materialize_to(&self.cfg, namespace, &ns.manifest, new_floor)?;
-                write_snapshot_of(&self.cfg, namespace, &mut candidate, &at_floor, &Scope::Full)?
-                    .snapshot_id
+                write_snapshot_of(
+                    &self.cfg,
+                    namespace,
+                    &mut candidate,
+                    &at_floor,
+                    &Scope::Full,
+                )?
+                .snapshot_id
             }
         };
         if crash == Some(CompactCrash::BeforeManifest) {
@@ -2212,9 +2485,7 @@ impl Store {
 
         // 2. The new manifest: parts gone, floor raised, floor snapshot pinned.
         let dropped: Vec<u64> = candidates.iter().map(|p| p.seq).collect();
-        candidate
-            .parts
-            .retain(|part| !dropped.contains(&part.seq));
+        candidate.parts.retain(|part| !dropped.contains(&part.seq));
         candidate.floor_version = candidate.floor_version.max(new_floor);
         candidate.floor_snapshot = Some(snapshot_id.clone());
         candidate.version += 1;
@@ -2930,10 +3201,16 @@ fn write_snapshot_of(
         let label = snapshot_id.as_str();
         let csr = CsrLayout::open(SnapshotBytes::heap_copy(&csr_bytes), label)
             .map_err(|err| err.into_eh(&snapshot_id))?;
-        let nodes_view =
-            ArrowView::open(SnapshotBytes::heap_copy(&node_bytes), TableKind::Nodes, label)?;
-        let edges_view =
-            ArrowView::open(SnapshotBytes::heap_copy(&edge_bytes), TableKind::Edges, label)?;
+        let nodes_view = ArrowView::open(
+            SnapshotBytes::heap_copy(&node_bytes),
+            TableKind::Nodes,
+            label,
+        )?;
+        let edges_view = ArrowView::open(
+            SnapshotBytes::heap_copy(&edge_bytes),
+            TableKind::Edges,
+            label,
+        )?;
         validate_full(&csr, &nodes_view, &edges_view)?;
     }
     let arrow_bytes = (node_bytes.len() as u64)
@@ -2973,7 +3250,9 @@ fn write_snapshot_of(
     meta_file.check().map_err(EhError::invalid)?;
     let meta_json = serde_json::to_vec_pretty(&meta_file)?;
     check_meta_limits(&meta_json, cfg.max_snapshot_meta_bytes)?;
-    let dir = ns_dir(cfg, namespace).join("snapshots").join(&info.snapshot_id);
+    let dir = ns_dir(cfg, namespace)
+        .join("snapshots")
+        .join(&info.snapshot_id);
     atomic_write(&dir.join("nodes.arrow"), &node_bytes)?;
     atomic_write(&dir.join("edges.arrow"), &edge_bytes)?;
     atomic_write(&dir.join("graph.csr"), &csr_bytes)?;
@@ -3095,18 +3374,55 @@ fn read_manifest(cfg: &StoreConfig, namespace: &str) -> Result<Manifest, EhError
     }
     let manifest: Manifest = decode_marked(&fs::read(&path)?, &path)?;
     check_manifest(&manifest).map_err(|detail| {
-        EhError::unavailable(format!(
-            "{} is damaged: {detail}",
-            path.display()
-        ))
+        EhError::unavailable(format!("{} is damaged: {detail}", path.display()))
     })?;
     Ok(manifest)
+}
+
+/// Fast path of the manifest-write test hook: false unless a test armed a fault.
+static MANIFEST_WRITE_FAULTS_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Data directories whose next N manifest writes fail
+/// ([`Store::testing_fail_manifest_writes`]). Keyed by data directory, so tests
+/// running in parallel in one process never see each other's faults.
+static MANIFEST_WRITE_FAULTS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+/// Consume one armed manifest-write fault for `data_dir`, if any.
+fn take_manifest_write_fault(data_dir: &Path) -> bool {
+    if !MANIFEST_WRITE_FAULTS_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let mut faults = MANIFEST_WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(pos) = faults
+        .iter()
+        .position(|(dir, left)| dir == data_dir && *left > 0)
+    else {
+        return false;
+    };
+    faults[pos].1 -= 1;
+    if faults[pos].1 == 0 {
+        faults.remove(pos);
+    }
+    MANIFEST_WRITE_FAULTS_ARMED.store(!faults.is_empty(), std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 /// Write `manifest` at its canonical format ([`manifest_format`]) and, once the write
 /// succeeded, commit that format to `manifest` (R7-P1-01), so the in-memory manifest
 /// always equals the decoded `manifest.json`. On failure `manifest` is unchanged.
-fn write_manifest(cfg: &StoreConfig, namespace: &str, manifest: &mut Manifest) -> Result<(), EhError> {
+fn write_manifest(
+    cfg: &StoreConfig,
+    namespace: &str,
+    manifest: &mut Manifest,
+) -> Result<(), EhError> {
+    if take_manifest_write_fault(&cfg.data_dir) {
+        return Err(EhError::unavailable(format!(
+            "injected EIO writing namespaces/{namespace}/manifest.json (test hook)"
+        )));
+    }
     let mut out = manifest.clone();
     out.format = manifest_format(&out);
     atomic_write(
@@ -3274,4 +3590,136 @@ fn part_key_info(
         }
     }
     Ok((max_ts, has_keys))
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    /// A snapshot-like directory with one file in it, under `parent`.
+    fn snapshot_dir(parent: &Path, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("meta.json"), b"{}").unwrap();
+        dir
+    }
+
+    /// P2#4 (Codex round 3): a directory removal queues its parent for fsync like a
+    /// file removal does, immediately and when deferred by a pin, and the parent is
+    /// fsynced before the removal is reported done.
+    #[test]
+    fn directory_removals_fsync_their_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshots = tmp.path().join("snapshots");
+        fs::create_dir(&snapshots).unwrap();
+        let parts = tmp.path().join("parts");
+        fs::create_dir(&parts).unwrap();
+        let mut removals = Removals::default();
+
+        // Immediate: a directory and a file, each parent fsynced once.
+        let dir = snapshot_dir(&snapshots, "snap-1");
+        let part = parts.join("0001.part");
+        fs::write(&part, b"part").unwrap();
+        removal_sync_hooks::take();
+        removals
+            .remove_or_defer(vec![Removal::Dir(dir.clone()), Removal::File(part.clone())])
+            .unwrap();
+        assert!(!dir.exists() && !part.exists());
+        assert_eq!(
+            removal_sync_hooks::take(),
+            vec![snapshots.clone(), parts.clone()]
+        );
+        assert!(removals.pending_syncs.is_empty());
+
+        // Deferred by a pin: nothing happens until the last pin drops, then the
+        // directory is removed and its parent fsynced.
+        let dir = snapshot_dir(&snapshots, "snap-2");
+        removals.pin();
+        removals
+            .remove_or_defer(vec![Removal::Dir(dir.clone())])
+            .unwrap();
+        assert!(dir.exists());
+        assert!(removal_sync_hooks::take().is_empty());
+        removals.unpin();
+        assert!(!dir.exists());
+        assert_eq!(removal_sync_hooks::take(), vec![snapshots.clone()]);
+        assert!(removals.deferred.is_empty());
+        assert!(removals.pending_syncs.is_empty());
+    }
+
+    /// P2#4 (Codex round 3): a removal that succeeded but whose parent fsync failed
+    /// keeps that parent queued, independently of the deferred list, and every later
+    /// drain or immediate removal retries the fsync until it succeeds; only then does
+    /// the parent leave the queue.
+    #[test]
+    fn a_failed_parent_fsync_after_a_removal_is_kept_and_retried_until_it_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshots = tmp.path().join("snapshots");
+        fs::create_dir(&snapshots).unwrap();
+        let parts = tmp.path().join("parts");
+        fs::create_dir(&parts).unwrap();
+        let mut removals = Removals::default();
+
+        // Deferred removals drained while the parent fsync fails: both removals
+        // happen, the deferred list empties, and the parent stays queued.
+        let dir = snapshot_dir(&snapshots, "snap-1");
+        let part = parts.join("0001.part");
+        fs::write(&part, b"part").unwrap();
+        removals.pin();
+        removals
+            .remove_or_defer(vec![Removal::Dir(dir.clone()), Removal::File(part.clone())])
+            .unwrap();
+        removal_sync_hooks::fail(Some(snapshots.clone()));
+        removal_sync_hooks::take();
+        removals.unpin();
+        assert!(!dir.exists() && !part.exists());
+        assert!(removals.deferred.is_empty());
+        assert_eq!(removals.pending_syncs, vec![snapshots.clone()]);
+        assert_eq!(removal_sync_hooks::take(), vec![parts.clone()]);
+
+        // A later drain (another backup's last pin) retries it: still failing, still
+        // queued.
+        removals.pin();
+        removals.unpin();
+        assert_eq!(removals.pending_syncs, vec![snapshots.clone()]);
+        assert!(removal_sync_hooks::take().is_empty());
+
+        // An immediate removal elsewhere retries it too and reports the failure,
+        // while its own parent is fsynced and leaves the queue.
+        let part = parts.join("0002.part");
+        fs::write(&part, b"part").unwrap();
+        let err = removals
+            .remove_or_defer(vec![Removal::File(part.clone())])
+            .unwrap_err();
+        assert!(err.message.contains("injected"), "{}", err.message);
+        assert!(!part.exists());
+        assert_eq!(removals.pending_syncs, vec![snapshots.clone()]);
+        assert_eq!(removal_sync_hooks::take(), vec![parts.clone()]);
+
+        // Once the fsync succeeds the parent leaves the queue, and is not fsynced
+        // again by later drains.
+        removal_sync_hooks::fail(None);
+        removals.pin();
+        removals.unpin();
+        assert!(removals.pending_syncs.is_empty());
+        assert_eq!(removal_sync_hooks::take(), vec![snapshots.clone()]);
+        removals.pin();
+        removals.unpin();
+        assert!(removal_sync_hooks::take().is_empty());
+
+        // The same through an immediate directory removal whose parent fsync fails:
+        // the error is returned, the parent stays queued, and the next immediate
+        // removal retries it and succeeds.
+        let dir = snapshot_dir(&snapshots, "snap-2");
+        removal_sync_hooks::fail(Some(snapshots.clone()));
+        assert!(removals
+            .remove_or_defer(vec![Removal::Dir(dir.clone())])
+            .is_err());
+        assert!(!dir.exists());
+        assert_eq!(removals.pending_syncs, vec![snapshots.clone()]);
+        removal_sync_hooks::fail(None);
+        removals.remove_or_defer(Vec::new()).unwrap();
+        assert!(removals.pending_syncs.is_empty());
+        assert_eq!(removal_sync_hooks::take(), vec![snapshots.clone()]);
+    }
 }

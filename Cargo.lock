@@ -502,11 +502,13 @@ name = "ehgraph-backup"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ehgraph-backup",
  "ehgraph-core",
  "ehgraph-store",
  "jsonwebtoken",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

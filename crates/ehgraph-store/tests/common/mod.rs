@@ -77,8 +77,14 @@ pub fn write(store: &Store, nodes: Vec<NodeInput>, edges: Vec<EdgeInput>, ts: i6
 /// ids are covered by the golden fixtures and the builder tests.)
 pub fn seed(store: &Store) {
     let nodes = (0..40).map(node_input).collect();
-    let mut edges: Vec<EdgeInput> = (0..40).map(|i| edge_input(&dev(i), &dev((i + 1) % 40), "LINK")).collect();
-    edges.extend((0..40).step_by(5).map(|i| edge_input(&dev(i), &dev((i + 17) % 40), "CHORD")));
+    let mut edges: Vec<EdgeInput> = (0..40)
+        .map(|i| edge_input(&dev(i), &dev((i + 1) % 40), "LINK"))
+        .collect();
+    edges.extend(
+        (0..40)
+            .step_by(5)
+            .map(|i| edge_input(&dev(i), &dev((i + 17) % 40), "CHORD")),
+    );
     edges.push(edge_input(&dev(7), &dev(7), "SELF"));
     edges.push(edge_input(&dev(1), &dev(2), "ALSO"));
     write(store, nodes, edges, 10);
@@ -141,9 +147,23 @@ pub fn make_v2(data: &Path, id: &str) {
             snap.as_object_mut().unwrap().remove("csr");
         }
     }
-    let has_csr = manifest["snapshots"].as_array().unwrap().iter().any(|s| s.get("csr").is_some());
-    let compacted = manifest.get("floor_version").and_then(Value::as_u64).unwrap_or(0) > 0;
-    let format = if has_csr { 3 } else if compacted { 2 } else { 1 };
+    let has_csr = manifest["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s.get("csr").is_some());
+    let compacted = manifest
+        .get("floor_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0;
+    let format = if has_csr {
+        3
+    } else if compacted {
+        2
+    } else {
+        1
+    };
     manifest["format"] = Value::from(format);
     put_json(&manifest_path(data), &manifest);
 }
@@ -239,9 +259,16 @@ pub fn install_csr(data: Option<&Path>, dir: &Path, bytes: &[u8]) {
 /// manifest), leaving `graph.csr` and its header untouched.
 pub fn install_arrow(data: Option<&Path>, dir: &Path, name: &str, bytes: &[u8]) {
     fs::write(dir.join(name), bytes).unwrap();
-    let key = if name == "nodes.arrow" { "nodes_digest" } else { "edges_digest" };
+    let key = if name == "nodes.arrow" {
+        "nodes_digest"
+    } else {
+        "edges_digest"
+    };
     let digest = hex(&fsverity_digest(bytes));
-    let total = |dir: &Path| fs::metadata(dir.join("nodes.arrow")).unwrap().len() + fs::metadata(dir.join("edges.arrow")).unwrap().len();
+    let total = |dir: &Path| {
+        fs::metadata(dir.join("nodes.arrow")).unwrap().len()
+            + fs::metadata(dir.join("edges.arrow")).unwrap().len()
+    };
     let bytes_total = total(dir);
     let mut meta = json(&dir.join("meta.json"));
     meta["csr"][key] = Value::from(digest.clone());
@@ -311,11 +338,20 @@ pub fn golden(path: &Path, bytes: &[u8]) {
         return;
     }
     let want = fs::read(path).unwrap_or_else(|err| {
-        panic!("golden file {} is missing ({err}); run with EHGRAPH_BLESS=1 to create it", path.display())
+        panic!(
+            "golden file {} is missing ({err}); run with EHGRAPH_BLESS=1 to create it",
+            path.display()
+        )
     });
-    assert!(want == bytes, "{} differs from the writer's output", path.display());
+    assert!(
+        want == bytes,
+        "{} differs from the writer's output",
+        path.display()
+    );
 }
 
 pub fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
 }

@@ -630,7 +630,8 @@ impl<'de, E: serde::de::Error> serde::Deserializer<'de> for BufferedDe<E> {
                 Ok(value)
             }
             Buffered::Map(entries) => {
-                let mut map = serde::de::value::MapDeserializer::<'de, _, E>::new(entries.into_iter());
+                let mut map =
+                    serde::de::value::MapDeserializer::<'de, _, E>::new(entries.into_iter());
                 let value = visitor.visit_map(&mut map)?;
                 map.end()?;
                 Ok(value)

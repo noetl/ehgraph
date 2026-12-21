@@ -234,7 +234,10 @@ mod tests {
             }
             assert_eq!(hasher.finish(), want, "streamed len {len}");
             let mut chunk = vec![0u8; 1000];
-            assert_eq!(digest_source(&crate::mapped::Mem(&data), &mut chunk).unwrap(), want);
+            assert_eq!(
+                digest_source(&crate::mapped::Mem(&data), &mut chunk).unwrap(),
+                want
+            );
         }
     }
 
@@ -282,7 +285,11 @@ mod tests {
         let half = hash_block(&h0.repeat(128));
         let mib = hash_block(&[half, half].concat());
         let roots: [[u8; 32]; 5] = [[0; 32], h0, h0, two, mib];
-        for ((size, root), pinned) in ZERO_SIZES.iter().zip(roots).zip(FSVERITY_UTILS_ZERO_VECTORS) {
+        for ((size, root), pinned) in ZERO_SIZES
+            .iter()
+            .zip(roots)
+            .zip(FSVERITY_UTILS_ZERO_VECTORS)
+        {
             let data = vec![0u8; *size];
             assert_eq!(reference_root(&data), root, "root of {size} B");
             let mut desc = [0u8; 256];
@@ -292,7 +299,11 @@ mod tests {
             let digest = fsverity_digest(&data);
             assert_eq!(digest, sha256(&desc), "descriptor of {size} B");
             if let Some(want) = pinned {
-                assert_eq!(hex(&digest), want, "fsverity-utils digest of {size} zero bytes");
+                assert_eq!(
+                    hex(&digest),
+                    want,
+                    "fsverity-utils digest of {size} zero bytes"
+                );
             }
         }
     }

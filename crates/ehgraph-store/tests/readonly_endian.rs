@@ -22,11 +22,15 @@ use ehgraph_core::{Edge, ErrorCode, Node};
 use ehgraph_store::csr::{write_csr, CsrBuild, CsrIdentity, SliceSource};
 use ehgraph_store::sys::{big_endian_host, simulate_big_endian_host};
 use ehgraph_store::{
-    ipc_to_edges, ipc_to_nodes, CsrPolicy, ExpectedSnapshot, LegacyBinding, OpenKind, ReadOnlyOptions, RebuildReason, SnapshotBacking,
-    SnapshotFiles, SnapshotSelector, VerifyLevel,
+    ipc_to_edges, ipc_to_nodes, CsrPolicy, ExpectedSnapshot, LegacyBinding, OpenKind,
+    ReadOnlyOptions, RebuildReason, SnapshotBacking, SnapshotFiles, SnapshotSelector, VerifyLevel,
 };
 
-fn open(data: &std::path::Path, id: &str, o: &ReadOnlyOptions) -> Result<SnapshotFiles, ehgraph_core::EhError> {
+fn open(
+    data: &std::path::Path,
+    id: &str,
+    o: &ReadOnlyOptions,
+) -> Result<SnapshotFiles, ehgraph_core::EhError> {
     SnapshotFiles::open_in_data_dir(data, NS, SnapshotSelector::Id(id.to_string()), o)
 }
 
@@ -40,8 +44,12 @@ fn fallback() -> ReadOnlyOptions {
 fn rows(snap: &SnapshotFiles) -> (Vec<Node>, Vec<Edge>) {
     match snap.backing() {
         SnapshotBacking::Heap(views) | SnapshotBacking::Mapped(views) => (
-            (0..views.nodes.rows() as u32).map(|r| views.nodes.node(r).unwrap()).collect(),
-            (0..views.edges.rows() as u32).map(|r| views.edges.edge(r).unwrap()).collect(),
+            (0..views.nodes.rows() as u32)
+                .map(|r| views.nodes.node(r).unwrap())
+                .collect(),
+            (0..views.edges.rows() as u32)
+                .map(|r| views.edges.edge(r).unwrap())
+                .collect(),
         ),
         SnapshotBacking::LegacyOwned { nodes, edges, .. } => ((**nodes).clone(), (**edges).clone()),
     }
@@ -85,8 +93,16 @@ fn big_endian_strict_refuses_v3_as_unsupported() {
         let mut o = opts();
         o.verify = verify;
         let err = open(dir.path(), &id, &o).unwrap_err();
-        assert!(is_unsupported_big_endian(&err), "{verify:?}: {}", err.message);
-        assert_eq!(o.budget.owned_in_use(), 0, "{verify:?}: the refused open released its charges");
+        assert!(
+            is_unsupported_big_endian(&err),
+            "{verify:?}: {}",
+            err.message
+        );
+        assert_eq!(
+            o.budget.owned_in_use(),
+            0,
+            "{verify:?}: the refused open released its charges"
+        );
         assert_eq!(o.budget.mapped_in_use(), 0);
     }
     let sdir = snap_dir(dir.path(), &id);
@@ -119,15 +135,23 @@ fn big_endian_fallback_rebuilds_from_arrow() {
     for verify in [VerifyLevel::Full, VerifyLevel::Rebuild] {
         let mut o = fallback();
         o.verify = verify;
-        let snap = open(dir.path(), &id, &o).unwrap_or_else(|err| panic!("{verify:?}: {}", err.message));
+        let snap =
+            open(dir.path(), &id, &o).unwrap_or_else(|err| panic!("{verify:?}: {}", err.message));
         match snap.kind() {
             OpenKind::ArrowRebuild {
                 reason: RebuildReason::CsrRefused(detail),
             } => assert!(detail.contains("big-endian"), "{verify:?}: {detail}"),
             other => panic!("{verify:?}: {other:?}"),
         }
-        assert_eq!(rows(&snap), little, "{verify:?}: the rebuild equals the little-endian views");
-        assert!(o.budget.owned_in_use() > 0, "the rebuilt graph stays charged");
+        assert_eq!(
+            rows(&snap),
+            little,
+            "{verify:?}: the rebuild equals the little-endian views"
+        );
+        assert!(
+            o.budget.owned_in_use() > 0,
+            "the rebuilt graph stays charged"
+        );
         drop(snap);
         assert_eq!(o.budget.owned_in_use(), 0);
     }
@@ -139,7 +163,12 @@ fn big_endian_fallback_rebuilds_from_arrow() {
         digests: None,
     };
     let snap = SnapshotFiles::open_dir(&sdir, &expect, &fallback()).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::CsrRefused(_) }));
+    assert!(matches!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::CsrRefused(_)
+        }
+    ));
     assert_eq!(rows(&snap), little);
 }
 
@@ -166,7 +195,12 @@ fn big_endian_keeps_corruption_checks() {
     assert!(err.message.contains("is damaged"), "{}", err.message);
     assert!(!err.message.contains("unsupported"), "{}", err.message);
     let snap = open(dir.path(), &id, &fallback()).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::CsrRefused(_) }));
+    assert!(matches!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::CsrRefused(_)
+        }
+    ));
     assert_eq!(rows(&snap), little);
     drop(snap);
 
@@ -178,8 +212,19 @@ fn big_endian_keeps_corruption_checks() {
     fs::write(sdir.join("nodes.arrow"), &nodes).unwrap();
     for o in [opts(), fallback()] {
         let err = open(dir.path(), &id, &o).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unavailable, "{:?}: {}", o.csr, err.message);
-        assert!(err.message.contains("digest"), "{:?}: {}", o.csr, err.message);
+        assert_eq!(
+            err.code,
+            ErrorCode::Unavailable,
+            "{:?}: {}",
+            o.csr,
+            err.message
+        );
+        assert!(
+            err.message.contains("digest"),
+            "{:?}: {}",
+            o.csr,
+            err.message
+        );
         assert_eq!(o.budget.owned_in_use(), 0);
     }
 }
@@ -193,7 +238,10 @@ fn install_foreign_identity(data: &std::path::Path, id: &str, namespace: &str, s
     let original = fs::read(sdir.join("graph.csr")).unwrap();
     let nodes = ipc_to_nodes(&fs::read(sdir.join("nodes.arrow")).unwrap()).unwrap();
     let edges = ipc_to_edges(&fs::read(sdir.join("edges.arrow")).unwrap()).unwrap();
-    let src = SliceSource { nodes: &nodes, edges: &edges };
+    let src = SliceSource {
+        nodes: &nodes,
+        edges: &edges,
+    };
     let build = CsrBuild::from_source(&src).unwrap();
     let digest = |at: usize| -> [u8; 32] { original[at..at + 32].try_into().unwrap() };
     let bytes = write_csr(
@@ -244,7 +292,12 @@ fn big_endian_refuses_foreign_csr_identity_before_unsupported() {
         // The little-endian classification the big-endian path must reproduce.
         for o in [opts(), fallback()] {
             let err = open(dir.path(), &id, &o).map(|_| ()).unwrap_err();
-            assert!(is_identity_error(&err), "native {what} {:?}: {}", o.csr, err.message);
+            assert!(
+                is_identity_error(&err),
+                "native {what} {:?}: {}",
+                o.csr,
+                err.message
+            );
         }
 
         let _be = simulate_big_endian_host();
@@ -252,13 +305,30 @@ fn big_endian_refuses_foreign_csr_identity_before_unsupported() {
             for mut o in [opts(), fallback()] {
                 o.verify = verify;
                 let err = match open(dir.path(), &id, &o) {
-                    Ok(snap) => panic!("{what} {:?} {verify:?}: opened as {:?}", o.csr, snap.kind()),
+                    Ok(snap) => {
+                        panic!("{what} {:?} {verify:?}: opened as {:?}", o.csr, snap.kind())
+                    }
                     Err(err) => err,
                 };
-                assert!(is_identity_error(&err), "{what} {:?} {verify:?}: {}", o.csr, err.message);
+                assert!(
+                    is_identity_error(&err),
+                    "{what} {:?} {verify:?}: {}",
+                    o.csr,
+                    err.message
+                );
                 assert!(!is_unsupported_big_endian(&err), "{what}: {}", err.message);
-                assert_eq!(o.budget.owned_in_use(), 0, "{what} {:?} {verify:?}: owned released", o.csr);
-                assert_eq!(o.budget.mapped_in_use(), 0, "{what} {:?} {verify:?}: mapped released", o.csr);
+                assert_eq!(
+                    o.budget.owned_in_use(),
+                    0,
+                    "{what} {:?} {verify:?}: owned released",
+                    o.csr
+                );
+                assert_eq!(
+                    o.budget.mapped_in_use(),
+                    0,
+                    "{what} {:?} {verify:?}: mapped released",
+                    o.csr
+                );
             }
         }
         // Bundle mode.
@@ -272,9 +342,24 @@ fn big_endian_refuses_foreign_csr_identity_before_unsupported() {
                 Ok(snap) => panic!("bundle {what} {:?}: opened as {:?}", o.csr, snap.kind()),
                 Err(err) => err,
             };
-            assert!(is_identity_error(&err), "bundle {what} {:?}: {}", o.csr, err.message);
-            assert_eq!(o.budget.owned_in_use(), 0, "bundle {what} {:?}: owned released", o.csr);
-            assert_eq!(o.budget.mapped_in_use(), 0, "bundle {what} {:?}: mapped released", o.csr);
+            assert!(
+                is_identity_error(&err),
+                "bundle {what} {:?}: {}",
+                o.csr,
+                err.message
+            );
+            assert_eq!(
+                o.budget.owned_in_use(),
+                0,
+                "bundle {what} {:?}: owned released",
+                o.csr
+            );
+            assert_eq!(
+                o.budget.mapped_in_use(),
+                0,
+                "bundle {what} {:?}: mapped released",
+                o.csr
+            );
         }
     }
 
@@ -284,7 +369,12 @@ fn big_endian_refuses_foreign_csr_identity_before_unsupported() {
     let err = open(dir.path(), &id, &opts()).map(|_| ()).unwrap_err();
     assert!(is_unsupported_big_endian(&err), "{}", err.message);
     let snap = open(dir.path(), &id, &fallback()).unwrap();
-    assert!(matches!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::CsrRefused(_) }));
+    assert!(matches!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::CsrRefused(_)
+        }
+    ));
 }
 
 /// v2 snapshots (no `graph.csr`) still open on the big-endian path, in the data dir and
@@ -296,8 +386,15 @@ fn big_endian_v2_legacy_opens_still_work() {
     let (store, id) = store_with_snapshot(dir.path());
     drop(store);
     make_v2(dir.path(), &id);
-    let native = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts()).unwrap();
-    assert_eq!(native.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot });
+    let native =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &opts())
+            .unwrap();
+    assert_eq!(
+        native.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    );
     let little = rows(&native);
     drop(native);
 
@@ -311,13 +408,28 @@ fn big_endian_v2_legacy_opens_still_work() {
 
     let _be = simulate_big_endian_host();
     let o = opts();
-    let snap = SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
-    assert_eq!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot });
-    assert_eq!(rows(&snap), little, "the endian-neutral decode equals arrow-ipc's");
+    let snap =
+        SnapshotFiles::open_in_data_dir(dir.path(), NS, SnapshotSelector::LatestFull, &o).unwrap();
+    assert_eq!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    );
+    assert_eq!(
+        rows(&snap),
+        little,
+        "the endian-neutral decode equals arrow-ipc's"
+    );
     drop(snap);
     assert_eq!(o.budget.owned_in_use(), 0);
 
     let snap = SnapshotFiles::open_v2_snapshot_dir(&sdir, &bind, &opts()).unwrap();
-    assert_eq!(snap.kind(), OpenKind::ArrowRebuild { reason: RebuildReason::V2Snapshot });
+    assert_eq!(
+        snap.kind(),
+        OpenKind::ArrowRebuild {
+            reason: RebuildReason::V2Snapshot
+        }
+    );
     assert_eq!(rows(&snap), little);
 }

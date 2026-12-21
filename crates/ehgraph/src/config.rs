@@ -419,23 +419,39 @@ mod tests {
     #[test]
     fn max_snapshot_meta_bytes_defaults_and_reaches_the_store_config() {
         let cfg = parse("").unwrap();
-        assert_eq!(cfg.store.max_snapshot_meta_bytes, ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES);
+        assert_eq!(
+            cfg.store.max_snapshot_meta_bytes,
+            ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES
+        );
         assert_eq!(
             cfg.store_config().max_snapshot_meta_bytes,
             ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES
         );
-        assert_eq!(StoreSection::default().max_snapshot_meta_bytes, ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES);
+        assert_eq!(
+            StoreSection::default().max_snapshot_meta_bytes,
+            ehgraph_store::DEFAULT_SNAPSHOT_META_BYTES
+        );
         let cfg = parse("max_snapshot_meta_bytes = 4194304").unwrap();
         assert_eq!(cfg.store_config().max_snapshot_meta_bytes, 4 << 20);
     }
 
     #[test]
     fn max_snapshot_meta_bytes_outside_its_range_is_refused_at_load() {
-        for bad in [ehgraph_store::MIN_SNAPSHOT_META_BYTES - 1, ehgraph_store::MAX_SNAPSHOT_META_BYTES + 1] {
+        for bad in [
+            ehgraph_store::MIN_SNAPSHOT_META_BYTES - 1,
+            ehgraph_store::MAX_SNAPSHOT_META_BYTES + 1,
+        ] {
             let err = parse(&format!("max_snapshot_meta_bytes = {bad}")).unwrap_err();
-            assert!(err.message.contains("max_snapshot_meta_bytes"), "{}", err.message);
+            assert!(
+                err.message.contains("max_snapshot_meta_bytes"),
+                "{}",
+                err.message
+            );
         }
-        for good in [ehgraph_store::MIN_SNAPSHOT_META_BYTES, ehgraph_store::MAX_SNAPSHOT_META_BYTES] {
+        for good in [
+            ehgraph_store::MIN_SNAPSHOT_META_BYTES,
+            ehgraph_store::MAX_SNAPSHOT_META_BYTES,
+        ] {
             parse(&format!("max_snapshot_meta_bytes = {good}")).unwrap();
         }
     }

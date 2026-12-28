@@ -17,6 +17,14 @@ The server must be idle (fresh container) at start; pass --release-first to reus
 that this tenant already claimed. The run ends with POST /v1/release, so the container
 is left idle (still bound to --tenant) and the test can be re-run against it.
 Assumes ALLOW_TENANT_REUSE is unset (a released container still refuses other tenants).
+
+--snapshot-source s3 targets a server running with SNAPSHOT_SOURCE=s3 whose bucket holds
+v1, v2 and the negative fixtures (upload_snapshot.py --upload-negative-fixtures). It runs
+every local-mode check (snapshot_dir forms are replaced by their snapshot_version
+equivalents, since s3 mode refuses snapshot_dir) plus: cold claim (cache_hit=false), a
+same-version reload served from the shared cache, snapshot_dir -> 400, manifest_sha256
+pinning, v-corrupt -> 422, v-wrongtenant -> 422, v-huge -> 413, v999 -> 404 while the
+container keeps serving its valid snapshot, and cache_bytes == 0 after release.
 """
 import argparse
 import http.client
@@ -252,6 +260,11 @@ def main():
     ap.add_argument("--timeout", type=float, default=60.0, help="per-request timeout in seconds")
     ap.add_argument("--release-first", action="store_true", help="POST /v1/release before starting")
     ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--snapshot-source", choices=("local", "s3"), default=os.environ.get("SNAPSHOT_SOURCE", "local"),
+                    help="the server's SNAPSHOT_SOURCE (default: $SNAPSHOT_SOURCE or local)")
+    ap.add_argument("--corrupt-version", default="v-corrupt", help="s3: fixture with a corrupted data file")
+    ap.add_argument("--wrongtenant-version", default="v-wrongtenant", help="s3: fixture whose manifest names another tenant")
+    ap.add_argument("--huge-version", default="v-huge", help="s3: fixture declaring an oversize file")
     a = ap.parse_args()
     if a.runs < 1:
         ap.error("--runs must be >= 1")
@@ -265,6 +278,7 @@ def main():
         "runtime": a.runtime,
         "base_url": a.base_url,
         "tenant": a.tenant,
+        "snapshot_source": a.snapshot_source,
         "client_host": {"python": platform.python_version(), "platform": platform.platform()},
         "runs_per_benchmark": a.runs,
     }
@@ -282,6 +296,7 @@ def main():
 
 def run(a, c, out, checks):
     fmt = {"tenant": a.tenant, "other": a.other_tenant}
+    s3 = a.snapshot_source == "s3"
 
     wait_ready(c, a.wait)
     if a.release_first:
@@ -300,6 +315,11 @@ def run(a, c, out, checks):
         print(f"  WARNING: container is bound to tenant {h0['bound_tenant']!r}; claims for {a.tenant!r} will get 409")
     st, hs, _ = c.call("GET", "/v1/status")
     checks["status_alias_200"] = st == 200 and hs.get("status") == h0["status"]
+    if s3:
+        checks["s3_health_reports_source"] = h0.get("snapshot_source") == "s3"
+        checks["s3_cache_empty_when_idle"] = h0.get("cache_bytes") == 0
+        if not checks["s3_health_reports_source"]:
+            print(f"  WARNING: server reports snapshot_source={h0.get('snapshot_source')!r}, expected 's3'")
 
     # queries / reload before claim must be refused
     expect(c, checks, "query_before_claim_refused_409", "POST", "/v1/cypher", 409,
@@ -318,6 +338,21 @@ def run(a, c, out, checks):
     expect(c, checks, "claim_empty_tenant_422", "POST", "/v1/claim", 422, {"tenant_id": "", "snapshot_version": "v1"})
     hb = c.health()
     checks["idle_after_rejected_claims"] = hb["status"] == "idle" and hb["tenant_id"] is None
+    if s3:
+        # s3 mode refuses snapshot_dir; fixtures that fail verification leave the container idle
+        # and the cache empty (the staging dir is removed on every error).
+        expect(c, checks, "s3_claim_snapshot_dir_400", "POST", "/v1/claim", 400,
+               {"tenant_id": a.tenant, "snapshot_dir": f"{a.tenant}/{a.v1}"})
+        expect(c, checks, "s3_claim_corrupt_422", "POST", "/v1/claim", 422,
+               {"tenant_id": a.tenant, "snapshot_version": a.corrupt_version})
+        expect(c, checks, "s3_claim_wrong_tenant_manifest_422", "POST", "/v1/claim", 422,
+               {"tenant_id": a.tenant, "snapshot_version": a.wrongtenant_version})
+        expect(c, checks, "s3_claim_bad_manifest_sha_400", "POST", "/v1/claim", 400,
+               {"tenant_id": a.tenant, "snapshot_version": a.v1, "manifest_sha256": "not-a-sha"})
+        hb = c.health()
+        checks["s3_idle_and_cache_empty_after_rejected_claims"] = (
+            hb["status"] == "idle" and hb["tenant_id"] is None and hb.get("cache_bytes") == 0
+        )
 
     # 2. claim v1
     st, cl, wall = c.post("/v1/claim", {"tenant_id": a.tenant, "snapshot_version": a.v1})
@@ -343,6 +378,16 @@ def run(a, c, out, checks):
         h1["status"] == "claimed" and h1["tenant_id"] == a.tenant and h1["bound_tenant"] == a.tenant
         and h1["snapshot_version"] == a.v1 and h1["active_snapshot_refs"] == 0
     )
+    v1_manifest_sha = None
+    if s3:
+        f = cl.get("fetch") or {}
+        v1_manifest_sha = f.get("manifest_sha256")
+        checks["s3_cold_claim_cache_miss"] = (
+            cl.get("snapshot_source") == "s3" and f.get("cache_hit") is False and (f.get("bytes") or 0) > 0
+            and f.get("files") == 5 and isinstance(v1_manifest_sha, str) and len(v1_manifest_sha) == 64
+        )
+        checks["s3_cache_holds_claimed_snapshot"] = (h1.get("cache_bytes") or 0) >= (f.get("bytes") or 0) > 0
+        print(f"s3 fetch: {f}")
     # The server's SNAPSHOT_ROOT as the server sees it (e.g. /snapshots inside the container);
     # the server is Linux, so use POSIX path rules whatever the client OS is.
     fmt["root"] = posixpath.dirname(posixpath.dirname(h1["snapshot_dir"]))
@@ -355,6 +400,14 @@ def run(a, c, out, checks):
     out["isolation_check"] = {"http_status": st, "body": body}
     st, body, _ = c.post("/v1/claim", {"tenant_id": a.tenant, "snapshot_version": a.v1})
     checks["same_tenant_reclaim_idempotent_200"] = st == 200 and body.get("already_claimed") is True
+    if s3 and v1_manifest_sha:
+        # an idempotent claim must honour a manifest_sha256 pin: same sha -> 200, other sha -> 409
+        st, body, _ = c.post("/v1/claim", {"tenant_id": a.tenant, "snapshot_version": a.v1,
+                                           "manifest_sha256": v1_manifest_sha})
+        checks["s3_idempotent_claim_matching_sha_200"] = st == 200 and body.get("already_claimed") is True
+        st, _, _ = c.post("/v1/claim", {"tenant_id": a.tenant, "snapshot_version": a.v1,
+                                        "manifest_sha256": "0" * 64})
+        checks["s3_idempotent_claim_other_sha_409"] = st == 409
     expect(c, checks, "claimed_bad_tenant_id_400", "POST", "/v1/claim", 400, {"tenant_id": "../" + a.tenant})
     print(f"isolation: claim by {a.other_tenant} -> HTTP {out['isolation_check']['http_status']}")
 
@@ -529,6 +582,8 @@ def run(a, c, out, checks):
     checks["health_reports_v2"] = after["snapshot_version"] == a.v2 and after["tenant_id"] == a.tenant
     checks["reload_zero_errors_under_load"] = conc["errors"] == 0 and conc["requests"] > 0
     checks["old_snapshot_closed_after_reload"] = (closed_now or deferred_ok) and after["active_snapshot_refs"] == 0
+    if s3:
+        checks["s3_reload_v2_cache_miss"] = (rl.get("fetch") or {}).get("cache_hit") is False
     print(
         f"reload {a.v1} -> {a.v2}: HTTP {st}, server {rl.get('reload_latency_ms')} ms (HTTP {wall:.3f} ms); "
         f"concurrent requests {conc['requests']}, errors {conc['errors']}, versions served {conc['versions']}; "
@@ -558,16 +613,69 @@ def run(a, c, out, checks):
     hr = c.health()
     checks["rejected_reloads_keep_v2"] = hr["snapshot_version"] == a.v2 and hr["reloads"] == after["reloads"]
 
+    if s3:
+        # negative fixtures and request errors while claimed: refused, v2 keeps serving
+        neg = {
+            "snapshot_dir": ({"snapshot_dir": f"{a.tenant}/{a.v1}"}, 400),
+            "bad_manifest_sha_format": ({"snapshot_version": a.v1, "manifest_sha256": "xyz"}, 400),
+            "wrong_manifest_sha": ({"snapshot_version": a.v1, "manifest_sha256": "0" * 64}, 422),
+            "corrupt": ({"snapshot_version": a.corrupt_version}, 422),
+            "wrong_tenant_manifest": ({"snapshot_version": a.wrongtenant_version}, 422),
+            "huge": ({"snapshot_version": a.huge_version}, 413),
+            "missing": ({"snapshot_version": "v999"}, 404),
+        }
+        results = {}
+        for name, (body, exp) in neg.items():
+            st, resp = expect(c, checks, f"s3_reload_{name}_{exp}", "POST", "/v1/reload", exp, body)
+            results[name] = {"http_status": st, "error": resp.get("error") if isinstance(resp, dict) else resp}
+        out["s3_negative_reloads"] = results
+        st, body, _ = c.post("/v1/cypher", {"query": "MATCH (n:Node) RETURN count(n) AS n"})
+        hn = c.health()
+        checks["s3_keeps_serving_after_negative_fixtures"] = (
+            st == 200 and body.get("snapshot_version") == a.v2 and hn["snapshot_version"] == a.v2
+            and hn["reloads"] == after["reloads"]
+        )
+        # only the served version is cached (+ its 65-byte .verified marker): no staging leftovers
+        v2_bytes = (rl.get("fetch") or {}).get("bytes") or 0
+        checks["s3_no_leftover_cache_after_negative_fixtures"] = (
+            v2_bytes > 0 and v2_bytes <= (hn.get("cache_bytes") or 0) <= v2_bytes + 4096
+        )
+        statuses = {k: v["http_status"] for k, v in results.items()}
+        print(f"s3 negative reloads: {statuses}, cache_bytes {hn.get('cache_bytes')}")
+
     # explicit forms: absolute path as the server sees it, path relative to SNAPSHOT_ROOT
-    st, body = expect(c, checks, "reload_abs_server_path_200", "POST", "/v1/reload", 200,
-                      {"snapshot_dir": posixpath.join(fmt["root"], a.tenant, a.v1)})
-    checks["reload_abs_server_path_serves_v1"] = st == 200 and body.get("snapshot_version") == a.v1
+    # (s3 mode: pinned snapshot_version instead, then a same-version reload from the cache)
+    if s3:
+        st, body = expect(c, checks, "s3_reload_pinned_v1_200", "POST", "/v1/reload", 200,
+                          {"snapshot_version": a.v1, "manifest_sha256": v1_manifest_sha})
+        checks["s3_reload_pinned_v1_serves_v1"] = (
+            st == 200 and body.get("snapshot_version") == a.v1
+            and (body.get("fetch") or {}).get("manifest_sha256") == v1_manifest_sha
+        )
+    else:
+        st, body = expect(c, checks, "reload_abs_server_path_200", "POST", "/v1/reload", 200,
+                          {"snapshot_dir": posixpath.join(fmt["root"], a.tenant, a.v1)})
+        checks["reload_abs_server_path_serves_v1"] = st == 200 and body.get("snapshot_version") == a.v1
     if a.v1 == "v1" and a.v2 == "v2":  # empty body -> v{seq+1}
         st, body = expect(c, checks, "reload_default_next_seq_200", "POST", "/v1/reload", 200, {})
         checks["reload_default_next_seq_serves_v2"] = st == 200 and body.get("snapshot_version") == "v2"
-    st, body = expect(c, checks, "reload_relative_dir_200", "POST", "/v1/reload", 200,
-                      {"snapshot_dir": f"{a.tenant}/{a.v2}"})
-    checks["reload_relative_dir_serves_v2"] = st == 200 and body.get("snapshot_version") == a.v2
+    if s3:
+        # same version again: shares the cached dir; closing the old snapshot must not delete it
+        cur_v = c.health()["snapshot_version"]
+        st, body = expect(c, checks, "s3_reload_same_version_200", "POST", "/v1/reload", 200,
+                          {"snapshot_version": cur_v})
+        checks["s3_same_version_reload_cache_hit"] = (
+            st == 200 and body.get("snapshot_version") == cur_v and (body.get("fetch") or {}).get("cache_hit") is True
+        )
+        st, body, _ = c.post("/v1/sql", {"query": "SELECT count(*) AS n FROM nodes"})
+        hs = c.health()
+        checks["s3_serves_after_same_version_reload"] = (
+            st == 200 and body.get("row_count") == 1 and (hs.get("cache_bytes") or 0) > 0
+        )
+    else:
+        st, body = expect(c, checks, "reload_relative_dir_200", "POST", "/v1/reload", 200,
+                          {"snapshot_dir": f"{a.tenant}/{a.v2}"})
+        checks["reload_relative_dir_serves_v2"] = st == 200 and body.get("snapshot_version") == a.v2
     hr = c.health()
     fds_now = hr.get("open_handles")
     checks["handles_stable_after_reloads"] = fds_now is None or fds_claim is None or fds_now <= fds_claim
@@ -591,6 +699,8 @@ def run(a, c, out, checks):
         he["status"] == "idle" and he["tenant_id"] is None and he["bound_tenant"] == a.tenant
         and he["active_snapshot_refs"] == 0
     )
+    if s3:
+        checks["s3_cache_empty_after_release"] = he.get("cache_bytes") == 0
     print(f"release: status {he['status']}, bound_tenant {he['bound_tenant']}, rss {he['rss_mib']} MiB, "
           f"handles {he['open_handles']}")
 

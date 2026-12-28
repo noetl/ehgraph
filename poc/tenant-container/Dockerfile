@@ -10,6 +10,12 @@
 #     -v "$PWD/snapshots:/snapshots:ro,z" --cap-drop ALL --security-opt no-new-privileges \
 #     tenant-graph-poc:0.1.0
 #
+# S3 snapshot source (README, "S3 / object-store snapshot source"): no snapshot mount, a private
+# tmpfs cache instead, e.g.
+#   -e SNAPSHOT_SOURCE=s3 -e SNAPSHOT_CACHE_DIR=/cache \
+#   --tmpfs /cache:rw,size=1g,mode=0700,uid=10001,gid=10001 \
+#   -e S3_ENDPOINT=https://... -e S3_BUCKET=... --env-file <file with AWS_* credentials>
+#
 # The same image builds snapshots (see README, "Build snapshots in a throwaway container").
 FROM docker.io/library/python:3.13-slim
 
@@ -34,7 +40,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Code is root-owned and read-only for the runtime user; bytecode is precompiled at build
 # time (PYTHONDONTWRITEBYTECODE only stops writing it at runtime).
-COPY app.py build_snapshot.py ./
+COPY app.py build_snapshot.py s3pull.py upload_snapshot.py ./
 RUN python -m compileall -q /app \
     && groupadd --system --gid 10001 tenant \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /tmp \

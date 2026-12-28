@@ -21,12 +21,21 @@ services:
       MAX_ROWS: "10000"
       POLARS_MAX_THREADS: "2"   # match the CPU limit so RSS/latency are comparable across hosts
       DUCKDB_THREADS: "2"
+      # S3 snapshot source (see README): uncomment, add the /cache tmpfs below, and pass the
+      # AWS_* credentials via an env_file / secrets, never inline here.
+      # SNAPSHOT_SOURCE: s3
+      # SNAPSHOT_CACHE_DIR: /cache
+      # S3_ENDPOINT: https://s3.example.internal
+      # S3_BUCKET: tenant-snapshots
+      # S3_PREFIX: snapshots
+      # S3_REGION: us-east-1
     volumes:
       # ro: snapshots are immutable; z: SELinux relabel (no-op where SELinux is off)
       - ${SNAPSHOT_HOST_DIR:-./snapshots}:/snapshots:ro,z
     read_only: true
     tmpfs:
       - /tmp:rw,size=512m,mode=1777
+      # - /cache:rw,size=1g,mode=0700,uid=10001,gid=10001   # S3 snapshot cache
     security_opt:
       - no-new-privileges:true
     cap_drop:
